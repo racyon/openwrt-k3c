@@ -1063,6 +1063,23 @@ index 92914da..0000000
 -extern int x509_extract_name_segment(void *, size_t, unsigned char, const void *, size_t);
 -extern int x509_note_OID(void *, size_t, unsigned char, const void *, size_t);
 -
+diff --git a/defconfigs/iwlwav b/defconfigs/iwlwav
+new file mode 100644
+index 0000000..dbbfe7a
+--- /dev/null
++++ b/defconfigs/iwlwav
+@@ -0,0 +1,11 @@
++CPTCFG_CFG80211=m
++CPTCFG_MAC80211=m
++# CPTCFG_MAC80211_RC_MINSTREL is not set
++CPTCFG_IWLWAV=m
++# CPTCFG_IWLWAV_LIN_MTTOOLS is not set
++# CPTCFG_IWLWAV_LIN_RTLOG_COMPONENTS is not set
++CPTCFG_IWLWAV_USE_GENL=y
++# CPTCFG_IWLWAV_LINDRV_HW_AHBG35 is not set
++CPTCFG_CFG80211_CERTIFICATION_ONUS=y
++# CPTCFG_CFG80211_REQUIRE_SIGNED_REGDB is not set
++# CPTCFG_CFG80211_USE_KERNEL_REGDB_KEYS is not set
 diff --git a/drivers/net/wireless/intel/iwlwav/Makefile b/drivers/net/wireless/intel/iwlwav/Makefile
 index 7ab6548..dec28c9 100644
 --- a/drivers/net/wireless/intel/iwlwav/Makefile
