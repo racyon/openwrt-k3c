@@ -200,9 +200,9 @@ avm,fritz7590ax-v2)
 	esac
 	;;
 phicomm,k3c-a1)
-	# Three LAN jacks on the LAN switch macro and one WAN jack; the
-	# front-panel to GSWIP port labels come from the device tree.
-	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
+	# Three LAN jacks and one WAN jack. All four LAN macro ports are
+	# bridged until hardware shows which one is not wired.
+	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
 
 	# MAC addresses live in the U-Boot environment (ubootconfigA, ethaddr).
 	lan_mac=$(mtd_get_mac_ascii ubootconfigA ethaddr)

@@ -8,9 +8,10 @@ chips on PCIe.
 SoC level description comes from xrx500.dtsi. Board specifics:
 - NAND partitions and software BCH 4-bit/512-byte ECC as used by the
   vendor boot loader layout (uboot/Bootcore/system_sw/...).
-- LAN switch with three front-panel LAN ports on the LAN macro's GPHYs
-  (ports 3/4/5 = lan3/lan2/lan1) and WAN on the second macro's fifth
-  GPHY (port 15, PHY address 1).
+- LAN switch with all four LAN macro GPHYs declared (ports 2/3/4/5 =
+  lan4/lan3/lan2/lan1) and WAN on the second macro's fifth GPHY
+  (port 15, PHY address 1). The case has three LAN jacks; the unused
+  port is to be removed once identified on hardware.
 - PCIe reset GPIOs for the A1 variant (pcie0 = GPIO 17, pcie1 = GPIO 18,
   pcie2 = GPIO 16 active high).
 - Front-panel LEDs and USB VBUS regulators from the vendor device tree.
@@ -27,7 +28,7 @@ to be verified on hardware.
 +dtb-y	+= phicomm_k3c_a1.dtb
 --- /dev/null
 +++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,390 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Phicomm K3C A1 (GRX350 / xRX500): 256 MiB DRAM, 128 MiB NAND,
@@ -292,9 +293,20 @@ to be verified on hardware.
 +				     "ethernet-phy-ieee802.3-c22";
 +			reg = <0x03>;
 +		};
++		gphy_lan4: ethernet-phy@2 {
++			compatible = "ethernet-phy-idd565.a409",
++				     "ethernet-phy-ieee802.3-c22";
++			reg = <0x02>;
++		};
 +	};
 +
 +	ports {
++		port@2 {
++			reg = <2>;
++			label = "lan4";
++			phy-mode = "internal";
++			phy-handle = <&gphy_lan4>;
++		};
 +		port@3 {
 +			reg = <3>;
 +			label = "lan3";
