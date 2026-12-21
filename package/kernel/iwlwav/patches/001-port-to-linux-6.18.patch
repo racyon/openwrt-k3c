@@ -3762,7 +3762,7 @@ index 58d0b25..5d9d78c 100644
  					  skb->len - hdrlen, rx->sta->sta.addr,
  					  hdr->addr1, hwaccel, rx->security_idx,
 diff --git a/net/wireless/core.c b/net/wireless/core.c
-index 74f623b..86e0b4f 100644
+index 74f623b..d9dabed 100644
 --- a/net/wireless/core.c
 +++ b/net/wireless/core.c
 @@ -10,6 +10,10 @@
@@ -3794,6 +3794,18 @@ index 74f623b..86e0b4f 100644
  
  	nl80211_notify_wiphy(rdev, NL80211_CMD_NEW_WIPHY);
  
+@@ -1427,7 +1436,11 @@ static int cfg80211_netdev_notifier_call(struct notifier_block *nb,
+ 		return NOTIFY_DONE;
+ 	}
+ 
++#if LINUX_VERSION_IS_GEQ(6,18,66)
++	wireless_nlevent_flush(dev_net(dev));
++#else
+ 	wireless_nlevent_flush();
++#endif
+ 
+ 	return NOTIFY_OK;
+ }
 diff --git a/net/wireless/ethtool.c b/net/wireless/ethtool.c
 index a9c0f36..8f35b78 100644
 --- a/net/wireless/ethtool.c
