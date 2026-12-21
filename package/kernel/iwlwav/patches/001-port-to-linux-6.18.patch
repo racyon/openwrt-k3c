@@ -1280,10 +1280,18 @@ index a88f697..d9b17f8 100644
    .release        = _mtlk_cdev_release,
  
 diff --git a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
-index ce107f5..8cfced8 100644
+index ce107f5..f3986e2 100644
 --- a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
 +++ b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
-@@ -125,7 +125,6 @@ int mtlk_nl_bt_acs_init(void)
+@@ -69,6 +69,7 @@ static struct nla_policy wave_genl_policy[MTLK_GENL_ATTR_MAX + 1] =
+ static struct genl_ops wave_genl_ops[] = {
+   {
+     .cmd = MTLK_GENL_CMD_EVENT,
++    .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+     .flags = 0,
+     .policy = wave_genl_policy,
+     .doit = _wave_nl_parse_brd_msg_cb,
+@@ -125,7 +126,6 @@ int mtlk_nl_bt_acs_init(void)
    bt_acs_nl_cfg.groups = NETLINK_BT_ACS_GROUP_LAST;
    bt_acs_nl_cfg.flags = 0;
    bt_acs_nl_cfg.input = &bt_acs_nl_input;
@@ -3815,7 +3823,7 @@ index a9c0f36..8f35b78 100644
  }
  EXPORT_SYMBOL(cfg80211_get_drvinfo);
 diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
-index fb9a0c4..d39377b 100644
+index fb9a0c4..5aaf0c7 100644
 --- a/net/wireless/nl80211.c
 +++ b/net/wireless/nl80211.c
 @@ -535,10 +535,8 @@ const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
@@ -3842,6 +3850,10 @@ index fb9a0c4..d39377b 100644
  	int err;
  
  	if (!cb->args[0]) {
+-		err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
+-				  genl_family_attrbuf(&nl80211_fam),
+-				  nl80211_fam.maxattr, nl80211_policy, NULL);
+-		if (err)
 +		struct nlattr **attrbuf_free = NULL;
 +
 +		if (!attrbuf) {
@@ -3852,10 +3864,7 @@ index fb9a0c4..d39377b 100644
 +			attrbuf_free = attrbuf;
 +		}
 +
- 		err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
--				  genl_family_attrbuf(&nl80211_fam),
--				  nl80211_fam.maxattr, nl80211_policy, NULL);
--		if (err)
++		err = nlmsg_parse_deprecated(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
 +				  attrbuf, nl80211_fam.maxattr,
 +				  nl80211_policy, NULL);
 +		if (err) {
@@ -3871,15 +3880,89 @@ index fb9a0c4..d39377b 100644
  		if (IS_ERR(*wdev))
  			return PTR_ERR(*wdev);
  		*rdev = wiphy_to_rdev((*wdev)->wiphy);
-@@ -2293,7 +2304,7 @@ static int nl80211_dump_wiphy_parse(struct sk_buff *skb,
+@@ -912,7 +923,7 @@ static int nl80211_parse_key_new(struct genl_info *info, struct nlattr *key,
+ 				 struct key_parse *k)
+ {
+ 	struct nlattr *tb[NL80211_KEY_MAX + 1];
+-	int err = nla_parse_nested(tb, NL80211_KEY_MAX, key,
++	int err = nla_parse_nested_deprecated(tb, NL80211_KEY_MAX, key,
+ 				   nl80211_key_policy, genl_info_extack(info));
+ 	if (err)
+ 		return err;
+@@ -949,7 +960,7 @@ static int nl80211_parse_key_new(struct genl_info *info, struct nlattr *key,
+ 	if (tb[NL80211_KEY_DEFAULT_TYPES]) {
+ 		struct nlattr *kdt[NUM_NL80211_KEY_DEFAULT_TYPES];
+ 
+-		err = nla_parse_nested(kdt, NUM_NL80211_KEY_DEFAULT_TYPES - 1,
++		err = nla_parse_nested_deprecated(kdt, NUM_NL80211_KEY_DEFAULT_TYPES - 1,
+ 				       tb[NL80211_KEY_DEFAULT_TYPES],
+ 				       nl80211_key_default_policy,
+ 				       genl_info_extack(info));
+@@ -996,7 +1007,7 @@ static int nl80211_parse_key_old(struct genl_info *info, struct key_parse *k)
+ 
+ 	if (info->attrs[NL80211_ATTR_KEY_DEFAULT_TYPES]) {
+ 		struct nlattr *kdt[NUM_NL80211_KEY_DEFAULT_TYPES];
+-		int err = nla_parse_nested(kdt,
++		int err = nla_parse_nested_deprecated(kdt,
+ 					   NUM_NL80211_KEY_DEFAULT_TYPES - 1,
+ 					   info->attrs[NL80211_ATTR_KEY_DEFAULT_TYPES],
+ 					   nl80211_key_default_policy,
+@@ -2293,8 +2304,8 @@ static int nl80211_dump_wiphy_parse(struct sk_buff *skb,
  				    struct netlink_callback *cb,
  				    struct nl80211_dump_wiphy_state *state)
  {
 -	struct nlattr **tb = genl_family_attrbuf(&nl80211_fam);
+-	int ret = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize, tb,
 +	struct nlattr *tb[NUM_NL80211_ATTR];
- 	int ret = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize, tb,
++	int ret = nlmsg_parse_deprecated(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize, tb,
  			      nl80211_fam.maxattr, nl80211_policy, NULL);
  	/* ignore parse errors for backward compatibility */
+ 	if (ret)
+@@ -2742,7 +2753,7 @@ static int nl80211_set_wiphy(struct sk_buff *skb, struct genl_info *info)
+ 		nla_for_each_nested(nl_txq_params,
+ 				    info->attrs[NL80211_ATTR_WIPHY_TXQ_PARAMS],
+ 				    rem_txq_params) {
+-			result = nla_parse_nested(tb, NL80211_TXQ_ATTR_MAX,
++			result = nla_parse_nested_deprecated(tb, NL80211_TXQ_ATTR_MAX,
+ 						  nl_txq_params,
+ 						  txq_params_policy,
+ 						  genl_info_extack(info));
+@@ -3202,7 +3213,7 @@ static int parse_monitor_flags(struct nlattr *nla, u32 *mntrflags)
+ 	if (!nla)
+ 		return -EINVAL;
+ 
+-	if (nla_parse_nested(flags, NL80211_MNTR_FLAG_MAX, nla,
++	if (nla_parse_nested_deprecated(flags, NL80211_MNTR_FLAG_MAX, nla,
+ 			     mntr_flags_policy, NULL))
+ 		return -EINVAL;
+ 
+@@ -4063,7 +4074,7 @@ static int nl80211_parse_tx_bitrate_mask(struct genl_info *info,
+ 		sband = rdev->wiphy.bands[band];
+ 		if (sband == NULL)
+ 			return -EINVAL;
+-		err = nla_parse_nested(tb, NL80211_TXRATE_MAX, tx_rates,
++		err = nla_parse_nested_deprecated(tb, NL80211_TXRATE_MAX, tx_rates,
+ 				       nl80211_txattr_policy, genl_info_extack(info));
+ 		if (err)
+ 			return err;
+@@ -4232,7 +4243,7 @@ static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
+ 	if (attrs[NL80211_ATTR_FTM_RESPONDER]) {
+ 		struct nlattr *tb[NL80211_FTM_RESP_ATTR_MAX + 1];
+ 
+-		err = nla_parse_nested(tb, NL80211_FTM_RESP_ATTR_MAX,
++		err = nla_parse_nested_deprecated(tb, NL80211_FTM_RESP_ATTR_MAX,
+ 				       attrs[NL80211_ATTR_FTM_RESPONDER],
+ 				       NULL, NULL);
+ 		if (err)
+@@ -4642,7 +4653,7 @@ static int parse_station_flags(struct genl_info *info,
+ 	if (!nla)
+ 		return 0;
+ 
+-	if (nla_parse_nested(flags, NL80211_STA_FLAG_MAX, nla,
++	if (nla_parse_nested_deprecated(flags, NL80211_STA_FLAG_MAX, nla,
+ 			     sta_flags_policy, genl_info_extack(info)))
+ 		return -EINVAL;
+ 
 @@ -5018,7 +5029,7 @@ static int nl80211_dump_station(struct sk_buff *skb,
  	int err;
  
@@ -3889,6 +3972,15 @@ index fb9a0c4..d39377b 100644
  	if (err)
  		goto out_err;
  
+@@ -5309,7 +5320,7 @@ static int nl80211_parse_sta_wme(struct genl_info *info,
+ 		return 0;
+ 
+ 	nla = info->attrs[NL80211_ATTR_STA_WME];
+-	err = nla_parse_nested(tb, NL80211_STA_WME_MAX, nla,
++	err = nla_parse_nested_deprecated(tb, NL80211_STA_WME_MAX, nla,
+ 			       nl80211_sta_wme_policy, genl_info_extack(info));
+ 	if (err)
+ 		return err;
 @@ -5876,7 +5887,7 @@ static int nl80211_dump_mpath(struct sk_buff *skb,
  	int err;
  
@@ -3907,6 +3999,78 @@ index fb9a0c4..d39377b 100644
  	if (err)
  		goto out_err;
  
+@@ -6426,7 +6437,7 @@ do {									\
+ 
+ 	if (!info->attrs[NL80211_ATTR_MESH_CONFIG])
+ 		return -EINVAL;
+-	if (nla_parse_nested(tb, NL80211_MESHCONF_ATTR_MAX,
++	if (nla_parse_nested_deprecated(tb, NL80211_MESHCONF_ATTR_MAX,
+ 			     info->attrs[NL80211_ATTR_MESH_CONFIG],
+ 			     nl80211_meshconf_params_policy, genl_info_extack(info)))
+ 		return -EINVAL;
+@@ -6561,7 +6572,7 @@ static int nl80211_parse_mesh_setup(struct genl_info *info,
+ 
+ 	if (!info->attrs[NL80211_ATTR_MESH_SETUP])
+ 		return -EINVAL;
+-	if (nla_parse_nested(tb, NL80211_MESH_SETUP_ATTR_MAX,
++	if (nla_parse_nested_deprecated(tb, NL80211_MESH_SETUP_ATTR_MAX,
+ 			     info->attrs[NL80211_ATTR_MESH_SETUP],
+ 			     nl80211_mesh_setup_params_policy, genl_info_extack(info)))
+ 		return -EINVAL;
+@@ -6950,7 +6961,7 @@ static int nl80211_set_reg(struct sk_buff *skb, struct genl_info *info)
+ 
+ 	nla_for_each_nested(nl_reg_rule, info->attrs[NL80211_ATTR_REG_RULES],
+ 			    rem_reg_rules) {
+-		r = nla_parse_nested(tb, NL80211_REG_RULE_ATTR_MAX,
++		r = nla_parse_nested_deprecated(tb, NL80211_REG_RULE_ATTR_MAX,
+ 				     nl_reg_rule, reg_rule_policy,
+ 				     genl_info_extack(info));
+ 		if (r)
+@@ -7023,7 +7034,7 @@ static int parse_bss_select(struct nlattr *nla, struct wiphy *wiphy,
+ 	if (!nla_ok(nest, nla_len(nest)))
+ 		return -EINVAL;
+ 
+-	err = nla_parse_nested(attr, NL80211_BSS_SELECT_ATTR_MAX, nest,
++	err = nla_parse_nested_deprecated(attr, NL80211_BSS_SELECT_ATTR_MAX, nest,
+ 			       nl80211_bss_select_policy, NULL);
+ 	if (err)
+ 		return err;
+@@ -7517,7 +7528,7 @@ nl80211_parse_sched_scan_plans(struct wiphy *wiphy, int n_plans,
+ 		if (WARN_ON(i >= n_plans))
+ 			return -EINVAL;
+ 
+-		err = nla_parse_nested(plan, NL80211_SCHED_SCAN_PLAN_MAX,
++		err = nla_parse_nested_deprecated(plan, NL80211_SCHED_SCAN_PLAN_MAX,
+ 				       attr, nl80211_plan_policy, NULL);
+ 		if (err)
+ 			return err;
+@@ -7604,7 +7615,7 @@ nl80211_parse_sched_scan(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 				    tmp) {
+ 			struct nlattr *rssi;
+ 
+-			err = nla_parse_nested(tb,
++			err = nla_parse_nested_deprecated(tb,
+ 					       NL80211_SCHED_SCAN_MATCH_ATTR_MAX,
+ 					       attr, nl80211_match_policy,
+ 					       NULL);
+@@ -7791,7 +7802,7 @@ nl80211_parse_sched_scan(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 				    tmp) {
+ 			struct nlattr *ssid, *bssid, *rssi;
+ 
+-			err = nla_parse_nested(tb,
++			err = nla_parse_nested_deprecated(tb,
+ 					       NL80211_SCHED_SCAN_MATCH_ATTR_MAX,
+ 					       attr, nl80211_match_policy,
+ 					       NULL);
+@@ -8190,7 +8201,7 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
+ 	if (err)
+ 		return err;
+ 
+-	err = nla_parse_nested(csa_attrs, NL80211_ATTR_MAX,
++	err = nla_parse_nested_deprecated(csa_attrs, NL80211_ATTR_MAX,
+ 			       info->attrs[NL80211_ATTR_CSA_IES],
+ 			       nl80211_policy, genl_info_extack(info));
+ 	if (err)
 @@ -8439,7 +8450,7 @@ static int nl80211_dump_scan(struct sk_buff *skb, struct netlink_callback *cb)
  	int err;
  
@@ -3934,15 +4098,108 @@ index fb9a0c4..d39377b 100644
  	if (res)
  		goto out_err;
  
-@@ -9481,7 +9492,7 @@ static int nl80211_testmode_dump(struct sk_buff *skb,
+@@ -9481,9 +9492,9 @@ static int nl80211_testmode_dump(struct sk_buff *skb,
  			goto out_err;
  		}
  	} else {
 -		struct nlattr **attrbuf = genl_family_attrbuf(&nl80211_fam);
 +		struct nlattr *attrbuf[NUM_NL80211_ATTR];
  
- 		err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
+-		err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
++		err = nlmsg_parse_deprecated(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
  				  attrbuf, nl80211_fam.maxattr,
+ 				  nl80211_policy, NULL);
+ 		if (err)
+@@ -10616,7 +10627,7 @@ static int nl80211_set_cqm(struct sk_buff *skb, struct genl_info *info)
+ 	if (!cqm)
+ 		return -EINVAL;
+ 
+-	err = nla_parse_nested(attrs, NL80211_ATTR_CQM_MAX, cqm,
++	err = nla_parse_nested_deprecated(attrs, NL80211_ATTR_CQM_MAX, cqm,
+ 			       nl80211_attr_cqm_policy, genl_info_extack(info));
+ 	if (err)
+ 		return err;
+@@ -11052,7 +11063,7 @@ static int nl80211_parse_wowlan_tcp(struct cfg80211_registered_device *rdev,
+ 	if (!rdev->wiphy.wowlan->tcp)
+ 		return -EINVAL;
+ 
+-	err = nla_parse_nested(tb, MAX_NL80211_WOWLAN_TCP, attr,
++	err = nla_parse_nested_deprecated(tb, MAX_NL80211_WOWLAN_TCP, attr,
+ 			       nl80211_wowlan_tcp_policy, NULL);
+ 	if (err)
+ 		return err;
+@@ -11198,7 +11209,7 @@ static int nl80211_parse_wowlan_nd(struct cfg80211_registered_device *rdev,
+ 		goto out;
+ 	}
+ 
+-	err = nla_parse_nested(tb, NL80211_ATTR_MAX, attr, nl80211_policy,
++	err = nla_parse_nested_deprecated(tb, NL80211_ATTR_MAX, attr, nl80211_policy,
+ 			       NULL);
+ 	if (err)
+ 		goto out;
+@@ -11234,7 +11245,7 @@ static int nl80211_set_wowlan(struct sk_buff *skb, struct genl_info *info)
+ 		goto set_wakeup;
+ 	}
+ 
+-	err = nla_parse_nested(tb, MAX_NL80211_WOWLAN_TRIG,
++	err = nla_parse_nested_deprecated(tb, MAX_NL80211_WOWLAN_TRIG,
+ 			       info->attrs[NL80211_ATTR_WOWLAN_TRIGGERS],
+ 			       nl80211_wowlan_policy, genl_info_extack(info));
+ 	if (err)
+@@ -11318,7 +11329,7 @@ static int nl80211_set_wowlan(struct sk_buff *skb, struct genl_info *info)
+ 				    rem) {
+ 			u8 *mask_pat;
+ 
+-			err = nla_parse_nested(pat_tb, MAX_NL80211_PKTPAT, pat,
++			err = nla_parse_nested_deprecated(pat_tb, MAX_NL80211_PKTPAT, pat,
+ 					       nl80211_packet_pattern_policy,
+ 					       genl_info_extack(info));
+ 			if (err)
+@@ -11533,7 +11544,7 @@ static int nl80211_parse_coalesce_rule(struct cfg80211_registered_device *rdev,
+ 	int rem, pat_len, mask_len, pkt_offset, n_patterns = 0;
+ 	struct nlattr *pat_tb[NUM_NL80211_PKTPAT];
+ 
+-	err = nla_parse_nested(tb, NL80211_ATTR_COALESCE_RULE_MAX, rule,
++	err = nla_parse_nested_deprecated(tb, NL80211_ATTR_COALESCE_RULE_MAX, rule,
+ 			       nl80211_coalesce_policy, NULL);
+ 	if (err)
+ 		return err;
+@@ -11569,7 +11580,7 @@ static int nl80211_parse_coalesce_rule(struct cfg80211_registered_device *rdev,
+ 			    rem) {
+ 		u8 *mask_pat;
+ 
+-		err = nla_parse_nested(pat_tb, MAX_NL80211_PKTPAT, pat,
++		err = nla_parse_nested_deprecated(pat_tb, MAX_NL80211_PKTPAT, pat,
+ 				       nl80211_packet_pattern_policy, NULL);
+ 		if (err)
+ 			return err;
+@@ -11692,7 +11703,7 @@ static int nl80211_set_rekey_data(struct sk_buff *skb, struct genl_info *info)
+ 	if (!info->attrs[NL80211_ATTR_REKEY_DATA])
+ 		return -EINVAL;
+ 
+-	err = nla_parse_nested(tb, MAX_NL80211_REKEY_DATA,
++	err = nla_parse_nested_deprecated(tb, MAX_NL80211_REKEY_DATA,
+ 			       info->attrs[NL80211_ATTR_REKEY_DATA],
+ 			       nl80211_rekey_policy, genl_info_extack(info));
+ 	if (err)
+@@ -12006,7 +12017,7 @@ static int nl80211_nan_add_func(struct sk_buff *skb,
+ 	if (!info->attrs[NL80211_ATTR_NAN_FUNC])
+ 		return -EINVAL;
+ 
+-	err = nla_parse_nested(tb, NL80211_NAN_FUNC_ATTR_MAX,
++	err = nla_parse_nested_deprecated(tb, NL80211_NAN_FUNC_ATTR_MAX,
+ 			       info->attrs[NL80211_ATTR_NAN_FUNC],
+ 			       nl80211_nan_func_policy, genl_info_extack(info));
+ 	if (err)
+@@ -12104,7 +12115,7 @@ static int nl80211_nan_add_func(struct sk_buff *skb,
+ 	if (tb[NL80211_NAN_FUNC_SRF]) {
+ 		struct nlattr *srf_tb[NUM_NL80211_NAN_SRF_ATTR];
+ 
+-		err = nla_parse_nested(srf_tb, NL80211_NAN_SRF_ATTR_MAX,
++		err = nla_parse_nested_deprecated(srf_tb, NL80211_NAN_SRF_ATTR_MAX,
+ 				       tb[NL80211_NAN_FUNC_SRF],
+ 				       nl80211_nan_srf_policy, genl_info_extack(info));
+ 		if (err)
 @@ -12606,7 +12617,7 @@ static int nl80211_prepare_vendor_dump(struct sk_buff *skb,
  				       struct cfg80211_registered_device **rdev,
  				       struct wireless_dev **wdev)
@@ -3952,6 +4209,15 @@ index fb9a0c4..d39377b 100644
  	u32 vid, subcmd;
  	unsigned int i;
  	int vcmd_idx = -1;
+@@ -12637,7 +12648,7 @@ static int nl80211_prepare_vendor_dump(struct sk_buff *skb,
+ 		return 0;
+ 	}
+ 
+-	err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize, attrbuf,
++	err = nlmsg_parse_deprecated(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize, attrbuf,
+ 			  nl80211_fam.maxattr, nl80211_policy, NULL);
+ 	if (err)
+ 		return err;
 @@ -13340,7 +13351,7 @@ nla_put_failure:
  #define NL80211_FLAG_NEED_WDEV_UP	(NL80211_FLAG_NEED_WDEV |\
  					 NL80211_FLAG_CHECK_NETDEV_UP)
@@ -3970,7 +4236,831 @@ index fb9a0c4..d39377b 100644
  							  struct sk_buff *skb, struct genl_info *info)
  {
  	if (info->user_ptr[1]) {
-@@ -14573,7 +14584,7 @@ void nl80211_common_reg_change_event(enum nl80211_commands cmd_id,
+@@ -13434,6 +13445,7 @@ static void nl80211_post_doit(__genl_const struct genl_ops *ops,
+ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	{
+ 		.cmd = NL80211_CMD_GET_WIPHY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_wiphy,
+ 		.dumpit = nl80211_dump_wiphy,
+ 		.done = nl80211_dump_wiphy_done,
+@@ -13444,6 +13456,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_WIPHY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_wiphy,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13451,6 +13464,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_INTERFACE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_interface,
+ 		.dumpit = nl80211_dump_interface,
+ 		.policy = nl80211_policy,
+@@ -13460,6 +13474,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_INTERFACE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_interface,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13468,6 +13483,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_NEW_INTERFACE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_new_interface,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13476,6 +13492,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_INTERFACE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_del_interface,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13484,6 +13501,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_KEY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_key,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13492,6 +13510,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_KEY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_key,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13501,6 +13520,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_NEW_KEY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_new_key,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13510,6 +13530,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_KEY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_del_key,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13518,6 +13539,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_BEACON,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+ 		.doit = nl80211_set_beacon,
+@@ -13526,6 +13548,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_START_AP,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+ 		.doit = nl80211_start_ap,
+@@ -13534,6 +13557,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_STOP_AP,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+ 		.doit = nl80211_stop_ap,
+@@ -13542,6 +13566,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_STATION,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_station,
+ 		.dumpit = nl80211_dump_station,
+ 		.policy = nl80211_policy,
+@@ -13550,6 +13575,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_STATION,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_station,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13558,6 +13584,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_NEW_STATION,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_new_station,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13566,6 +13593,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_STATION,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_del_station,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13574,6 +13602,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_MPATH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_mpath,
+ 		.dumpit = nl80211_dump_mpath,
+ 		.policy = nl80211_policy,
+@@ -13583,6 +13612,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_MPP,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_mpp,
+ 		.dumpit = nl80211_dump_mpp,
+ 		.policy = nl80211_policy,
+@@ -13592,6 +13622,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_MPATH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_mpath,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13600,6 +13631,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_NEW_MPATH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_new_mpath,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13608,6 +13640,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_MPATH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_del_mpath,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13616,6 +13649,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_BSS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_bss,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13624,6 +13658,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_REG,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_reg_do,
+ 		.dumpit = nl80211_get_reg_dump,
+ 		.policy = nl80211_policy,
+@@ -13633,6 +13668,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ #ifdef CPTCFG_CFG80211_CRDA_SUPPORT
+ 	{
+ 		.cmd = NL80211_CMD_SET_REG,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_reg,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -13641,18 +13677,21 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ #endif
+ 	{
+ 		.cmd = NL80211_CMD_REQ_SET_REG,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_req_set_reg,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_RELOAD_REGDB,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_reload_regdb,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_MESH_CONFIG,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_mesh_config,
+ 		.policy = nl80211_policy,
+ 		/* can be retrieved by unprivileged users */
+@@ -13661,6 +13700,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_MESH_CONFIG,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_update_mesh_config,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13669,6 +13709,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_TRIGGER_SCAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_trigger_scan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13677,6 +13718,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_ABORT_SCAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_abort_scan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13685,11 +13727,13 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_SCAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.policy = nl80211_policy,
+ 		.dumpit = nl80211_dump_scan,
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_START_SCHED_SCAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_start_sched_scan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13698,6 +13742,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_STOP_SCHED_SCAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_stop_sched_scan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13706,6 +13751,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_AUTHENTICATE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_authenticate,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13715,6 +13761,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_ASSOCIATE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_associate,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13724,6 +13771,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEAUTHENTICATE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_deauthenticate,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13732,6 +13780,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DISASSOCIATE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_disassociate,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13740,6 +13789,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_JOIN_IBSS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_join_ibss,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13748,6 +13798,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_LEAVE_IBSS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_leave_ibss,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13757,6 +13808,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ #ifdef CPTCFG_NL80211_TESTMODE
+ 	{
+ 		.cmd = NL80211_CMD_TESTMODE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_testmode_do,
+ 		.dumpit = nl80211_testmode_dump,
+ 		.policy = nl80211_policy,
+@@ -13767,6 +13819,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ #endif
+ 	{
+ 		.cmd = NL80211_CMD_CONNECT,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_connect,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13776,6 +13829,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_UPDATE_CONNECT_PARAMS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_update_connect_params,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -13785,6 +13839,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DISCONNECT,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_disconnect,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13793,6 +13848,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_WIPHY_NETNS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_wiphy_netns,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13801,11 +13857,13 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_SURVEY,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.policy = nl80211_policy,
+ 		.dumpit = nl80211_dump_survey,
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_PMKSA,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_setdel_pmksa,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13815,6 +13873,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_PMKSA,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_setdel_pmksa,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13823,6 +13882,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_FLUSH_PMKSA,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_flush_pmksa,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13831,6 +13891,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_REMAIN_ON_CHANNEL,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_remain_on_channel,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13839,6 +13900,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_CANCEL_REMAIN_ON_CHANNEL,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_cancel_remain_on_channel,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13847,6 +13909,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_TX_BITRATE_MASK,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_tx_bitrate_mask,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13855,6 +13918,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_REGISTER_FRAME,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_register_mgmt,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13863,6 +13927,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_FRAME,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tx_mgmt,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13871,6 +13936,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_FRAME_WAIT_CANCEL,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tx_mgmt_cancel_wait,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13879,6 +13945,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_POWER_SAVE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_power_save,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13887,6 +13954,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_POWER_SAVE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_power_save,
+ 		.policy = nl80211_policy,
+ 		/* can be retrieved by unprivileged users */
+@@ -13895,6 +13963,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_CQM,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_cqm,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13903,6 +13972,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_CHANNEL,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_channel,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13911,6 +13981,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_WDS_PEER,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_wds_peer,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13919,6 +13990,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_JOIN_MESH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_join_mesh,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13927,6 +13999,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_LEAVE_MESH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_leave_mesh,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13935,6 +14008,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_JOIN_OCB,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_join_ocb,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13943,6 +14017,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_LEAVE_OCB,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_leave_ocb,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13952,6 +14027,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ #ifdef CONFIG_PM
+ 	{
+ 		.cmd = NL80211_CMD_GET_WOWLAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_wowlan,
+ 		.policy = nl80211_policy,
+ 		/* can be retrieved by unprivileged users */
+@@ -13960,6 +14036,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_WOWLAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_wowlan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13969,6 +14046,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ #endif
+ 	{
+ 		.cmd = NL80211_CMD_SET_REKEY_OFFLOAD,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_rekey_data,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13978,6 +14056,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_TDLS_MGMT,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tdls_mgmt,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13986,6 +14065,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_TDLS_OPER,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tdls_oper,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -13994,6 +14074,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_UNEXPECTED_FRAME,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_register_unexpected_frame,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14002,6 +14083,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_PROBE_CLIENT,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_probe_client,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14010,6 +14092,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_REGISTER_BEACONS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_register_beacons,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14018,6 +14101,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_NOACK_MAP,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_noack_map,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14026,6 +14110,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_START_P2P_DEVICE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_start_p2p_device,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14034,6 +14119,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_STOP_P2P_DEVICE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_stop_p2p_device,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14042,6 +14128,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_START_NAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_start_nan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14050,6 +14137,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_STOP_NAN,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_stop_nan,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14058,6 +14146,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_ADD_NAN_FUNCTION,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_nan_add_func,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14066,6 +14155,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_NAN_FUNCTION,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_nan_del_func,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14074,6 +14164,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_CHANGE_NAN_CONFIG,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_nan_change_config,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14082,6 +14173,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_MCAST_RATE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_mcast_rate,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14090,6 +14182,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_MAC_ACL,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_mac_acl,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14098,6 +14191,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_RADAR_DETECT,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_start_radar_detection,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14106,11 +14200,13 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_PROTOCOL_FEATURES,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_protocol_features,
+ 		.policy = nl80211_policy,
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_UPDATE_FT_IES,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_update_ft_ies,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14119,6 +14215,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_CRIT_PROTOCOL_START,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_crit_protocol_start,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14127,6 +14224,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_CRIT_PROTOCOL_STOP,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_crit_protocol_stop,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14135,6 +14233,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_COALESCE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_coalesce,
+ 		.policy = nl80211_policy,
+ 		.internal_flags = NL80211_FLAG_NEED_WIPHY |
+@@ -14142,6 +14241,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_COALESCE,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_coalesce,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14150,6 +14250,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_CHANNEL_SWITCH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_channel_switch,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14158,6 +14259,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_VENDOR,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_vendor_cmd,
+ 		.dumpit = nl80211_vendor_cmd_dump,
+ 		.policy = nl80211_policy,
+@@ -14168,6 +14270,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_QOS_MAP,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_qos_map,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14176,6 +14279,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_ADD_TX_TS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_add_tx_ts,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14184,6 +14288,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_TX_TS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_del_tx_ts,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14192,6 +14297,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_TDLS_CHANNEL_SWITCH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tdls_channel_switch,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14200,6 +14306,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_TDLS_CANCEL_CHANNEL_SWITCH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tdls_cancel_channel_switch,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14208,6 +14315,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_MULTICAST_TO_UNICAST,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_multicast_to_unicast,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14216,6 +14324,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_SET_PMK,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_set_pmk,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14225,6 +14334,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_DEL_PMK,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_del_pmk,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14233,6 +14343,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_EXTERNAL_AUTH,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_external_auth,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -14241,6 +14352,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_CONTROL_PORT_FRAME,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_tx_control_port,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14249,6 +14361,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_GET_FTM_RESPONDER_STATS,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_get_ftm_responder_stats,
+ 		.policy = nl80211_policy,
+ 		.internal_flags = NL80211_FLAG_NEED_NETDEV |
+@@ -14256,6 +14369,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_PEER_MEASUREMENT_START,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_pmsr_start,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14264,6 +14378,7 @@ static __genl_const struct genl_ops nl80211_ops[] = {
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_NOTIFY_RADAR,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = nl80211_notify_radar_detection,
+ 		.policy = nl80211_policy,
+ 		.flags = GENL_UNS_ADMIN_PERM,
+@@ -14573,7 +14688,7 @@ void nl80211_common_reg_change_event(enum nl80211_commands cmd_id,
  
  	rcu_read_lock();
  	genlmsg_multicast_allns(&nl80211_fam, msg, 0,
@@ -3979,7 +5069,7 @@ index fb9a0c4..d39377b 100644
  	rcu_read_unlock();
  
  	return;
-@@ -15073,7 +15084,7 @@ void nl80211_send_beacon_hint_event(struct wiphy *wiphy,
+@@ -15073,7 +15188,7 @@ void nl80211_send_beacon_hint_event(struct wiphy *wiphy,
  
  	rcu_read_lock();
  	genlmsg_multicast_allns(&nl80211_fam, msg, 0,
@@ -4002,6 +5092,46 @@ index 7284954..234c4f5 100644
  
  int nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
  			  struct genl_info *info,
+diff --git a/net/wireless/pmsr.c b/net/wireless/pmsr.c
+index ae56975..927c39a 100644
+--- a/net/wireless/pmsr.c
++++ b/net/wireless/pmsr.c
+@@ -25,7 +25,7 @@ static int pmsr_parse_ftm(struct cfg80211_registered_device *rdev,
+ 	}
+ 
+ 	/* no validation needed - was already done via nested policy */
+-	nla_parse_nested(tb, NL80211_PMSR_FTM_REQ_ATTR_MAX, ftmreq, NULL, NULL);
++	nla_parse_nested_deprecated(tb, NL80211_PMSR_FTM_REQ_ATTR_MAX, ftmreq, NULL, NULL);
+ 
+ 	if (tb[NL80211_PMSR_FTM_REQ_ATTR_PREAMBLE])
+ 		preamble = nla_get_u32(tb[NL80211_PMSR_FTM_REQ_ATTR_PREAMBLE]);
+@@ -139,7 +139,7 @@ static int pmsr_parse_peer(struct cfg80211_registered_device *rdev,
+ 	int err, rem;
+ 
+ 	/* no validation needed - was already done via nested policy */
+-	nla_parse_nested(tb, NL80211_PMSR_PEER_ATTR_MAX, peer, NULL, NULL);
++	nla_parse_nested_deprecated(tb, NL80211_PMSR_PEER_ATTR_MAX, peer, NULL, NULL);
+ 
+ 	if (!tb[NL80211_PMSR_PEER_ATTR_ADDR] ||
+ 	    !tb[NL80211_PMSR_PEER_ATTR_CHAN] ||
+@@ -154,7 +154,7 @@ static int pmsr_parse_peer(struct cfg80211_registered_device *rdev,
+ 	/* reuse info->attrs */
+ 	memset(info->attrs, 0, sizeof(*info->attrs) * (NL80211_ATTR_MAX + 1));
+ 	/* need to validate here, we don't want to have validation recursion */
+-	err = nla_parse_nested(info->attrs, NL80211_ATTR_MAX,
++	err = nla_parse_nested_deprecated(info->attrs, NL80211_ATTR_MAX,
+ 			       tb[NL80211_PMSR_PEER_ATTR_CHAN],
+ 			       nl80211_policy, genl_info_extack(info));
+ 	if (err)
+@@ -165,7 +165,7 @@ static int pmsr_parse_peer(struct cfg80211_registered_device *rdev,
+ 		return err;
+ 
+ 	/* no validation needed - was already done via nested policy */
+-	nla_parse_nested(req, NL80211_PMSR_REQ_ATTR_MAX,
++	nla_parse_nested_deprecated(req, NL80211_PMSR_REQ_ATTR_MAX,
+ 			 tb[NL80211_PMSR_PEER_ATTR_REQ],
+ 			 NULL, NULL);
+ 
 diff --git a/net/wireless/radiotap.c b/net/wireless/radiotap.c
 index 6582d15..78bff39 100644
 --- a/net/wireless/radiotap.c
