@@ -10,7 +10,12 @@ PKG_NAME:=hostapd_wave
 PKG_VERSION:=2.8
 PKG_RELEASE:=1
 PKG_BUILD_DIR:=$(BUILD_DIR)/hostapd_wave-$(PKG_VERSION)
-HAPD_SRC:=/root/k3c/src/iwlwav-hostap
+
+PKG_SOURCE_PROTO:=git
+PKG_SOURCE_URL:=https://github.com/paldier/iwlwav-hostap.git
+PKG_SOURCE_DATE:=2020-06-29
+PKG_SOURCE_VERSION:=abfec1e5724d6216310e4190ee4c04561ed5c572
+PKG_MIRROR_HASH:=238fcea71dfb2dbde685f422b22d0a1d582ad0889cf7c7481f166dfcd8151e56
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -24,13 +29,6 @@ endef
 define Package/hostapd_wave/description
   hostapd 2.8 built from the iwlwav-hostap tree for the iwlwav (mtlk)
   driver. Includes the LTQ vendor commands and mtlk genl/rtlogger.
-endef
-
-define Build/Prepare
-	rm -rf $(PKG_BUILD_DIR)
-	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(HAPD_SRC)/. $(PKG_BUILD_DIR)/
-	rm -rf $(PKG_BUILD_DIR)/.git
 endef
 
 define Build/Configure

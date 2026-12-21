@@ -1,0 +1,4112 @@
+diff --git a/Makefile b/Makefile
+index 0fd4cdb..77a5834 100644
+--- a/Makefile
++++ b/Makefile
+@@ -85,12 +85,14 @@ mrproper:
+ 			done								\
+ 		) > Kconfig.kernel							;\
+ 		kver=$$($(MAKE) --no-print-directory -C $(KLIB_BUILD) kernelversion |	\
+-			sed 's/^\(\([3-4]\|2\.6\)\.[0-9]\+\).*/\1/;t;d')		;\
++			sed 's/^\(\([3-6]\|2\.6\)\.[0-9]\+\).*/\1/;t;d')		;\
+ 		test "$$kver" != "" || echo "Kernel version parse failed!"		;\
+ 		test "$$kver" != ""							;\
+ 		kvers="$$(seq 14 39 | sed 's/^/2.6./')"					;\
+ 		kvers="$$kvers $$(seq 0 19 | sed 's/^/3./')"				;\
+ 		kvers="$$kvers $$(seq 0 99 | sed 's/^/4./')"				;\
++		kvers="$$kvers $$(seq 0 99 | sed 's/^/5./')"				;\
++		kvers="$$kvers $$(seq 0 99 | sed 's/^/6./')"				;\
+ 		print=0									;\
+ 		for v in $$kvers ; do							\
+ 			if [ "$$print" = "1" ] ; then					\
+diff --git a/backport-include/asm/io.h b/backport-include/asm/io.h
+new file mode 100644
+index 0000000..7c3ab5b
+--- /dev/null
++++ b/backport-include/asm/io.h
+@@ -0,0 +1,7 @@
++#ifndef __BACKPORT_ASM_IO_H
++#define __BACKPORT_ASM_IO_H
++#include_next <asm/io.h>
++#ifndef mmiowb
++#define mmiowb() do { } while (0)
++#endif
++#endif
+diff --git a/backport-include/linux/etherdevice.h b/backport-include/linux/etherdevice.h
+index a00e666..7f56fdd 100644
+--- a/backport-include/linux/etherdevice.h
++++ b/backport-include/linux/etherdevice.h
+@@ -6,7 +6,11 @@
+  * newer kernels include this already and some
+  * users rely on getting this indirectly
+  */
+-#include <asm/unaligned.h>
++#if LINUX_VERSION_IS_GEQ(6,12,0)
++#include <linux/unaligned.h>
++#else
++#include <linux/unaligned.h>
++#endif
+ 
+ #if LINUX_VERSION_IS_LESS(3,4,0)
+ #define eth_hw_addr_random LINUX_BACKPORT(eth_hw_addr_random)
+diff --git a/backport-include/linux/key.h b/backport-include/linux/key.h
+index e7abbf4..8ba8ead 100644
+--- a/backport-include/linux/key.h
++++ b/backport-include/linux/key.h
+@@ -10,6 +10,25 @@
+ 
+ typedef uint32_t key_perm_t;
+ 
++/* Kernel 6.18 include/linux/security.h references enum key_need_perm when
++ * CONFIG_KEYS=y. The fake key.h used when the backported
++ * SYSTEM_DATA_VERIFICATION is built has to provide it too.
++ */
++enum key_need_perm {
++	KEY_NEED_UNSPECIFIED,
++	KEY_NEED_VIEW,
++	KEY_NEED_READ,
++	KEY_NEED_WRITE,
++	KEY_NEED_SEARCH,
++	KEY_NEED_LINK,
++	KEY_NEED_SETATTR,
++	KEY_NEED_UNLINK,
++	KEY_SYSADMIN_OVERRIDE,
++	KEY_AUTHTOKEN_OVERRIDE,
++	KEY_DEFER_PERM_CHECK,
++	__KEY_NEED_MAX,
++};
++
+ struct key {
+ 	refcount_t refcount;
+ 	const char *description;
+diff --git a/backport-include/linux/net.h b/backport-include/linux/net.h
+index 738ff8b..22e9547 100644
+--- a/backport-include/linux/net.h
++++ b/backport-include/linux/net.h
+@@ -102,10 +102,10 @@ bool __net_get_random_once(void *buf, int nbytes, bool *done,
+ 	__sock_create(net, family, type, proto, res, 1)
+ #endif
+ 
+-#ifndef SOCKWQ_ASYNC_NOSPACE
++#if !defined(SOCKWQ_ASYNC_NOSPACE) && defined(SOCK_ASYNC_NOSPACE)
+ #define SOCKWQ_ASYNC_NOSPACE   SOCK_ASYNC_NOSPACE
+ #endif
+-#ifndef SOCKWQ_ASYNC_WAITDATA
++#if !defined(SOCKWQ_ASYNC_WAITDATA) && defined(SOCK_ASYNC_WAITDATA)
+ #define SOCKWQ_ASYNC_WAITDATA   SOCK_ASYNC_WAITDATA
+ #endif
+ 
+diff --git a/backport-include/linux/skbuff.h b/backport-include/linux/skbuff.h
+index 44b2a5d..5d9163f 100644
+--- a/backport-include/linux/skbuff.h
++++ b/backport-include/linux/skbuff.h
+@@ -200,6 +200,7 @@ static inline struct sk_buff *__pskb_copy_fclone(struct sk_buff *skb,
+ struct sk_buff *skb_clone_sk(struct sk_buff *skb);
+ #endif
+ 
++#if LINUX_VERSION_IS_LESS(6,18,0)
+ static inline bool skb_xmit_more(struct sk_buff *skb)
+ {
+ #if LINUX_VERSION_IS_LESS(3,18,0)
+@@ -208,6 +209,7 @@ static inline bool skb_xmit_more(struct sk_buff *skb)
+ 	return skb->xmit_more;
+ #endif
+ }
++#endif
+ 
+ #if LINUX_VERSION_IS_LESS(3,19,0)
+ /**
+diff --git a/backport-include/linux/slab.h b/backport-include/linux/slab.h
+index 66f0cc0..3b2803c 100644
+--- a/backport-include/linux/slab.h
++++ b/backport-include/linux/slab.h
+@@ -25,3 +25,7 @@ static inline void *kmalloc_array(size_t n, size_t size, gfp_t flags)
+ #endif
+ 
+ #endif /* __BACKPORT_SLAB_H */
++
++#if LINUX_VERSION_IS_GEQ(5,10,0) && !defined(kzfree)
++#define kzfree(p) kfree_sensitive(p)
++#endif
+diff --git a/backport-include/linux/timer.h b/backport-include/linux/timer.h
+index 69590bb..51da146 100644
+--- a/backport-include/linux/timer.h
++++ b/backport-include/linux/timer.h
+@@ -35,7 +35,10 @@ static inline void setup_deferrable_timer_key(struct timer_list *timer,
+ #define TIMER_DEFERRABLE	1
+ #endif
+ 
+-#ifndef from_timer
++#if !defined(from_timer) && defined(timer_container_of)
++#define from_timer(var, callback_timer, timer_fieldname) \
++	timer_container_of(var, callback_timer, timer_fieldname)
++#elif !defined(from_timer)
+ #define TIMER_DATA_TYPE          unsigned long
+ #define TIMER_FUNC_TYPE          void (*)(TIMER_DATA_TYPE)
+ 
+@@ -67,4 +70,13 @@ static inline void timer_setup(struct timer_list *timer,
+ 		__TIMER_INITIALIZER(_function, 0, 0, 0)
+ #endif
+ 
++#if LINUX_VERSION_IS_GEQ(6,16,0)
++#ifndef del_timer
++#define del_timer(timer) timer_delete(timer)
++#endif
++#ifndef del_timer_sync
++#define del_timer_sync(timer) timer_delete_sync(timer)
++#endif
++#endif
++
+ #endif /* _BACKPORT_TIMER_H */
+diff --git a/backport-include/net/genetlink.h b/backport-include/net/genetlink.h
+index 84011e7..ca901a0 100644
+--- a/backport-include/net/genetlink.h
++++ b/backport-include/net/genetlink.h
+@@ -3,6 +3,7 @@
+ #include_next <net/genetlink.h>
+ #include <linux/version.h>
+ 
++#if LINUX_VERSION_IS_LESS(5,2,0)
+ static inline void __bp_genl_info_userhdr_set(struct genl_info *info,
+ 					      void *userhdr)
+ {
+@@ -13,6 +14,7 @@ static inline void *__bp_genl_info_userhdr(struct genl_info *info)
+ {
+ 	return info->userhdr;
+ }
++#endif
+ 
+ #if LINUX_VERSION_IS_LESS(4,12,0)
+ #define GENL_SET_ERR_MSG(info, msg) NL_SET_ERR_MSG(genl_info_extack(info), msg)
+@@ -34,11 +36,13 @@ static inline struct netlink_ext_ack *genl_info_extack(struct genl_info *info)
+ #endif
+ }
+ 
++#if LINUX_VERSION_IS_LESS(5,2,0)
+ /* this gets put in place of info->userhdr, since we use that above */
+ static inline void *genl_info_userhdr(struct genl_info *info)
+ {
+ 	return (u8 *)info->genlhdr + GENL_HDRLEN;
+ }
++#endif
+ 
+ /* this is for patches we apply */
+ #if LINUX_VERSION_IS_LESS(3,7,0)
+diff --git a/compat/backport-4.0.c b/compat/backport-4.0.c
+index fbe0ddb..9e9db42 100644
+--- a/compat/backport-4.0.c
++++ b/compat/backport-4.0.c
+@@ -16,7 +16,7 @@
+ #include <linux/export.h>
+ #include <linux/trace_seq.h>
+ #include <linux/ftrace_event.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ /**
+  * hex_dump_to_buffer - convert a blob of data to "hex ASCII" in memory
+diff --git a/compat/backport-4.4.c b/compat/backport-4.4.c
+index 7966e94..bcceea0 100644
+--- a/compat/backport-4.4.c
++++ b/compat/backport-4.4.c
+@@ -18,7 +18,7 @@
+ #include <linux/tcp.h>
+ #include <net/ip.h>
+ #include <net/tso.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #ifdef CONFIG_DEBUG_FS
+ #if LINUX_VERSION_IS_LESS(4,3,0)
+diff --git a/compat/verification/pkcs7.asn1.c b/compat/verification/pkcs7.asn1.c
+deleted file mode 100644
+index d8c91f5..0000000
+--- a/compat/verification/pkcs7.asn1.c
++++ /dev/null
+@@ -1,355 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for pkcs7
+- */
+-#include <linux/asn1_ber_bytecode.h>
+-#include "pkcs7.asn1.h"
+-
+-enum pkcs7_actions {
+-	ACT_pkcs7_check_content_type = 0,
+-	ACT_pkcs7_extract_cert = 1,
+-	ACT_pkcs7_note_OID = 2,
+-	ACT_pkcs7_note_certificate_list = 3,
+-	ACT_pkcs7_note_content = 4,
+-	ACT_pkcs7_note_data = 5,
+-	ACT_pkcs7_note_signed_info = 6,
+-	ACT_pkcs7_note_signeddata_version = 7,
+-	ACT_pkcs7_note_signerinfo_version = 8,
+-	ACT_pkcs7_sig_note_authenticated_attr = 9,
+-	ACT_pkcs7_sig_note_digest_algo = 10,
+-	ACT_pkcs7_sig_note_issuer = 11,
+-	ACT_pkcs7_sig_note_pkey_algo = 12,
+-	ACT_pkcs7_sig_note_serial = 13,
+-	ACT_pkcs7_sig_note_set_of_authattrs = 14,
+-	ACT_pkcs7_sig_note_signature = 15,
+-	ACT_pkcs7_sig_note_skid = 16,
+-	NR__pkcs7_actions = 17
+-};
+-
+-static const asn1_action_t pkcs7_action_table[NR__pkcs7_actions] = {
+-	[   0] = pkcs7_check_content_type,
+-	[   1] = pkcs7_extract_cert,
+-	[   2] = pkcs7_note_OID,
+-	[   3] = pkcs7_note_certificate_list,
+-	[   4] = pkcs7_note_content,
+-	[   5] = pkcs7_note_data,
+-	[   6] = pkcs7_note_signed_info,
+-	[   7] = pkcs7_note_signeddata_version,
+-	[   8] = pkcs7_note_signerinfo_version,
+-	[   9] = pkcs7_sig_note_authenticated_attr,
+-	[  10] = pkcs7_sig_note_digest_algo,
+-	[  11] = pkcs7_sig_note_issuer,
+-	[  12] = pkcs7_sig_note_pkey_algo,
+-	[  13] = pkcs7_sig_note_serial,
+-	[  14] = pkcs7_sig_note_set_of_authattrs,
+-	[  15] = pkcs7_sig_note_signature,
+-	[  16] = pkcs7_sig_note_skid,
+-};
+-
+-static const unsigned char pkcs7_machine[] = {
+-	// PKCS7ContentInfo
+-	[   0] = ASN1_OP_MATCH,
+-	[   1] = _tag(UNIV, CONS, SEQ),
+-	// ContentType
+-	[   2] =  ASN1_OP_MATCH_ACT,
+-	[   3] =  _tag(UNIV, PRIM, OID),
+-	[   4] =  _action(ACT_pkcs7_note_OID),
+-	[   5] =  ASN1_OP_ACT,
+-	[   6] =  _action(ACT_pkcs7_check_content_type),
+-	[   7] =  ASN1_OP_MATCH_JUMP_OR_SKIP,		// content
+-	[   8] =  _tagn(CONT, CONS,  0),
+-	[   9] =  _jump_target(12),
+-	[  10] = ASN1_OP_END_SEQ,
+-	[  11] = ASN1_OP_COMPLETE,
+-
+-	// SignedData
+-	[  12] =  ASN1_OP_MATCH,
+-	[  13] =  _tag(UNIV, CONS, SEQ),
+-	[  14] =   ASN1_OP_MATCH_ACT,		// version
+-	[  15] =   _tag(UNIV, PRIM, INT),
+-	[  16] =   _action(ACT_pkcs7_note_signeddata_version),
+-	// DigestAlgorithmIdentifiers
+-	[  17] =   ASN1_OP_MATCH_JUMP_OR_SKIP,		// daSet
+-	[  18] =   _tag(UNIV, CONS, SET),
+-	[  19] =   _jump_target(61),
+-	[  20] =   ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// daSequence
+-	[  21] =   _tag(UNIV, CONS, SEQ),
+-	[  22] =   _jump_target(67),
+-	[  23] =   ASN1_OP_COND_FAIL,
+-	// ContentInfo
+-	[  24] =   ASN1_OP_MATCH,
+-	[  25] =   _tag(UNIV, CONS, SEQ),
+-	// ContentType
+-	[  26] =    ASN1_OP_MATCH_ACT,
+-	[  27] =    _tag(UNIV, PRIM, OID),
+-	[  28] =    _action(ACT_pkcs7_note_OID),
+-	[  29] =    ASN1_OP_ACT,
+-	[  30] =    _action(ACT_pkcs7_note_OID),
+-	[  31] =    ASN1_OP_MATCH_JUMP_OR_SKIP,		// content
+-	[  32] =    _tagn(CONT, CONS,  0),
+-	[  33] =    _jump_target(73),
+-	[  34] =   ASN1_OP_END_SEQ,
+-	[  35] =   ASN1_OP_ACT,
+-	[  36] =   _action(ACT_pkcs7_note_content),
+-	// ExtendedCertificatesAndCertificates
+-	[  37] =   ASN1_OP_MATCH_JUMP_OR_SKIP,		// certSet
+-	[  38] =   _tagn(CONT, CONS,  0),
+-	[  39] =   _jump_target(77),		// --> ExtendedCertificatesAndCertificates
+-	// Certificates
+-	[  40] =   ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// certSequence
+-	[  41] =   _tagn(CONT, CONS,  2),
+-	[  42] =   _jump_target(85),		// --> Certificates
+-	[  43] =   ASN1_OP_ACT,
+-	[  44] =   _action(ACT_pkcs7_note_certificate_list),
+-	// CertificateRevocationLists
+-	[  45] =   ASN1_OP_MATCH_JUMP_OR_SKIP,		// crlSet
+-	[  46] =   _tagn(CONT, CONS,  1),
+-	[  47] =   _jump_target(90),		// --> CertificateRevocationLists
+-	// CRLSequence
+-	[  48] =   ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// crlSequence
+-	[  49] =   _tagn(CONT, CONS,  3),
+-	[  50] =   _jump_target(96),		// --> CRLSequence
+-	// SignerInfos
+-	[  51] =   ASN1_OP_MATCH_JUMP_OR_SKIP,		// siSet
+-	[  52] =   _tag(UNIV, CONS, SET),
+-	[  53] =   _jump_target(102),
+-	[  54] =   ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// siSequence
+-	[  55] =   _tag(UNIV, CONS, SEQ),
+-	[  56] =   _jump_target(108),
+-	[  57] =   ASN1_OP_COND_FAIL,
+-	[  58] =  ASN1_OP_END_SEQ,
+-	[  59] = ASN1_OP_END_SEQ,
+-	[  60] = ASN1_OP_RETURN,
+-
+-	// DigestAlgorithmIdentifier
+-	[  61] =  ASN1_OP_MATCH_JUMP,
+-	[  62] =  _tag(UNIV, CONS, SEQ),
+-	[  63] =  _jump_target(114),		// --> DigestAlgorithmIdentifier
+-	[  64] = ASN1_OP_END_SET_OF,
+-	[  65] = _jump_target(61),
+-	[  66] = ASN1_OP_RETURN,
+-
+-	// DigestAlgorithmIdentifier
+-	[  67] =  ASN1_OP_MATCH_JUMP,
+-	[  68] =  _tag(UNIV, CONS, SEQ),
+-	[  69] =  _jump_target(114),		// --> DigestAlgorithmIdentifier
+-	[  70] = ASN1_OP_END_SEQ_OF,
+-	[  71] = _jump_target(67),
+-	[  72] = ASN1_OP_RETURN,
+-
+-	// Data
+-	[  73] =  ASN1_OP_MATCH_ANY_ACT,
+-	[  74] =  _action(ACT_pkcs7_note_data),
+-	[  75] = ASN1_OP_END_SEQ,
+-	[  76] = ASN1_OP_RETURN,
+-
+-	// ExtendedCertificateOrCertificate
+-	// Certificate
+-	[  77] =  ASN1_OP_MATCH_ANY_ACT_OR_SKIP,
+-	[  78] =  _action(ACT_pkcs7_extract_cert),
+-	// ExtendedCertificate
+-	// Certificate
+-	[  79] =  ASN1_OP_COND_MATCH_ANY_ACT_OR_SKIP,
+-	[  80] =  _action(ACT_pkcs7_extract_cert),
+-	[  81] =  ASN1_OP_COND_FAIL,
+-	[  82] = ASN1_OP_END_SET_OF,
+-	[  83] = _jump_target(77),
+-	[  84] = ASN1_OP_RETURN,
+-
+-	// Certificate
+-	[  85] =  ASN1_OP_MATCH_ANY_ACT,
+-	[  86] =  _action(ACT_pkcs7_extract_cert),
+-	[  87] = ASN1_OP_END_SEQ_OF,
+-	[  88] = _jump_target(85),
+-	[  89] = ASN1_OP_RETURN,
+-
+-	// CertificateList
+-	[  90] =  ASN1_OP_MATCH_JUMP,
+-	[  91] =  _tag(UNIV, CONS, SEQ),
+-	[  92] =  _jump_target(120),		// --> CertificateList
+-	[  93] = ASN1_OP_END_SET_OF,
+-	[  94] = _jump_target(90),
+-	[  95] = ASN1_OP_RETURN,
+-
+-	// CertificateList
+-	[  96] =  ASN1_OP_MATCH_JUMP,
+-	[  97] =  _tag(UNIV, CONS, SEQ),
+-	[  98] =  _jump_target(120),		// --> CertificateList
+-	[  99] = ASN1_OP_END_SEQ_OF,
+-	[ 100] = _jump_target(96),
+-	[ 101] = ASN1_OP_RETURN,
+-
+-	// SignerInfo
+-	[ 102] =  ASN1_OP_MATCH_JUMP,
+-	[ 103] =  _tag(UNIV, CONS, SEQ),
+-	[ 104] =  _jump_target(125),		// --> SignerInfo
+-	[ 105] = ASN1_OP_END_SET_OF,
+-	[ 106] = _jump_target(102),
+-	[ 107] = ASN1_OP_RETURN,
+-
+-	// SignerInfo
+-	[ 108] =  ASN1_OP_MATCH_JUMP,
+-	[ 109] =  _tag(UNIV, CONS, SEQ),
+-	[ 110] =  _jump_target(125),		// --> SignerInfo
+-	[ 111] = ASN1_OP_END_SEQ_OF,
+-	[ 112] = _jump_target(108),
+-	[ 113] = ASN1_OP_RETURN,
+-
+-	[ 114] =  ASN1_OP_MATCH_ACT,		// algorithm
+-	[ 115] =  _tag(UNIV, PRIM, OID),
+-	[ 116] =  _action(ACT_pkcs7_note_OID),
+-	[ 117] =  ASN1_OP_MATCH_ANY_OR_SKIP,		// parameters
+-	[ 118] = ASN1_OP_END_SEQ,
+-	[ 119] = ASN1_OP_RETURN,
+-
+-	// Certificate
+-	[ 120] =  ASN1_OP_MATCH_ANY_ACT,
+-	[ 121] =  _action(ACT_pkcs7_extract_cert),
+-	[ 122] = ASN1_OP_END_SEQ_OF,
+-	[ 123] = _jump_target(120),
+-	[ 124] = ASN1_OP_RETURN,
+-
+-	[ 125] =  ASN1_OP_MATCH_ACT,		// version
+-	[ 126] =  _tag(UNIV, PRIM, INT),
+-	[ 127] =  _action(ACT_pkcs7_note_signerinfo_version),
+-	// SignerIdentifier
+-	// IssuerAndSerialNumber
+-	[ 128] =  ASN1_OP_MATCH_JUMP_OR_SKIP,		// issuerAndSerialNumber
+-	[ 129] =  _tag(UNIV, CONS, SEQ),
+-	[ 130] =  _jump_target(169),		// --> IssuerAndSerialNumber
+-	// SubjectKeyIdentifier
+-	[ 131] =  ASN1_OP_COND_MATCH_ACT_OR_SKIP,		// subjectKeyIdentifier
+-	[ 132] =  _tagn(CONT, PRIM,  0),
+-	[ 133] =  _action(ACT_pkcs7_sig_note_skid),
+-	[ 134] =  ASN1_OP_COND_FAIL,
+-	// DigestAlgorithmIdentifier
+-	[ 135] =  ASN1_OP_MATCH_JUMP,
+-	[ 136] =  _tag(UNIV, CONS, SEQ),
+-	[ 137] =  _jump_target(114),		// --> DigestAlgorithmIdentifier
+-	[ 138] =  ASN1_OP_ACT,
+-	[ 139] =  _action(ACT_pkcs7_sig_note_digest_algo),
+-	// SetOfAuthenticatedAttribute
+-	[ 140] =  ASN1_OP_MATCH_JUMP_OR_SKIP,		// aaSet
+-	[ 141] =  _tagn(CONT, CONS,  0),
+-	[ 142] =  _jump_target(192),		// --> SetOfAuthenticatedAttribute
+-	[ 143] =  ASN1_OP_MAYBE_ACT,
+-	[ 144] =  _action(ACT_pkcs7_sig_note_set_of_authattrs),
+-	[ 145] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// aaSequence
+-	[ 146] =  _tagn(CONT, CONS,  2),
+-	[ 147] =  _jump_target(198),
+-	// DigestEncryptionAlgorithmIdentifier
+-	[ 148] =  ASN1_OP_MATCH,
+-	[ 149] =  _tag(UNIV, CONS, SEQ),
+-	[ 150] =   ASN1_OP_MATCH_ACT,		// algorithm
+-	[ 151] =   _tag(UNIV, PRIM, OID),
+-	[ 152] =   _action(ACT_pkcs7_note_OID),
+-	[ 153] =   ASN1_OP_MATCH_ANY_OR_SKIP,		// parameters
+-	[ 154] =  ASN1_OP_END_SEQ,
+-	[ 155] =  ASN1_OP_ACT,
+-	[ 156] =  _action(ACT_pkcs7_sig_note_pkey_algo),
+-	// EncryptedDigest
+-	[ 157] =  ASN1_OP_MATCH_ACT,
+-	[ 158] =  _tag(UNIV, PRIM, OTS),
+-	[ 159] =  _action(ACT_pkcs7_sig_note_signature),
+-	[ 160] =  ASN1_OP_MATCH_JUMP_OR_SKIP,		// uaSet
+-	[ 161] =  _tagn(CONT, CONS,  1),
+-	[ 162] =  _jump_target(207),
+-	[ 163] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// uaSequence
+-	[ 164] =  _tagn(CONT, CONS,  3),
+-	[ 165] =  _jump_target(213),
+-	[ 166] = ASN1_OP_END_SEQ_ACT,
+-	[ 167] = _action(ACT_pkcs7_note_signed_info),
+-	[ 168] = ASN1_OP_RETURN,
+-
+-	// Name
+-	[ 169] =  ASN1_OP_MATCH,
+-	[ 170] =  _tag(UNIV, CONS, SEQ),
+-	// RelativeDistinguishedName
+-	[ 171] =   ASN1_OP_MATCH,
+-	[ 172] =   _tag(UNIV, CONS, SET),
+-	// AttributeValueAssertion
+-	[ 173] =    ASN1_OP_MATCH,
+-	[ 174] =    _tag(UNIV, CONS, SEQ),
+-	[ 175] =     ASN1_OP_MATCH_ACT,		// attributeType
+-	[ 176] =     _tag(UNIV, PRIM, OID),
+-	[ 177] =     _action(ACT_pkcs7_note_OID),
+-	[ 178] =     ASN1_OP_MATCH_ANY,		// attributeValue
+-	[ 179] =    ASN1_OP_END_SEQ,
+-	[ 180] =   ASN1_OP_END_SET_OF,
+-	[ 181] =   _jump_target(173),
+-	[ 182] =  ASN1_OP_END_SEQ_OF,
+-	[ 183] =  _jump_target(171),
+-	[ 184] =  ASN1_OP_ACT,
+-	[ 185] =  _action(ACT_pkcs7_sig_note_issuer),
+-	// CertificateSerialNumber
+-	[ 186] =  ASN1_OP_MATCH,
+-	[ 187] =  _tag(UNIV, PRIM, INT),
+-	[ 188] =  ASN1_OP_ACT,
+-	[ 189] =  _action(ACT_pkcs7_sig_note_serial),
+-	[ 190] = ASN1_OP_END_SEQ,
+-	[ 191] = ASN1_OP_RETURN,
+-
+-	// AuthenticatedAttribute
+-	[ 192] =  ASN1_OP_MATCH_JUMP,
+-	[ 193] =  _tag(UNIV, CONS, SEQ),
+-	[ 194] =  _jump_target(219),		// --> AuthenticatedAttribute
+-	[ 195] = ASN1_OP_END_SET_OF,
+-	[ 196] = _jump_target(192),
+-	[ 197] = ASN1_OP_RETURN,
+-
+-	[ 198] =  ASN1_OP_MATCH,		// aaSequence
+-	[ 199] =  _tag(UNIV, CONS, SEQ),
+-	// AuthenticatedAttribute
+-	[ 200] =   ASN1_OP_MATCH_JUMP,
+-	[ 201] =   _tag(UNIV, CONS, SEQ),
+-	[ 202] =   _jump_target(219),		// --> AuthenticatedAttribute
+-	[ 203] =  ASN1_OP_END_SEQ_OF,
+-	[ 204] =  _jump_target(200),
+-	[ 205] = ASN1_OP_END_SEQ,
+-	[ 206] = ASN1_OP_RETURN,
+-
+-	// UnauthenticatedAttribute
+-	[ 207] =  ASN1_OP_MATCH_JUMP,
+-	[ 208] =  _tag(UNIV, CONS, SEQ),
+-	[ 209] =  _jump_target(230),		// --> UnauthenticatedAttribute
+-	[ 210] = ASN1_OP_END_SET_OF,
+-	[ 211] = _jump_target(207),
+-	[ 212] = ASN1_OP_RETURN,
+-
+-	// UnauthenticatedAttribute
+-	[ 213] =  ASN1_OP_MATCH_JUMP,
+-	[ 214] =  _tag(UNIV, CONS, SEQ),
+-	[ 215] =  _jump_target(230),		// --> UnauthenticatedAttribute
+-	[ 216] = ASN1_OP_END_SEQ_OF,
+-	[ 217] = _jump_target(213),
+-	[ 218] = ASN1_OP_RETURN,
+-
+-	[ 219] =  ASN1_OP_MATCH_ACT,		// type
+-	[ 220] =  _tag(UNIV, PRIM, OID),
+-	[ 221] =  _action(ACT_pkcs7_note_OID),
+-	[ 222] =  ASN1_OP_MATCH,		// values
+-	[ 223] =  _tag(UNIV, CONS, SET),
+-	[ 224] =   ASN1_OP_MATCH_ANY_ACT,
+-	[ 225] =   _action(ACT_pkcs7_sig_note_authenticated_attr),
+-	[ 226] =  ASN1_OP_END_SET_OF,
+-	[ 227] =  _jump_target(224),
+-	[ 228] = ASN1_OP_END_SEQ,
+-	[ 229] = ASN1_OP_RETURN,
+-
+-	[ 230] =  ASN1_OP_MATCH,		// type
+-	[ 231] =  _tag(UNIV, PRIM, OID),
+-	[ 232] =  ASN1_OP_MATCH,		// values
+-	[ 233] =  _tag(UNIV, CONS, SET),
+-	[ 234] =   ASN1_OP_MATCH_ANY,
+-	[ 235] =  ASN1_OP_END_SET_OF,
+-	[ 236] =  _jump_target(234),
+-	[ 237] = ASN1_OP_END_SEQ,
+-	[ 238] = ASN1_OP_RETURN,
+-};
+-
+-const struct asn1_decoder pkcs7_decoder = {
+-	.machine = pkcs7_machine,
+-	.machlen = sizeof(pkcs7_machine),
+-	.actions = pkcs7_action_table,
+-};
+diff --git a/compat/verification/pkcs7.asn1.h b/compat/verification/pkcs7.asn1.h
+deleted file mode 100644
+index b34e160..0000000
+--- a/compat/verification/pkcs7.asn1.h
++++ /dev/null
+@@ -1,27 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for pkcs7
+- */
+-#include <linux/asn1_decoder.h>
+-
+-extern const struct asn1_decoder pkcs7_decoder;
+-
+-extern int pkcs7_check_content_type(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_extract_cert(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_OID(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_certificate_list(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_content(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_data(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_signed_info(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_signeddata_version(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_note_signerinfo_version(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_authenticated_attr(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_digest_algo(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_issuer(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_pkey_algo(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_serial(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_set_of_authattrs(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_signature(void *, size_t, unsigned char, const void *, size_t);
+-extern int pkcs7_sig_note_skid(void *, size_t, unsigned char, const void *, size_t);
+-
+diff --git a/compat/verification/rsapubkey.asn1.c b/compat/verification/rsapubkey.asn1.c
+deleted file mode 100644
+index 6bb1994..0000000
+--- a/compat/verification/rsapubkey.asn1.c
++++ /dev/null
+@@ -1,38 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for rsapubkey
+- */
+-#include <linux/asn1_ber_bytecode.h>
+-#include "rsapubkey.asn1.h"
+-
+-enum rsapubkey_actions {
+-	ACT_rsa_get_e = 0,
+-	ACT_rsa_get_n = 1,
+-	NR__rsapubkey_actions = 2
+-};
+-
+-static const asn1_action_t rsapubkey_action_table[NR__rsapubkey_actions] = {
+-	[   0] = rsa_get_e,
+-	[   1] = rsa_get_n,
+-};
+-
+-static const unsigned char rsapubkey_machine[] = {
+-	// RsaPubKey
+-	[   0] = ASN1_OP_MATCH,
+-	[   1] = _tag(UNIV, CONS, SEQ),
+-	[   2] =  ASN1_OP_MATCH_ACT,		// n
+-	[   3] =  _tag(UNIV, PRIM, INT),
+-	[   4] =  _action(ACT_rsa_get_n),
+-	[   5] =  ASN1_OP_MATCH_ACT,		// e
+-	[   6] =  _tag(UNIV, PRIM, INT),
+-	[   7] =  _action(ACT_rsa_get_e),
+-	[   8] = ASN1_OP_END_SEQ,
+-	[   9] = ASN1_OP_COMPLETE,
+-};
+-
+-const struct asn1_decoder rsapubkey_decoder = {
+-	.machine = rsapubkey_machine,
+-	.machlen = sizeof(rsapubkey_machine),
+-	.actions = rsapubkey_action_table,
+-};
+diff --git a/compat/verification/rsapubkey.asn1.h b/compat/verification/rsapubkey.asn1.h
+deleted file mode 100644
+index 81a82d4..0000000
+--- a/compat/verification/rsapubkey.asn1.h
++++ /dev/null
+@@ -1,15 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for rsapubkey
+- */
+-#include <linux/asn1_decoder.h>
+-
+-extern const struct asn1_decoder rsapubkey_decoder;
+-
+-#define rsa_get_e LINUX_BACKPORT(rsa_get_e)
+-#define rsa_get_n LINUX_BACKPORT(rsa_get_n)
+-
+-extern int rsa_get_e(void *, size_t, unsigned char, const void *, size_t);
+-extern int rsa_get_n(void *, size_t, unsigned char, const void *, size_t);
+-
+diff --git a/compat/verification/x509.asn1.c b/compat/verification/x509.asn1.c
+deleted file mode 100644
+index 316c10e..0000000
+--- a/compat/verification/x509.asn1.c
++++ /dev/null
+@@ -1,182 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for x509
+- */
+-#include <linux/asn1_ber_bytecode.h>
+-#include "x509.asn1.h"
+-
+-enum x509_actions {
+-	ACT_x509_extract_key_data = 0,
+-	ACT_x509_extract_name_segment = 1,
+-	ACT_x509_note_OID = 2,
+-	ACT_x509_note_issuer = 3,
+-	ACT_x509_note_not_after = 4,
+-	ACT_x509_note_not_before = 5,
+-	ACT_x509_note_pkey_algo = 6,
+-	ACT_x509_note_serial = 7,
+-	ACT_x509_note_signature = 8,
+-	ACT_x509_note_subject = 9,
+-	ACT_x509_note_tbs_certificate = 10,
+-	ACT_x509_process_extension = 11,
+-	NR__x509_actions = 12
+-};
+-
+-static const asn1_action_t x509_action_table[NR__x509_actions] = {
+-	[   0] = x509_extract_key_data,
+-	[   1] = x509_extract_name_segment,
+-	[   2] = x509_note_OID,
+-	[   3] = x509_note_issuer,
+-	[   4] = x509_note_not_after,
+-	[   5] = x509_note_not_before,
+-	[   6] = x509_note_pkey_algo,
+-	[   7] = x509_note_serial,
+-	[   8] = x509_note_signature,
+-	[   9] = x509_note_subject,
+-	[  10] = x509_note_tbs_certificate,
+-	[  11] = x509_process_extension,
+-};
+-
+-static const unsigned char x509_machine[] = {
+-	// Certificate
+-	[   0] = ASN1_OP_MATCH,
+-	[   1] = _tag(UNIV, CONS, SEQ),
+-	// TBSCertificate
+-	[   2] =  ASN1_OP_MATCH,
+-	[   3] =  _tag(UNIV, CONS, SEQ),
+-	[   4] =   ASN1_OP_MATCH_JUMP_OR_SKIP,		// version
+-	[   5] =   _tagn(CONT, CONS,  0),
+-	[   6] =   _jump_target(70),
+-	// CertificateSerialNumber
+-	[   7] =   ASN1_OP_MATCH,
+-	[   8] =   _tag(UNIV, PRIM, INT),
+-	[   9] =   ASN1_OP_ACT,
+-	[  10] =   _action(ACT_x509_note_serial),
+-	// AlgorithmIdentifier
+-	[  11] =   ASN1_OP_MATCH_JUMP,
+-	[  12] =   _tag(UNIV, CONS, SEQ),
+-	[  13] =   _jump_target(74),		// --> AlgorithmIdentifier
+-	[  14] =   ASN1_OP_ACT,
+-	[  15] =   _action(ACT_x509_note_pkey_algo),
+-	// Name
+-	[  16] =   ASN1_OP_MATCH_JUMP,
+-	[  17] =   _tag(UNIV, CONS, SEQ),
+-	[  18] =   _jump_target(80),		// --> Name
+-	[  19] =   ASN1_OP_ACT,
+-	[  20] =   _action(ACT_x509_note_issuer),
+-	// Validity
+-	[  21] =   ASN1_OP_MATCH,
+-	[  22] =   _tag(UNIV, CONS, SEQ),
+-	// Time
+-	[  23] =    ASN1_OP_MATCH_OR_SKIP,		// utcTime
+-	[  24] =    _tag(UNIV, PRIM, UNITIM),
+-	[  25] =    ASN1_OP_COND_MATCH_OR_SKIP,		// generalTime
+-	[  26] =    _tag(UNIV, PRIM, GENTIM),
+-	[  27] =    ASN1_OP_COND_FAIL,
+-	[  28] =    ASN1_OP_ACT,
+-	[  29] =    _action(ACT_x509_note_not_before),
+-	// Time
+-	[  30] =    ASN1_OP_MATCH_OR_SKIP,		// utcTime
+-	[  31] =    _tag(UNIV, PRIM, UNITIM),
+-	[  32] =    ASN1_OP_COND_MATCH_OR_SKIP,		// generalTime
+-	[  33] =    _tag(UNIV, PRIM, GENTIM),
+-	[  34] =    ASN1_OP_COND_FAIL,
+-	[  35] =    ASN1_OP_ACT,
+-	[  36] =    _action(ACT_x509_note_not_after),
+-	[  37] =   ASN1_OP_END_SEQ,
+-	// Name
+-	[  38] =   ASN1_OP_MATCH_JUMP,
+-	[  39] =   _tag(UNIV, CONS, SEQ),
+-	[  40] =   _jump_target(80),		// --> Name
+-	[  41] =   ASN1_OP_ACT,
+-	[  42] =   _action(ACT_x509_note_subject),
+-	// SubjectPublicKeyInfo
+-	[  43] =   ASN1_OP_MATCH,
+-	[  44] =   _tag(UNIV, CONS, SEQ),
+-	// AlgorithmIdentifier
+-	[  45] =    ASN1_OP_MATCH_JUMP,
+-	[  46] =    _tag(UNIV, CONS, SEQ),
+-	[  47] =    _jump_target(74),		// --> AlgorithmIdentifier
+-	[  48] =    ASN1_OP_MATCH_ACT,		// subjectPublicKey
+-	[  49] =    _tag(UNIV, PRIM, BTS),
+-	[  50] =    _action(ACT_x509_extract_key_data),
+-	[  51] =   ASN1_OP_END_SEQ,
+-	// UniqueIdentifier
+-	[  52] =   ASN1_OP_MATCH_OR_SKIP,		// issuerUniqueID
+-	[  53] =   _tagn(CONT, PRIM,  1),
+-	// UniqueIdentifier
+-	[  54] =   ASN1_OP_MATCH_OR_SKIP,		// subjectUniqueID
+-	[  55] =   _tagn(CONT, PRIM,  2),
+-	[  56] =   ASN1_OP_MATCH_JUMP_OR_SKIP,		// extensions
+-	[  57] =   _tagn(CONT, CONS,  3),
+-	[  58] =   _jump_target(95),
+-	[  59] =  ASN1_OP_END_SEQ,
+-	[  60] =  ASN1_OP_ACT,
+-	[  61] =  _action(ACT_x509_note_tbs_certificate),
+-	// AlgorithmIdentifier
+-	[  62] =  ASN1_OP_MATCH_JUMP,
+-	[  63] =  _tag(UNIV, CONS, SEQ),
+-	[  64] =  _jump_target(74),		// --> AlgorithmIdentifier
+-	[  65] =  ASN1_OP_MATCH_ACT,		// signature
+-	[  66] =  _tag(UNIV, PRIM, BTS),
+-	[  67] =  _action(ACT_x509_note_signature),
+-	[  68] = ASN1_OP_END_SEQ,
+-	[  69] = ASN1_OP_COMPLETE,
+-
+-	// Version
+-	[  70] =  ASN1_OP_MATCH,
+-	[  71] =  _tag(UNIV, PRIM, INT),
+-	[  72] = ASN1_OP_END_SEQ,
+-	[  73] = ASN1_OP_RETURN,
+-
+-	[  74] =  ASN1_OP_MATCH_ACT,		// algorithm
+-	[  75] =  _tag(UNIV, PRIM, OID),
+-	[  76] =  _action(ACT_x509_note_OID),
+-	[  77] =  ASN1_OP_MATCH_ANY_OR_SKIP,		// parameters
+-	[  78] = ASN1_OP_END_SEQ,
+-	[  79] = ASN1_OP_RETURN,
+-
+-	// RelativeDistinguishedName
+-	[  80] =  ASN1_OP_MATCH,
+-	[  81] =  _tag(UNIV, CONS, SET),
+-	// AttributeValueAssertion
+-	[  82] =   ASN1_OP_MATCH,
+-	[  83] =   _tag(UNIV, CONS, SEQ),
+-	[  84] =    ASN1_OP_MATCH_ACT,		// attributeType
+-	[  85] =    _tag(UNIV, PRIM, OID),
+-	[  86] =    _action(ACT_x509_note_OID),
+-	[  87] =    ASN1_OP_MATCH_ANY_ACT,		// attributeValue
+-	[  88] =    _action(ACT_x509_extract_name_segment),
+-	[  89] =   ASN1_OP_END_SEQ,
+-	[  90] =  ASN1_OP_END_SET_OF,
+-	[  91] =  _jump_target(82),
+-	[  92] = ASN1_OP_END_SEQ_OF,
+-	[  93] = _jump_target(80),
+-	[  94] = ASN1_OP_RETURN,
+-
+-	// Extensions
+-	[  95] =  ASN1_OP_MATCH,
+-	[  96] =  _tag(UNIV, CONS, SEQ),
+-	// Extension
+-	[  97] =   ASN1_OP_MATCH,
+-	[  98] =   _tag(UNIV, CONS, SEQ),
+-	[  99] =    ASN1_OP_MATCH_ACT,		// extnid
+-	[ 100] =    _tag(UNIV, PRIM, OID),
+-	[ 101] =    _action(ACT_x509_note_OID),
+-	[ 102] =    ASN1_OP_MATCH_OR_SKIP,		// critical
+-	[ 103] =    _tag(UNIV, PRIM, BOOL),
+-	[ 104] =    ASN1_OP_MATCH_ACT,		// extnValue
+-	[ 105] =    _tag(UNIV, PRIM, OTS),
+-	[ 106] =    _action(ACT_x509_process_extension),
+-	[ 107] =   ASN1_OP_END_SEQ,
+-	[ 108] =  ASN1_OP_END_SEQ_OF,
+-	[ 109] =  _jump_target(97),
+-	[ 110] = ASN1_OP_END_SEQ,
+-	[ 111] = ASN1_OP_RETURN,
+-};
+-
+-const struct asn1_decoder x509_decoder = {
+-	.machine = x509_machine,
+-	.machlen = sizeof(x509_machine),
+-	.actions = x509_action_table,
+-};
+diff --git a/compat/verification/x509.asn1.h b/compat/verification/x509.asn1.h
+deleted file mode 100644
+index 4f32a25..0000000
+--- a/compat/verification/x509.asn1.h
++++ /dev/null
+@@ -1,22 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for x509
+- */
+-#include <linux/asn1_decoder.h>
+-
+-extern const struct asn1_decoder x509_decoder;
+-
+-extern int x509_extract_key_data(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_extract_name_segment(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_OID(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_issuer(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_not_after(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_not_before(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_pkey_algo(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_serial(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_signature(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_subject(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_tbs_certificate(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_process_extension(void *, size_t, unsigned char, const void *, size_t);
+-
+diff --git a/compat/verification/x509_akid.asn1.c b/compat/verification/x509_akid.asn1.c
+deleted file mode 100644
+index 10f4802..0000000
+--- a/compat/verification/x509_akid.asn1.c
++++ /dev/null
+@@ -1,144 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for x509_akid
+- */
+-#include <linux/asn1_ber_bytecode.h>
+-#include "x509_akid.asn1.h"
+-
+-enum x509_akid_actions {
+-	ACT_x509_akid_note_kid = 0,
+-	ACT_x509_akid_note_name = 1,
+-	ACT_x509_akid_note_serial = 2,
+-	ACT_x509_extract_name_segment = 3,
+-	ACT_x509_note_OID = 4,
+-	NR__x509_akid_actions = 5
+-};
+-
+-static const asn1_action_t x509_akid_action_table[NR__x509_akid_actions] = {
+-	[   0] = x509_akid_note_kid,
+-	[   1] = x509_akid_note_name,
+-	[   2] = x509_akid_note_serial,
+-	[   3] = x509_extract_name_segment,
+-	[   4] = x509_note_OID,
+-};
+-
+-static const unsigned char x509_akid_machine[] = {
+-	// AuthorityKeyIdentifier
+-	[   0] = ASN1_OP_MATCH,
+-	[   1] = _tag(UNIV, CONS, SEQ),
+-	// KeyIdentifier
+-	[   2] =  ASN1_OP_MATCH_ACT_OR_SKIP,		// keyIdentifier
+-	[   3] =  _tagn(CONT, PRIM,  0),
+-	[   4] =  _action(ACT_x509_akid_note_kid),
+-	// GeneralNames
+-	[   5] =  ASN1_OP_MATCH_JUMP_OR_SKIP,		// authorityCertIssuer
+-	[   6] =  _tagn(CONT, CONS,  1),
+-	[   7] =  _jump_target(13),		// --> GeneralNames
+-	// CertificateSerialNumber
+-	[   8] =  ASN1_OP_MATCH_ACT_OR_SKIP,		// authorityCertSerialNumber
+-	[   9] =  _tagn(CONT, PRIM,  2),
+-	[  10] =  _action(ACT_x509_akid_note_serial),
+-	[  11] = ASN1_OP_END_SEQ,
+-	[  12] = ASN1_OP_COMPLETE,
+-
+-	// GeneralName
+-	[  13] =  ASN1_OP_MATCH_JUMP_OR_SKIP,		// otherName
+-	[  14] =  _tagn(CONT, CONS,  0),
+-	[  15] =  _jump_target(44),
+-	[  16] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// rfc822Name
+-	[  17] =  _tagn(CONT, CONS,  1),
+-	[  18] =  _jump_target(47),
+-	[  19] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// dNSName
+-	[  20] =  _tagn(CONT, CONS,  2),
+-	[  21] =  _jump_target(51),
+-	[  22] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// x400Address
+-	[  23] =  _tagn(CONT, CONS,  3),
+-	[  24] =  _jump_target(55),
+-	[  25] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// directoryName
+-	[  26] =  _tagn(CONT, CONS,  4),
+-	[  27] =  _jump_target(58),
+-	[  28] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// ediPartyName
+-	[  29] =  _tagn(CONT, CONS,  5),
+-	[  30] =  _jump_target(78),
+-	[  31] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// uniformResourceIdentifier
+-	[  32] =  _tagn(CONT, CONS,  6),
+-	[  33] =  _jump_target(81),
+-	[  34] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// iPAddress
+-	[  35] =  _tagn(CONT, CONS,  7),
+-	[  36] =  _jump_target(85),
+-	[  37] =  ASN1_OP_COND_MATCH_JUMP_OR_SKIP,		// registeredID
+-	[  38] =  _tagn(CONT, CONS,  8),
+-	[  39] =  _jump_target(89),
+-	[  40] =  ASN1_OP_COND_FAIL,
+-	[  41] = ASN1_OP_END_SEQ_OF,
+-	[  42] = _jump_target(13),
+-	[  43] = ASN1_OP_RETURN,
+-
+-	[  44] =  ASN1_OP_MATCH_ANY,		// otherName
+-	[  45] = ASN1_OP_END_SEQ,
+-	[  46] = ASN1_OP_RETURN,
+-
+-	[  47] =  ASN1_OP_MATCH,		// rfc822Name
+-	[  48] =  _tag(UNIV, PRIM, IA5STR),
+-	[  49] = ASN1_OP_END_SEQ,
+-	[  50] = ASN1_OP_RETURN,
+-
+-	[  51] =  ASN1_OP_MATCH,		// dNSName
+-	[  52] =  _tag(UNIV, PRIM, IA5STR),
+-	[  53] = ASN1_OP_END_SEQ,
+-	[  54] = ASN1_OP_RETURN,
+-
+-	[  55] =  ASN1_OP_MATCH_ANY,		// x400Address
+-	[  56] = ASN1_OP_END_SEQ,
+-	[  57] = ASN1_OP_RETURN,
+-
+-	// Name
+-	[  58] =  ASN1_OP_MATCH,
+-	[  59] =  _tag(UNIV, CONS, SEQ),
+-	// RelativeDistinguishedName
+-	[  60] =   ASN1_OP_MATCH,
+-	[  61] =   _tag(UNIV, CONS, SET),
+-	// AttributeValueAssertion
+-	[  62] =    ASN1_OP_MATCH,
+-	[  63] =    _tag(UNIV, CONS, SEQ),
+-	[  64] =     ASN1_OP_MATCH_ACT,		// attributeType
+-	[  65] =     _tag(UNIV, PRIM, OID),
+-	[  66] =     _action(ACT_x509_note_OID),
+-	[  67] =     ASN1_OP_MATCH_ANY_ACT,		// attributeValue
+-	[  68] =     _action(ACT_x509_extract_name_segment),
+-	[  69] =    ASN1_OP_END_SEQ,
+-	[  70] =   ASN1_OP_END_SET_OF,
+-	[  71] =   _jump_target(62),
+-	[  72] =  ASN1_OP_END_SEQ_OF,
+-	[  73] =  _jump_target(60),
+-	[  74] =  ASN1_OP_ACT,
+-	[  75] =  _action(ACT_x509_akid_note_name),
+-	[  76] = ASN1_OP_END_SEQ,
+-	[  77] = ASN1_OP_RETURN,
+-
+-	[  78] =  ASN1_OP_MATCH_ANY,		// ediPartyName
+-	[  79] = ASN1_OP_END_SEQ,
+-	[  80] = ASN1_OP_RETURN,
+-
+-	[  81] =  ASN1_OP_MATCH,		// uniformResourceIdentifier
+-	[  82] =  _tag(UNIV, PRIM, IA5STR),
+-	[  83] = ASN1_OP_END_SEQ,
+-	[  84] = ASN1_OP_RETURN,
+-
+-	[  85] =  ASN1_OP_MATCH,		// iPAddress
+-	[  86] =  _tag(UNIV, PRIM, OTS),
+-	[  87] = ASN1_OP_END_SEQ,
+-	[  88] = ASN1_OP_RETURN,
+-
+-	[  89] =  ASN1_OP_MATCH,		// registeredID
+-	[  90] =  _tag(UNIV, PRIM, OID),
+-	[  91] = ASN1_OP_END_SEQ,
+-	[  92] = ASN1_OP_RETURN,
+-};
+-
+-const struct asn1_decoder x509_akid_decoder = {
+-	.machine = x509_akid_machine,
+-	.machlen = sizeof(x509_akid_machine),
+-	.actions = x509_akid_action_table,
+-};
+diff --git a/compat/verification/x509_akid.asn1.h b/compat/verification/x509_akid.asn1.h
+deleted file mode 100644
+index 92914da..0000000
+--- a/compat/verification/x509_akid.asn1.h
++++ /dev/null
+@@ -1,15 +0,0 @@
+-/*
+- * Automatically generated by asn1_compiler.  Do not edit
+- *
+- * ASN.1 parser for x509_akid
+- */
+-#include <linux/asn1_decoder.h>
+-
+-extern const struct asn1_decoder x509_akid_decoder;
+-
+-extern int x509_akid_note_kid(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_akid_note_name(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_akid_note_serial(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_extract_name_segment(void *, size_t, unsigned char, const void *, size_t);
+-extern int x509_note_OID(void *, size_t, unsigned char, const void *, size_t);
+-
+diff --git a/drivers/net/wireless/intel/iwlwav/Makefile b/drivers/net/wireless/intel/iwlwav/Makefile
+index 7ab6548..dec28c9 100644
+--- a/drivers/net/wireless/intel/iwlwav/Makefile
++++ b/drivers/net/wireless/intel/iwlwav/Makefile
+@@ -5,8 +5,17 @@
+ obj-$(CPTCFG_IWLWAV)	+= tools/mtlkroot/
+ obj-$(CPTCFG_IWLWAV)    += mtlk.o
+ 
++abs_top		:= $(src)
++abs_builddir		:= $(src)
++logger_origin_name	:= mtlk
++logger_binary_name	:= mtlk.o
++logger_origin_id	:= 8
++
+ ifeq ($(CPTCFG_BACKPORTED_WIRELESS),y)
+-	CC:=$(src)/support/mtlkfront.sh $(CC)
++override CC := abs_top_srcdir=$(abs_top) abs_builddir=$(abs_builddir) \
++  abs_logprep_srcdir=$(abs_top)/tools/rtlogger/logprep logger_origin_name=$(logger_origin_name) \
++  logger_binary_name=$(logger_binary_name) logger_origin_id=$(logger_origin_id) \
++  $(abs_top)/support/mtlkfront.sh $(CC)
+ ifeq ($(UGW_DRIVER_VERSION),)
+ 	_REVISION_VERSION := $(shell $(src)/support/revision_info.sh $(src)/../../../../.. base)
+ else
+@@ -100,7 +109,7 @@ mtlk-objs += wireless/driver/eth_parser.o
+ # Based on generated c file and therfore should be compiled last
+ mtlk-objs += tools/rtlogger/shared/logmacro_database.o
+ 
+-ccflags-y += -DLOG_LOCAL_OID=8 -DMTLK_COPYRIGHT="\"\"" -DMTLK_SOURCE_VERSION="\"$(_MTLK_VERSION).$(_REVISION_VERSION)\"" -Wno-multichar -Werror
++ccflags-y += -DLOG_LOCAL_OID=8 -DMTLK_COPYRIGHT="\"\"" -DMTLK_SOURCE_VERSION="\"$(_MTLK_VERSION).$(_REVISION_VERSION)\"" -Wno-multichar
+ ccflags-y += -I$(src)
+ ccflags-y += -I$(src)/wireless/driver
+ ccflags-y += -I$(src)/wireless/driver/linux
+diff --git a/drivers/net/wireless/intel/iwlwav/support/mtlkfront.sh b/drivers/net/wireless/intel/iwlwav/support/mtlkfront.sh
+index e32b521..1a779b0 100755
+--- a/drivers/net/wireless/intel/iwlwav/support/mtlkfront.sh
++++ b/drivers/net/wireless/intel/iwlwav/support/mtlkfront.sh
+@@ -1,3 +1,16 @@
++#/******************************************************************************
++#
++#         Copyright (c) 2020-2022, MaxLinear, Inc.
++#         Copyright 2016 - 2020 Intel Corporation
++#         Copyright 2015 - 2016 Lantiq Beteiligungs-GmbH & Co. KG
++#         Copyright 2009 - 2014 Lantiq Deutschland GmbH
++#         Copyright 2007 - 2008 Infineon Technologies AG
++#
++#  For licensing information, see the file 'LICENSE' in the root folder of
++#  this software module.
++#
++#*******************************************************************************/
++
+ #!/bin/sh
+ 
+ #Basic Script configuration
+@@ -151,9 +164,6 @@ $*
+ END
+ `
+ 
+-abs_builddir="$(dirname $FILE_NAME)"
+-abs_srcdir="$abs_builddir"
+-
+ echo "  MF      $FILE_NAME"
+ 
+ #If file is .C of .CPP and compilation do preprocessing with logprep
+@@ -165,12 +175,12 @@ if logger_preprocessing_enabled && \
+   MKDEP_CMD=`echo $* |                                                                           \
+              sed -e's|-M[TF][[:space:]][[:space:]]*[^[:space:]][^[:space:]]*||g'                 \
+                  -e's|\(-Wp,\)*-M[DP][[:space:]][[:space:]]*||g'                                 \
+-                 -e's|\(-Wp,\)*-M[DP]\,[^[:space:]]*||g'                                         \
++                 -e's|\(-Wp,\)*-MM\?[DP]\,[^[:space:]]*||g'                                         \
+                  -e"s|-o[[:space:]][[:space:]]*[^[:space:]][^[:space:]]*| -D__MTLK_DEPENDENCY_GENERATION_PATH -MM -MT $FILE_NAME|g"`
+ 
+-  # Create logmacros.[ch] and loggroups.h because source code depends on them
+-  for file in $abs_top/logmacros.h $abs_top/logmacros.c $abs_top/loggroups.h; do
+-    test -e $file || touch $file
++  # Create logmacros.h and loggroups.h because source code depends on them
++  for file in $abs_builddir/logmacros.h $abs_top_srcdir/loggroups.h ; do
++    test -e $file || touch -m -t 198001010000.00 $file
+   done
+ 
+   TOP_SRCDIR=`readlink -f $abs_top_srcdir`
+@@ -181,6 +191,8 @@ if logger_preprocessing_enabled && \
+         grep -v '\\.mod\\.c$'                        | \
+         sed 's/\\\\//'                               | \
+         grep -v 'logmacros\\.[hc]'                   | \
++        grep -v 'loggroups\\.h'                      | \
++        grep -v '/shared_mbss_mac/'                  | \
+         xargs -n 1 -r readlink -f                    | \
+         grep $TOP_SRCDIR`
+ 
+@@ -193,21 +205,20 @@ if logger_preprocessing_enabled && \
+ 	      (test x$print_when_checking = xy) && ( (test -e $TIMESTAMP_FILE && echo "    CK [M] $file") || echo "    CK    $file" )
+ 	      check_mtlk_inc $file || exit $?
+ 	      (test x$print_when_preprocessing = xy) && ( (test -e $TIMESTAMP_FILE && echo "    LP [M] $file") || echo "    LP    $file" )
+-	      perl $abs_tools_srcdir/rtlogger/logprep/logprep.pl gcc \
+-	                                                         $logger_origin_id $logger_origin_name \
+-	                                                         $abs_top/loggroups.h $abs_top/logmacros.h \
+-	                                                         $abs_top/logmacros.c $abs_builddir/$logger_origin_name.scd $logger_binary_name \
+-	                                                         < $file || { echo Logprep error while processing file $file && exit 1; }
+-	      #Do not rebuild all sources because of loggger database changes
+-	      touch -m -t 198001010000.00 $abs_top/loggroups.h $abs_top/logmacros.c $abs_top/logmacros.h
+-	      #Make sure logmacro_database.o will rebuild because it could be that new macros were added
+-	      find $abs_top -name logmacro_database.c | xargs touch 2>/dev/null
+-	
++	      perl $abs_logprep_srcdir/logprep.pl gcc \
++	                                          $logger_origin_id $logger_origin_name \
++	                                          $abs_top_srcdir/loggroups.h $abs_builddir/logmacros.h \
++	                                          $abs_builddir/logmacros.c $abs_builddir/$logger_origin_name.scd $logger_binary_name \
++	                                          < $file || { echo Logprep error while processing file $file && exit 1; }
++
+ 	      mkdir -p `dirname $TIMESTAMP_FILE` && touch $TIMESTAMP_FILE
+ 	    fi
+     fi
+   done
+ 
++  #Do not rebuild all sources because of loggger database changes
++  touch -m -t 198001010000.00 $abs_builddir/logmacros.h $abs_top_srcdir/loggroups.h
++
+ fi;
+ 
+ (test x$trace_commands = xy) && (echo "MTLKFRONT invoked for: $*" 1>&2)
+diff --git a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/logdrv_osdep.c b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/logdrv_osdep.c
+index c4be036..42d3974 100644
+--- a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/logdrv_osdep.c
++++ b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/logdrv_osdep.c
+@@ -168,7 +168,7 @@ mtlk_cdev_t mtlk_log_dev;
+ struct file_operations mtlk_log_fops =
+ {
+   .owner =     THIS_MODULE,
+-  .llseek =    no_llseek,
++  .llseek =    noop_llseek,
+   .open =      cdev_log_open,
+   .release =   cdev_log_release,
+   .read =      cdev_log_read,
+@@ -266,21 +266,19 @@ mtlk_log_on_cleanup(void)
+   MTLK_CLEANUP_END(logdrv_osdep, MTLK_OBJ_PTR(&log_data_osdep));
+ }
+ 
+-static const struct file_operations logger_debug_fops = {
+-  .owner      = THIS_MODULE,
+-  .open       = logger_debug_open,
+-  .read       = seq_read,
+-  .llseek     = seq_lseek,
+-  .release    = single_release,
+-  .write      = logger_debug_write
++static const struct proc_ops logger_debug_fops = {
++  .proc_open    = logger_debug_open,
++  .proc_read    = seq_read,
++  .proc_lseek   = seq_lseek,
++  .proc_release = single_release,
++  .proc_write   = logger_debug_write
+ };
+ 
+-static struct file_operations logger_stat_fops = {
+-  .owner      = THIS_MODULE,
+-  .open       = logger_stat_open,
+-  .read       = seq_read,
+-  .llseek     = seq_lseek,
+-  .release    = single_release,
++static struct proc_ops logger_stat_fops = {
++  .proc_open    = logger_stat_open,
++  .proc_read    = seq_read,
++  .proc_lseek   = seq_lseek,
++  .proc_release = single_release,
+ };
+ 
+ /* --- HW RT-Logger --------------------------------------------- */
+@@ -323,13 +321,12 @@ FINISH:
+   return result;
+ }
+ 
+-static const struct file_operations logger_rtlog_fops = {
+-  .owner      = THIS_MODULE,
+-  .open       = logger_rtlog_open,
+-  .read       = seq_read,
+-  .llseek     = seq_lseek,
+-  .release    = single_release,
+-  .write      = logger_rtlog_write
++static const struct proc_ops logger_rtlog_fops = {
++  .proc_open    = logger_rtlog_open,
++  .proc_read    = seq_read,
++  .proc_lseek   = seq_lseek,
++  .proc_release = single_release,
++  .proc_write   = logger_rtlog_write
+ };
+ 
+ static int
+diff --git a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/mtlkcdev.c b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/mtlkcdev.c
+index a88f697..d9b17f8 100644
+--- a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/mtlkcdev.c
++++ b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/mtlkcdev.c
+@@ -292,7 +292,7 @@ _mtlk_cdev_unlocked_ioctl (struct file  *filp,
+ static struct file_operations _mtlk_cdev_fops =
+ {
+   .owner          = THIS_MODULE,
+-  .llseek         = no_llseek,
++  .llseek         = noop_llseek,
+   .open           = _mtlk_cdev_open,
+   .release        = _mtlk_cdev_release,
+ 
+diff --git a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
+index ce107f5..8cfced8 100644
+--- a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
++++ b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
+@@ -125,7 +125,6 @@ int mtlk_nl_bt_acs_init(void)
+   bt_acs_nl_cfg.groups = NETLINK_BT_ACS_GROUP_LAST;
+   bt_acs_nl_cfg.flags = 0;
+   bt_acs_nl_cfg.input = &bt_acs_nl_input;
+-  bt_acs_nl_cfg.cb_mutex = &bt_acs_nl_mutex;
+   bt_acs_nl_cfg.bind = &bt_acs_nl_bind;
+ 
+   bt_acs_nl_sock = netlink_kernel_create(&init_net, NETLINK_BT_ACS, &bt_acs_nl_cfg);
+diff --git a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/log_drv.c b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/log_drv.c
+index eadb080..95d21ac 100644
+--- a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/log_drv.c
++++ b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/log_drv.c
+@@ -1415,10 +1415,10 @@ cs_end:
+ 
+ uint32 mtlk_log_get_timestamp(void)
+ {
+-    struct timespec ts;
++    struct timespec64 ts;
+     uint32 t_usec;
+ 
+-    getnstimeofday(&ts);
++    ktime_get_real_ts64(&ts);
+     t_usec  = __TIMESPEC_TO_US(&ts);
+ 
+     return t_usec;
+diff --git a/drivers/net/wireless/intel/iwlwav/tools/shared/mtlk_osal.h b/drivers/net/wireless/intel/iwlwav/tools/shared/mtlk_osal.h
+index 525d62b..7220ae8 100644
+--- a/drivers/net/wireless/intel/iwlwav/tools/shared/mtlk_osal.h
++++ b/drivers/net/wireless/intel/iwlwav/tools/shared/mtlk_osal.h
+@@ -413,7 +413,7 @@ static __INLINE void   mtlk_osal_thread_cleanup(mtlk_osal_thread_t *thread);
+ * String operations abstraction
+ ***********************************************************************/
+ /*!
+-\fn       size_t mtlk_osal_strlcpy(char *dest, const char *src, size_t n)
++\fn       size_t mtlk_osal_strscpy(char *dest, const char *src, size_t n)
+ \brief    function copies up to size-1 characters from the NUL-terminated string src to dst.
+           Resulting string is always NUL-terminated.
+ 
+@@ -423,7 +423,7 @@ static __INLINE void   mtlk_osal_thread_cleanup(mtlk_osal_thread_t *thread);
+ 
+ \return the lentgh of src.
+ */
+-size_t mtlk_osal_strlcpy(char *dest, const char *src, size_t n);
++size_t mtlk_osal_strscpy(char *dest, const char *src, size_t n);
+ 
+ 
+ /*!
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/core.c b/drivers/net/wireless/intel/iwlwav/wireless/driver/core.c
+index 0196fff..540d6a5 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/core.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/core.c
+@@ -17,6 +17,7 @@
+  *
+  */
+ #include "mtlkinc.h"
++#include <linux/if_arp.h>
+ 
+ #include "core_priv.h"
+ #include "mtlk_df.h"
+@@ -10030,16 +10031,6 @@ _mtlk_slow_ctx_init(struct nic_slow_ctx *slow_ctx, struct nic* nic)
+ static int
+ mtlk_core_crypto_cleanup (mtlk_core_t *core)
+ {
+-struct nic_slow_ctx *slow_ctx = core->slow_ctx;
+-
+-  if(slow_ctx->wep_rx){
+-    crypto_free_cipher(slow_ctx->wep_rx);
+-  }
+-
+-  if(slow_ctx->wep_tx){
+-    crypto_free_cipher(slow_ctx->wep_tx);
+-  }
+-
+   return MTLK_ERR_OK;
+ }
+ 
+@@ -10051,19 +10042,6 @@ struct nic_slow_ctx *slow_ctx = core->slow_ctx;
+   /* start WEP IV from a random value */
+   get_random_bytes(&slow_ctx->wep_iv, IEEE80211_WEP_IV_LEN);
+ 
+-  slow_ctx->wep_rx = crypto_alloc_cipher("arc4", 0, CRYPTO_ALG_ASYNC);
+-  if(!slow_ctx->wep_rx){
+-    ELOG_D("CID-%04x: Can't allocate wep cipher RX", mtlk_vap_get_oid(core->vap_handle));
+-    return MTLK_ERR_UNKNOWN;
+-  }
+-
+-  slow_ctx->wep_tx = crypto_alloc_cipher("arc4", 0, CRYPTO_ALG_ASYNC);
+-  if(!slow_ctx->wep_tx){
+-    ELOG_D("CID-%04x: Can't allocate wep cipher TX", mtlk_vap_get_oid(core->vap_handle));
+-    crypto_free_cipher(slow_ctx->wep_rx);
+-    return MTLK_ERR_UNKNOWN;
+-  }
+-
+   return MTLK_ERR_OK;
+ }
+ 
+@@ -10093,10 +10071,8 @@ int i;
+   wave_memcpy(rc4key + IEEE80211_WEP_IV_WO_IDX_LEN, sizeof(rc4key) - IEEE80211_WEP_IV_WO_IDX_LEN,
+       slow_ctx->keys[key_idx].key, slow_ctx->keys[key_idx].key_len);
+ 
+-  crypto_cipher_setkey(slow_ctx->wep_rx, rc4key, key_len);
+-  for (i = 0; i < data_len + IEEE80211_WEP_ICV_LEN; i++) {
+-    crypto_cipher_decrypt_one(slow_ctx->wep_rx, data + i, data + i);
+-  }
++  arc4_setkey(&slow_ctx->wep_rx, rc4key, key_len);
++  arc4_crypt(&slow_ctx->wep_rx, data, data, data_len + IEEE80211_WEP_ICV_LEN);
+ 
+   crc = cpu_to_le32(~crc32_le(~0, data, data_len));
+   if (memcmp(&crc, data + data_len, IEEE80211_WEP_ICV_LEN) != 0) {
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/core.h b/drivers/net/wireless/intel/iwlwav/wireless/driver/core.h
+index f0ef24f..914423e 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/core.h
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/core.h
+@@ -23,6 +23,7 @@
+ *\brief Core module acting as mediator to organize all driver activities
+ */
+ 
++#include <crypto/arc4.h>
+ #include "mtlk_vap_manager.h"
+ #include "mtlkhal.h"
+ 
+@@ -503,8 +504,8 @@ struct nic_slow_ctx {
+   bool rsn_enabled;
+   u8 group_cipher;
+   u8 group_rsc[4][6]; /* Replay Sequence Counters per key index */
+-  struct crypto_cipher *wep_tx; /* crypto engine */
+-  struct crypto_cipher *wep_rx; /* crypto engine */
++  struct arc4_ctx wep_tx; /* crypto engine */
++  struct arc4_ctx wep_rx; /* crypto engine */
+   uint32 wep_iv;                /* crypto engine */
+ 
+   /* 802.11w IGTK */
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_dbg_osdep.h b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_dbg_osdep.h
+index b058807..9af59b2 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_dbg_osdep.h
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_dbg_osdep.h
+@@ -59,10 +59,10 @@ typedef uint32 mtlk_dbg_hres_ts_t;
+ 
+ #define MTLK_DBG_HRES_CLEANUP()
+ 
+-typedef struct timespec mtlk_dbg_hres_ts_t;
++typedef struct timespec64 mtlk_dbg_hres_ts_t;
+ 
+ #define MTLK_DBG_HRES_TS(ts)                    \
+-  getnstimeofday(ts)
++  ktime_get_real_ts64(ts)
+ 
+ #define __MTLK_DBG_HRES_TS_TO_US(ts)            \
+   ((((uint64)(ts)->tv_sec) * NSEC_PER_SEC) + (ts)->tv_nsec)
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_proc_impl.c b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_proc_impl.c
+index 8bc9856..b3f0c6a 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_proc_impl.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_proc_impl.c
+@@ -187,7 +187,7 @@ static int
+ _mtlk_df_proc_open(struct inode *inode,
+                    struct file *file)
+ {
+-  file->private_data = PDE_DATA(inode);
++  file->private_data = pde_data(inode);
+ 
+   return 0;
+ }
+@@ -259,11 +259,10 @@ _mtlk_df_proc_write(struct file *file,
+   return retval;
+ }
+ 
+-struct file_operations _mtlk_df_proc_entry_fops = {
+-  .owner   = THIS_MODULE,
+-  .open    = _mtlk_df_proc_open,
+-  .read    = _mtlk_df_proc_read,
+-  .write   = _mtlk_df_proc_write
++struct proc_ops _mtlk_df_proc_entry_fops = {
++  .proc_open    = _mtlk_df_proc_open,
++  .proc_read    = _mtlk_df_proc_read,
++  .proc_write   = _mtlk_df_proc_write
+ };
+ 
+ /***
+@@ -449,7 +448,7 @@ _seq_open_size(struct file *file, struct mtlk_seq_ops *ops, unsigned size)
+ static int
+ _mtlk_df_proc_seq_entry_open_ops(struct inode *inode, struct file *file)
+ {
+-  struct mtlk_seq_ops   *ops = PDE_DATA(inode);
++  struct mtlk_seq_ops   *ops = pde_data(inode);
+   unsigned size;
+ 
+   size = ops->data_size;
+@@ -474,7 +473,7 @@ _mtlk_df_proc_seq_entry_open_ops(struct inode *inode, struct file *file)
+ static int
+ _mtlk_df_proc_seq_entry_release_ops(struct inode *inode, struct file *file)
+ {
+-  struct mtlk_seq_ops *ops = PDE_DATA(inode);
++  struct mtlk_seq_ops *ops = pde_data(inode);
+ 
+   /* release semaphore acquired in the .open function */
+   up(&ops->sem);
+@@ -487,12 +486,11 @@ _mtlk_df_proc_seq_entry_release_ops(struct inode *inode, struct file *file)
+  * method releases per-file semaphore and calls
+  * seq_release.
+  */
+-struct file_operations _mtlk_df_proc_seq_entry_fops = {
+-  .owner   = THIS_MODULE,
+-  .open    = _mtlk_df_proc_seq_entry_open_ops,
+-  .read    = seq_read,
+-  .llseek  = seq_lseek,
+-  .release = _mtlk_df_proc_seq_entry_release_ops
++struct proc_ops _mtlk_df_proc_seq_entry_fops = {
++  .proc_open    = _mtlk_df_proc_seq_entry_open_ops,
++  .proc_read    = seq_read,
++  .proc_lseek   = seq_lseek,
++  .proc_release = _mtlk_df_proc_seq_entry_release_ops
+ };
+ 
+ 
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_user.c b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_user.c
+index 76c8850..0549d25 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_user.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_df_user.c
+@@ -36,7 +36,7 @@
+ #include <linux/if_arp.h>
+ #include <linux/inet.h>
+ #include <net/iw_handler.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <net/cfg80211.h>
+ #include <net/mac80211.h>
+ 
+@@ -1815,7 +1815,7 @@ _mtlk_df_user_set_mac_addr_internal (struct net_device *ndev,
+   }
+ 
+   res = _mtlk_df_user_invoke_core(df_user->df, WAVE_CORE_REQ_SET_MAC_ADDR,
+-                                  &clpb, addr->sa_data, sizeof(addr->sa_data));
++                                  &clpb, addr->sa_data, ETH_ALEN);
+   res = _mtlk_df_user_process_core_retval_void(res, clpb, WAVE_CORE_REQ_SET_MAC_ADDR, TRUE);
+ 
+   if(MTLK_ERR_OK == res)
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_mmb_drv.c b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_mmb_drv.c
+index 88d7ad7..6bd6efb 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_mmb_drv.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_mmb_drv.c
+@@ -457,7 +457,7 @@ _mtlk_bcl_user_netdev_init (mtlk_bcl_user_t *bcl_user, struct wiphy *wiphy)
+   _mtlk_bcl_user_fill_callbacks(bcl_user);
+ 
+   /* setup destructor */
+-  bcl_user->ndev->destructor = free_netdev;
++  bcl_user->ndev->priv_destructor = free_netdev;
+ 
+   /* configure handlers */
+   bcl_user->ndev->wireless_handlers = (struct iw_handler_def *)&mtlk_bcl_handler_def;
+@@ -473,12 +473,12 @@ _mmb_drv_bcl_user_delete (mtlk_bcl_user_t *bcl_user)
+ 
+   ndev = bcl_user->ndev;
+   if(NULL != ndev) {
+-    _LOG_("NDEV %p name %s destructor %p", ndev, ndev->name, ndev->destructor);
++    _LOG_("NDEV %p name %s destructor %p", ndev, ndev->name, ndev->priv_destructor);
+ #if 1
+       unregister_netdev(ndev);
+       _LOG_("unregister_netdev Ok");
+ 
+-      if (ndev && !ndev->destructor) {
++      if (ndev && !ndev->priv_destructor) {
+         free_netdev(ndev);
+       }
+ #endif
+@@ -720,7 +720,7 @@ _pci_start (struct pci_dev *pdev, mtlk_mmb_drv_t *obj, mtlk_card_type_t hw_type,
+ 
+   if (FALSE == obj->g6_pci_aux) {
+     /* configure DMA */
+-    res = pci_set_dma_mask(pdev, PCI_SUPPORTED_DMA_MASK);
++    res = dma_set_mask(&pdev->dev, PCI_SUPPORTED_DMA_MASK);
+     if (0 != res) {
+       return res;
+     }
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_osal.h b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_osal.h
+index c6c662e..b26eac6 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_osal.h
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_osal.h
+@@ -519,7 +519,7 @@ void*  mtlk_osal_str_memchr(const void *s, int c, size_t n);
+ 
+ 
+ /*!
+-\fn       size_t mtlk_osal_strlcpy(char *dest, const char *src, size_t n)
++\fn       size_t mtlk_osal_strscpy(char *dest, const char *src, size_t n)
+ \brief    function copies up to size-1 characters from the NUL-terminated string src to dst.
+           Resulting string is always NUL-terminated.
+ 
+@@ -529,7 +529,7 @@ void*  mtlk_osal_str_memchr(const void *s, int c, size_t n);
+ 
+ \return the lentgh of src.
+ */
+-size_t mtlk_osal_strlcpy(char *dest, const char *src, size_t n);
++size_t mtlk_osal_strscpy(char *dest, const char *src, size_t n);
+ 
+ 
+ /*!
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_psdb.c b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_psdb.c
+index 7512fa6..3fe0d16 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_psdb.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_psdb.c
+@@ -1566,7 +1566,7 @@ wave_psdb_get_hw_radio_band_cfg (hw_psdb_t *psdb)
+ {
+   wave_ant_params_t     *params = NULL;
+   uint8 ant_num_radio_0 = 0, ant_num_radio_1 = 0;
+-  wave_int nof_radios;
++  unsigned nof_radios = 0;
+ 
+   MTLK_ASSERT(psdb);
+ 
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/driver/osal_osdep_defs.h b/drivers/net/wireless/intel/iwlwav/wireless/driver/osal_osdep_defs.h
+index 79be64a..585fcdf 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/osal_osdep_defs.h
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/osal_osdep_defs.h
+@@ -71,9 +71,9 @@ MTLK_DECLARE_OBJPOOL(g_objpool);
+ 
+ typedef enum
+ {
+-  MTLK_DATA_BIDIRECTIONAL = PCI_DMA_BIDIRECTIONAL,
+-  MTLK_DATA_FROM_DEVICE = PCI_DMA_FROMDEVICE,
+-  MTLK_DATA_TO_DEVICE = PCI_DMA_TODEVICE
++  MTLK_DATA_BIDIRECTIONAL = DMA_BIDIRECTIONAL,
++  MTLK_DATA_FROM_DEVICE = DMA_FROM_DEVICE,
++  MTLK_DATA_TO_DEVICE = DMA_TO_DEVICE
+ } mtlk_data_direction_e;
+ 
+ 
+@@ -862,7 +862,7 @@ struct _mtlk_osal_timer_t
+ 
+ #define mtlk_osal_str_atol(s) simple_strtol(s, NULL, 0)
+ #define mtlk_osal_str_memchr(s, c, n) memchr(s, c, n)
+-#define mtlk_osal_strlcpy(dst, src, n) strlcpy(dst, src, n)
++#define mtlk_osal_strscpy(dst, src, n) strscpy(dst, src, n)
+ #define mtlk_osal_strnlen(s, n) strnlen(s, n)
+ 
+ #include <linux/crc32.h>
+diff --git a/drivers/net/wireless/intel/iwlwav/wireless/shared/mtlkstrtok.c b/drivers/net/wireless/intel/iwlwav/wireless/shared/mtlkstrtok.c
+index ae7bed4..172e5d5 100644
+--- a/drivers/net/wireless/intel/iwlwav/wireless/shared/mtlkstrtok.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/shared/mtlkstrtok.c
+@@ -65,7 +65,7 @@ _mtlk_strtok_add_token (mtlk_strtok_t *strtok, const char *start, uint32 len)
+     goto end;
+   }
+ 
+-  mtlk_osal_strlcpy(token, start, len + 1);
++  mtlk_osal_strscpy(token, start, len + 1);
+ 
+   strtok->tokens[strtok->nof_tokens] = token;
+   ++strtok->nof_tokens;
+diff --git a/include/linux/ieee80211.h b/include/linux/ieee80211.h
+index 15cfa20..a18b7e3 100644
+--- a/include/linux/ieee80211.h
++++ b/include/linux/ieee80211.h
+@@ -22,7 +22,7 @@
+ #include <linux/if_ether.h>
+ #include <linux/etherdevice.h>
+ #include <asm/byteorder.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ /*
+  * DS bit usage
+diff --git a/include/linux/overflow.h b/include/linux/overflow.h
+deleted file mode 100644
+index 40b48e2..0000000
+--- a/include/linux/overflow.h
++++ /dev/null
+@@ -1,309 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0 OR MIT */
+-#ifndef __LINUX_OVERFLOW_H
+-#define __LINUX_OVERFLOW_H
+-
+-#include <linux/compiler.h>
+-
+-/*
+- * In the fallback code below, we need to compute the minimum and
+- * maximum values representable in a given type. These macros may also
+- * be useful elsewhere, so we provide them outside the
+- * COMPILER_HAS_GENERIC_BUILTIN_OVERFLOW block.
+- *
+- * It would seem more obvious to do something like
+- *
+- * #define type_min(T) (T)(is_signed_type(T) ? (T)1 << (8*sizeof(T)-1) : 0)
+- * #define type_max(T) (T)(is_signed_type(T) ? ((T)1 << (8*sizeof(T)-1)) - 1 : ~(T)0)
+- *
+- * Unfortunately, the middle expressions, strictly speaking, have
+- * undefined behaviour, and at least some versions of gcc warn about
+- * the type_max expression (but not if -fsanitize=undefined is in
+- * effect; in that case, the warning is deferred to runtime...).
+- *
+- * The slightly excessive casting in type_min is to make sure the
+- * macros also produce sensible values for the exotic type _Bool. [The
+- * overflow checkers only almost work for _Bool, but that's
+- * a-feature-not-a-bug, since people shouldn't be doing arithmetic on
+- * _Bools. Besides, the gcc builtins don't allow _Bool* as third
+- * argument.]
+- *
+- * Idea stolen from
+- * https://mail-index.netbsd.org/tech-misc/2007/02/05/0000.html -
+- * credit to Christian Biere.
+- */
+-#define is_signed_type(type)       (((type)(-1)) < (type)1)
+-#define __type_half_max(type) ((type)1 << (8*sizeof(type) - 1 - is_signed_type(type)))
+-#define type_max(T) ((T)((__type_half_max(T) - 1) + __type_half_max(T)))
+-#define type_min(T) ((T)((T)-type_max(T)-(T)1))
+-
+-
+-#ifdef COMPILER_HAS_GENERIC_BUILTIN_OVERFLOW
+-/*
+- * For simplicity and code hygiene, the fallback code below insists on
+- * a, b and *d having the same type (similar to the min() and max()
+- * macros), whereas gcc's type-generic overflow checkers accept
+- * different types. Hence we don't just make check_add_overflow an
+- * alias for __builtin_add_overflow, but add type checks similar to
+- * below.
+- */
+-#define check_add_overflow(a, b, d) ({		\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	__builtin_add_overflow(__a, __b, __d);	\
+-})
+-
+-#define check_sub_overflow(a, b, d) ({		\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	__builtin_sub_overflow(__a, __b, __d);	\
+-})
+-
+-#define check_mul_overflow(a, b, d) ({		\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	__builtin_mul_overflow(__a, __b, __d);	\
+-})
+-
+-#else
+-
+-
+-/* Checking for unsigned overflow is relatively easy without causing UB. */
+-#define __unsigned_add_overflow(a, b, d) ({	\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	*__d = __a + __b;			\
+-	*__d < __a;				\
+-})
+-#define __unsigned_sub_overflow(a, b, d) ({	\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	*__d = __a - __b;			\
+-	__a < __b;				\
+-})
+-/*
+- * If one of a or b is a compile-time constant, this avoids a division.
+- */
+-#define __unsigned_mul_overflow(a, b, d) ({		\
+-	typeof(a) __a = (a);				\
+-	typeof(b) __b = (b);				\
+-	typeof(d) __d = (d);				\
+-	(void) (&__a == &__b);				\
+-	(void) (&__a == __d);				\
+-	*__d = __a * __b;				\
+-	__builtin_constant_p(__b) ?			\
+-	  __b > 0 && __a > type_max(typeof(__a)) / __b : \
+-	  __a > 0 && __b > type_max(typeof(__b)) / __a;	 \
+-})
+-
+-/*
+- * For signed types, detecting overflow is much harder, especially if
+- * we want to avoid UB. But the interface of these macros is such that
+- * we must provide a result in *d, and in fact we must produce the
+- * result promised by gcc's builtins, which is simply the possibly
+- * wrapped-around value. Fortunately, we can just formally do the
+- * operations in the widest relevant unsigned type (u64) and then
+- * truncate the result - gcc is smart enough to generate the same code
+- * with and without the (u64) casts.
+- */
+-
+-/*
+- * Adding two signed integers can overflow only if they have the same
+- * sign, and overflow has happened iff the result has the opposite
+- * sign.
+- */
+-#define __signed_add_overflow(a, b, d) ({	\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	*__d = (u64)__a + (u64)__b;		\
+-	(((~(__a ^ __b)) & (*__d ^ __a))	\
+-		& type_min(typeof(__a))) != 0;	\
+-})
+-
+-/*
+- * Subtraction is similar, except that overflow can now happen only
+- * when the signs are opposite. In this case, overflow has happened if
+- * the result has the opposite sign of a.
+- */
+-#define __signed_sub_overflow(a, b, d) ({	\
+-	typeof(a) __a = (a);			\
+-	typeof(b) __b = (b);			\
+-	typeof(d) __d = (d);			\
+-	(void) (&__a == &__b);			\
+-	(void) (&__a == __d);			\
+-	*__d = (u64)__a - (u64)__b;		\
+-	((((__a ^ __b)) & (*__d ^ __a))		\
+-		& type_min(typeof(__a))) != 0;	\
+-})
+-
+-/*
+- * Signed multiplication is rather hard. gcc always follows C99, so
+- * division is truncated towards 0. This means that we can write the
+- * overflow check like this:
+- *
+- * (a > 0 && (b > MAX/a || b < MIN/a)) ||
+- * (a < -1 && (b > MIN/a || b < MAX/a) ||
+- * (a == -1 && b == MIN)
+- *
+- * The redundant casts of -1 are to silence an annoying -Wtype-limits
+- * (included in -Wextra) warning: When the type is u8 or u16, the
+- * __b_c_e in check_mul_overflow obviously selects
+- * __unsigned_mul_overflow, but unfortunately gcc still parses this
+- * code and warns about the limited range of __b.
+- */
+-
+-#define __signed_mul_overflow(a, b, d) ({				\
+-	typeof(a) __a = (a);						\
+-	typeof(b) __b = (b);						\
+-	typeof(d) __d = (d);						\
+-	typeof(a) __tmax = type_max(typeof(a));				\
+-	typeof(a) __tmin = type_min(typeof(a));				\
+-	(void) (&__a == &__b);						\
+-	(void) (&__a == __d);						\
+-	*__d = (u64)__a * (u64)__b;					\
+-	(__b > 0   && (__a > __tmax/__b || __a < __tmin/__b)) ||	\
+-	(__b < (typeof(__b))-1  && (__a > __tmin/__b || __a < __tmax/__b)) || \
+-	(__b == (typeof(__b))-1 && __a == __tmin);			\
+-})
+-
+-
+-#define check_add_overflow(a, b, d)					\
+-	__builtin_choose_expr(is_signed_type(typeof(a)),		\
+-			__signed_add_overflow(a, b, d),			\
+-			__unsigned_add_overflow(a, b, d))
+-
+-#define check_sub_overflow(a, b, d)					\
+-	__builtin_choose_expr(is_signed_type(typeof(a)),		\
+-			__signed_sub_overflow(a, b, d),			\
+-			__unsigned_sub_overflow(a, b, d))
+-
+-#define check_mul_overflow(a, b, d)					\
+-	__builtin_choose_expr(is_signed_type(typeof(a)),		\
+-			__signed_mul_overflow(a, b, d),			\
+-			__unsigned_mul_overflow(a, b, d))
+-
+-
+-#endif /* COMPILER_HAS_GENERIC_BUILTIN_OVERFLOW */
+-
+-/** check_shl_overflow() - Calculate a left-shifted value and check overflow
+- *
+- * @a: Value to be shifted
+- * @s: How many bits left to shift
+- * @d: Pointer to where to store the result
+- *
+- * Computes *@d = (@a << @s)
+- *
+- * Returns true if '*d' cannot hold the result or when 'a << s' doesn't
+- * make sense. Example conditions:
+- * - 'a << s' causes bits to be lost when stored in *d.
+- * - 's' is garbage (e.g. negative) or so large that the result of
+- *   'a << s' is guaranteed to be 0.
+- * - 'a' is negative.
+- * - 'a << s' sets the sign bit, if any, in '*d'.
+- *
+- * '*d' will hold the results of the attempted shift, but is not
+- * considered "safe for use" if false is returned.
+- */
+-#define check_shl_overflow(a, s, d) ({					\
+-	typeof(a) _a = a;						\
+-	typeof(s) _s = s;						\
+-	typeof(d) _d = d;						\
+-	u64 _a_full = _a;						\
+-	unsigned int _to_shift =					\
+-		_s >= 0 && _s < 8 * sizeof(*d) ? _s : 0;		\
+-	*_d = (_a_full << _to_shift);					\
+-	(_to_shift != _s || *_d < 0 || _a < 0 ||			\
+-		(*_d >> _to_shift) != _a);				\
+-})
+-
+-/**
+- * array_size() - Calculate size of 2-dimensional array.
+- *
+- * @a: dimension one
+- * @b: dimension two
+- *
+- * Calculates size of 2-dimensional array: @a * @b.
+- *
+- * Returns: number of bytes needed to represent the array or SIZE_MAX on
+- * overflow.
+- */
+-static inline __must_check size_t array_size(size_t a, size_t b)
+-{
+-	size_t bytes;
+-
+-	if (check_mul_overflow(a, b, &bytes))
+-		return SIZE_MAX;
+-
+-	return bytes;
+-}
+-
+-/**
+- * array3_size() - Calculate size of 3-dimensional array.
+- *
+- * @a: dimension one
+- * @b: dimension two
+- * @c: dimension three
+- *
+- * Calculates size of 3-dimensional array: @a * @b * @c.
+- *
+- * Returns: number of bytes needed to represent the array or SIZE_MAX on
+- * overflow.
+- */
+-static inline __must_check size_t array3_size(size_t a, size_t b, size_t c)
+-{
+-	size_t bytes;
+-
+-	if (check_mul_overflow(a, b, &bytes))
+-		return SIZE_MAX;
+-	if (check_mul_overflow(bytes, c, &bytes))
+-		return SIZE_MAX;
+-
+-	return bytes;
+-}
+-
+-static inline __must_check size_t __ab_c_size(size_t n, size_t size, size_t c)
+-{
+-	size_t bytes;
+-
+-	if (check_mul_overflow(n, size, &bytes))
+-		return SIZE_MAX;
+-	if (check_add_overflow(bytes, c, &bytes))
+-		return SIZE_MAX;
+-
+-	return bytes;
+-}
+-
+-/**
+- * struct_size() - Calculate size of structure with trailing array.
+- * @p: Pointer to the structure.
+- * @member: Name of the array member.
+- * @n: Number of elements in the array.
+- *
+- * Calculates size of memory needed for structure @p followed by an
+- * array of @n @member elements.
+- *
+- * Return: number of bytes needed or SIZE_MAX on overflow.
+- */
+-#define struct_size(p, member, n)					\
+-	__ab_c_size(n,							\
+-		    sizeof(*(p)->member) + __must_be_array((p)->member),\
+-		    sizeof(*(p)))
+-
+-#endif /* __LINUX_OVERFLOW_H */
+diff --git a/include/net/codel.h b/include/net/codel.h
+deleted file mode 100644
+index a6e428f..0000000
+--- a/include/net/codel.h
++++ /dev/null
+@@ -1,164 +0,0 @@
+-#ifndef __NET_SCHED_CODEL_H
+-#define __NET_SCHED_CODEL_H
+-
+-/*
+- * Codel - The Controlled-Delay Active Queue Management algorithm
+- *
+- *  Copyright (C) 2011-2012 Kathleen Nichols <nichols@pollere.com>
+- *  Copyright (C) 2011-2012 Van Jacobson <van@pollere.net>
+- *  Copyright (C) 2012 Michael D. Taht <dave.taht@bufferbloat.net>
+- *  Copyright (C) 2012,2015 Eric Dumazet <edumazet@google.com>
+- *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions
+- * are met:
+- * 1. Redistributions of source code must retain the above copyright
+- *    notice, this list of conditions, and the following disclaimer,
+- *    without modification.
+- * 2. Redistributions in binary form must reproduce the above copyright
+- *    notice, this list of conditions and the following disclaimer in the
+- *    documentation and/or other materials provided with the distribution.
+- * 3. The names of the authors may not be used to endorse or promote products
+- *    derived from this software without specific prior written permission.
+- *
+- * Alternatively, provided that this notice is retained in full, this
+- * software may be distributed under the terms of the GNU General
+- * Public License ("GPL") version 2, in which case the provisions of the
+- * GPL apply INSTEAD OF those given above.
+- *
+- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+- * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+- * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+- * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+- * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+- * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+- * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+- * DAMAGE.
+- *
+- */
+-
+-#include <linux/types.h>
+-#include <linux/ktime.h>
+-#include <linux/skbuff.h>
+-#include <net/pkt_sched.h>
+-#include <net/inet_ecn.h>
+-
+-/* Controlling Queue Delay (CoDel) algorithm
+- * =========================================
+- * Source : Kathleen Nichols and Van Jacobson
+- * http://queue.acm.org/detail.cfm?id=2209336
+- *
+- * Implemented on linux by Dave Taht and Eric Dumazet
+- */
+-
+-
+-/* CoDel uses a 1024 nsec clock, encoded in u32
+- * This gives a range of 2199 seconds, because of signed compares
+- */
+-typedef u32 codel_time_t;
+-typedef s32 codel_tdiff_t;
+-#define CODEL_SHIFT 10
+-#define MS2TIME(a) ((a * NSEC_PER_MSEC) >> CODEL_SHIFT)
+-
+-static inline codel_time_t codel_get_time(void)
+-{
+-	u64 ns = ktime_get_ns();
+-
+-	return ns >> CODEL_SHIFT;
+-}
+-
+-/* Dealing with timer wrapping, according to RFC 1982, as desc in wikipedia:
+- *  https://en.wikipedia.org/wiki/Serial_number_arithmetic#General_Solution
+- * codel_time_after(a,b) returns true if the time a is after time b.
+- */
+-#define codel_time_after(a, b)						\
+-	(typecheck(codel_time_t, a) &&					\
+-	 typecheck(codel_time_t, b) &&					\
+-	 ((s32)((a) - (b)) > 0))
+-#define codel_time_before(a, b) 	codel_time_after(b, a)
+-
+-#define codel_time_after_eq(a, b)					\
+-	(typecheck(codel_time_t, a) &&					\
+-	 typecheck(codel_time_t, b) &&					\
+-	 ((s32)((a) - (b)) >= 0))
+-#define codel_time_before_eq(a, b)	codel_time_after_eq(b, a)
+-
+-static inline u32 codel_time_to_us(codel_time_t val)
+-{
+-	u64 valns = ((u64)val << CODEL_SHIFT);
+-
+-	do_div(valns, NSEC_PER_USEC);
+-	return (u32)valns;
+-}
+-
+-/**
+- * struct codel_params - contains codel parameters
+- * @target:	target queue size (in time units)
+- * @ce_threshold:  threshold for marking packets with ECN CE
+- * @interval:	width of moving time window
+- * @mtu:	device mtu, or minimal queue backlog in bytes.
+- * @ecn:	is Explicit Congestion Notification enabled
+- */
+-struct codel_params {
+-	codel_time_t	target;
+-	codel_time_t	ce_threshold;
+-	codel_time_t	interval;
+-	u32		mtu;
+-	bool		ecn;
+-};
+-
+-/**
+- * struct codel_vars - contains codel variables
+- * @count:		how many drops we've done since the last time we
+- *			entered dropping state
+- * @lastcount:		count at entry to dropping state
+- * @dropping:		set to true if in dropping state
+- * @rec_inv_sqrt:	reciprocal value of sqrt(count) >> 1
+- * @first_above_time:	when we went (or will go) continuously above target
+- *			for interval
+- * @drop_next:		time to drop next packet, or when we dropped last
+- * @ldelay:		sojourn time of last dequeued packet
+- */
+-struct codel_vars {
+-	u32		count;
+-	u32		lastcount;
+-	bool		dropping;
+-	u16		rec_inv_sqrt;
+-	codel_time_t	first_above_time;
+-	codel_time_t	drop_next;
+-	codel_time_t	ldelay;
+-};
+-
+-#define REC_INV_SQRT_BITS (8 * sizeof(u16)) /* or sizeof_in_bits(rec_inv_sqrt) */
+-/* needed shift to get a Q0.32 number from rec_inv_sqrt */
+-#define REC_INV_SQRT_SHIFT (32 - REC_INV_SQRT_BITS)
+-
+-/**
+- * struct codel_stats - contains codel shared variables and stats
+- * @maxpacket:	largest packet we've seen so far
+- * @drop_count:	temp count of dropped packets in dequeue()
+- * @drop_len:	bytes of dropped packets in dequeue()
+- * ecn_mark:	number of packets we ECN marked instead of dropping
+- * ce_mark:	number of packets CE marked because sojourn time was above ce_threshold
+- */
+-struct codel_stats {
+-	u32		maxpacket;
+-	u32		drop_count;
+-	u32		drop_len;
+-	u32		ecn_mark;
+-	u32		ce_mark;
+-};
+-
+-#define CODEL_DISABLED_THRESHOLD INT_MAX
+-
+-typedef u32 (*codel_skb_len_t)(const struct sk_buff *skb);
+-typedef codel_time_t (*codel_skb_time_t)(const struct sk_buff *skb);
+-typedef void (*codel_skb_drop_t)(struct sk_buff *skb, void *ctx);
+-typedef struct sk_buff * (*codel_skb_dequeue_t)(struct codel_vars *vars,
+-						void *ctx);
+-
+-#endif
+diff --git a/include/net/codel_impl.h b/include/net/codel_impl.h
+deleted file mode 100644
+index d289b91..0000000
+--- a/include/net/codel_impl.h
++++ /dev/null
+@@ -1,255 +0,0 @@
+-#ifndef __NET_SCHED_CODEL_IMPL_H
+-#define __NET_SCHED_CODEL_IMPL_H
+-
+-/*
+- * Codel - The Controlled-Delay Active Queue Management algorithm
+- *
+- *  Copyright (C) 2011-2012 Kathleen Nichols <nichols@pollere.com>
+- *  Copyright (C) 2011-2012 Van Jacobson <van@pollere.net>
+- *  Copyright (C) 2012 Michael D. Taht <dave.taht@bufferbloat.net>
+- *  Copyright (C) 2012,2015 Eric Dumazet <edumazet@google.com>
+- *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions
+- * are met:
+- * 1. Redistributions of source code must retain the above copyright
+- *    notice, this list of conditions, and the following disclaimer,
+- *    without modification.
+- * 2. Redistributions in binary form must reproduce the above copyright
+- *    notice, this list of conditions and the following disclaimer in the
+- *    documentation and/or other materials provided with the distribution.
+- * 3. The names of the authors may not be used to endorse or promote products
+- *    derived from this software without specific prior written permission.
+- *
+- * Alternatively, provided that this notice is retained in full, this
+- * software may be distributed under the terms of the GNU General
+- * Public License ("GPL") version 2, in which case the provisions of the
+- * GPL apply INSTEAD OF those given above.
+- *
+- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+- * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+- * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+- * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+- * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+- * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+- * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+- * DAMAGE.
+- *
+- */
+-
+-/* Controlling Queue Delay (CoDel) algorithm
+- * =========================================
+- * Source : Kathleen Nichols and Van Jacobson
+- * http://queue.acm.org/detail.cfm?id=2209336
+- *
+- * Implemented on linux by Dave Taht and Eric Dumazet
+- */
+-
+-static void codel_params_init(struct codel_params *params)
+-{
+-	params->interval = MS2TIME(100);
+-	params->target = MS2TIME(5);
+-	params->ce_threshold = CODEL_DISABLED_THRESHOLD;
+-	params->ecn = false;
+-}
+-
+-static void codel_vars_init(struct codel_vars *vars)
+-{
+-	memset(vars, 0, sizeof(*vars));
+-}
+-
+-static void codel_stats_init(struct codel_stats *stats)
+-{
+-	stats->maxpacket = 0;
+-}
+-
+-/*
+- * http://en.wikipedia.org/wiki/Methods_of_computing_square_roots#Iterative_methods_for_reciprocal_square_roots
+- * new_invsqrt = (invsqrt / 2) * (3 - count * invsqrt^2)
+- *
+- * Here, invsqrt is a fixed point number (< 1.0), 32bit mantissa, aka Q0.32
+- */
+-static void codel_Newton_step(struct codel_vars *vars)
+-{
+-	u32 invsqrt = ((u32)vars->rec_inv_sqrt) << REC_INV_SQRT_SHIFT;
+-	u32 invsqrt2 = ((u64)invsqrt * invsqrt) >> 32;
+-	u64 val = (3LL << 32) - ((u64)vars->count * invsqrt2);
+-
+-	val >>= 2; /* avoid overflow in following multiply */
+-	val = (val * invsqrt) >> (32 - 2 + 1);
+-
+-	vars->rec_inv_sqrt = val >> REC_INV_SQRT_SHIFT;
+-}
+-
+-/*
+- * CoDel control_law is t + interval/sqrt(count)
+- * We maintain in rec_inv_sqrt the reciprocal value of sqrt(count) to avoid
+- * both sqrt() and divide operation.
+- */
+-static codel_time_t codel_control_law(codel_time_t t,
+-				      codel_time_t interval,
+-				      u32 rec_inv_sqrt)
+-{
+-	return t + reciprocal_scale(interval, rec_inv_sqrt << REC_INV_SQRT_SHIFT);
+-}
+-
+-static bool codel_should_drop(const struct sk_buff *skb,
+-			      void *ctx,
+-			      struct codel_vars *vars,
+-			      struct codel_params *params,
+-			      struct codel_stats *stats,
+-			      codel_skb_len_t skb_len_func,
+-			      codel_skb_time_t skb_time_func,
+-			      u32 *backlog,
+-			      codel_time_t now)
+-{
+-	bool ok_to_drop;
+-	u32 skb_len;
+-
+-	if (!skb) {
+-		vars->first_above_time = 0;
+-		return false;
+-	}
+-
+-	skb_len = skb_len_func(skb);
+-	vars->ldelay = now - skb_time_func(skb);
+-
+-	if (unlikely(skb_len > stats->maxpacket))
+-		stats->maxpacket = skb_len;
+-
+-	if (codel_time_before(vars->ldelay, params->target) ||
+-	    *backlog <= params->mtu) {
+-		/* went below - stay below for at least interval */
+-		vars->first_above_time = 0;
+-		return false;
+-	}
+-	ok_to_drop = false;
+-	if (vars->first_above_time == 0) {
+-		/* just went above from below. If we stay above
+-		 * for at least interval we'll say it's ok to drop
+-		 */
+-		vars->first_above_time = now + params->interval;
+-	} else if (codel_time_after(now, vars->first_above_time)) {
+-		ok_to_drop = true;
+-	}
+-	return ok_to_drop;
+-}
+-
+-static struct sk_buff *codel_dequeue(void *ctx,
+-				     u32 *backlog,
+-				     struct codel_params *params,
+-				     struct codel_vars *vars,
+-				     struct codel_stats *stats,
+-				     codel_skb_len_t skb_len_func,
+-				     codel_skb_time_t skb_time_func,
+-				     codel_skb_drop_t drop_func,
+-				     codel_skb_dequeue_t dequeue_func)
+-{
+-	struct sk_buff *skb = dequeue_func(vars, ctx);
+-	codel_time_t now;
+-	bool drop;
+-
+-	if (!skb) {
+-		vars->dropping = false;
+-		return skb;
+-	}
+-	now = codel_get_time();
+-	drop = codel_should_drop(skb, ctx, vars, params, stats,
+-				 skb_len_func, skb_time_func, backlog, now);
+-	if (vars->dropping) {
+-		if (!drop) {
+-			/* sojourn time below target - leave dropping state */
+-			vars->dropping = false;
+-		} else if (codel_time_after_eq(now, vars->drop_next)) {
+-			/* It's time for the next drop. Drop the current
+-			 * packet and dequeue the next. The dequeue might
+-			 * take us out of dropping state.
+-			 * If not, schedule the next drop.
+-			 * A large backlog might result in drop rates so high
+-			 * that the next drop should happen now,
+-			 * hence the while loop.
+-			 */
+-			while (vars->dropping &&
+-			       codel_time_after_eq(now, vars->drop_next)) {
+-				vars->count++; /* dont care of possible wrap
+-						* since there is no more divide
+-						*/
+-				codel_Newton_step(vars);
+-				if (params->ecn && INET_ECN_set_ce(skb)) {
+-					stats->ecn_mark++;
+-					vars->drop_next =
+-						codel_control_law(vars->drop_next,
+-								  params->interval,
+-								  vars->rec_inv_sqrt);
+-					goto end;
+-				}
+-				stats->drop_len += skb_len_func(skb);
+-				drop_func(skb, ctx);
+-				stats->drop_count++;
+-				skb = dequeue_func(vars, ctx);
+-				if (!codel_should_drop(skb, ctx,
+-						       vars, params, stats,
+-						       skb_len_func,
+-						       skb_time_func,
+-						       backlog, now)) {
+-					/* leave dropping state */
+-					vars->dropping = false;
+-				} else {
+-					/* and schedule the next drop */
+-					vars->drop_next =
+-						codel_control_law(vars->drop_next,
+-								  params->interval,
+-								  vars->rec_inv_sqrt);
+-				}
+-			}
+-		}
+-	} else if (drop) {
+-		u32 delta;
+-
+-		if (params->ecn && INET_ECN_set_ce(skb)) {
+-			stats->ecn_mark++;
+-		} else {
+-			stats->drop_len += skb_len_func(skb);
+-			drop_func(skb, ctx);
+-			stats->drop_count++;
+-
+-			skb = dequeue_func(vars, ctx);
+-			drop = codel_should_drop(skb, ctx, vars, params,
+-						 stats, skb_len_func,
+-						 skb_time_func, backlog, now);
+-		}
+-		vars->dropping = true;
+-		/* if min went above target close to when we last went below it
+-		 * assume that the drop rate that controlled the queue on the
+-		 * last cycle is a good starting point to control it now.
+-		 */
+-		delta = vars->count - vars->lastcount;
+-		if (delta > 1 &&
+-		    codel_time_before(now - vars->drop_next,
+-				      16 * params->interval)) {
+-			vars->count = delta;
+-			/* we dont care if rec_inv_sqrt approximation
+-			 * is not very precise :
+-			 * Next Newton steps will correct it quadratically.
+-			 */
+-			codel_Newton_step(vars);
+-		} else {
+-			vars->count = 1;
+-			vars->rec_inv_sqrt = ~0U >> REC_INV_SQRT_SHIFT;
+-		}
+-		vars->lastcount = vars->count;
+-		vars->drop_next = codel_control_law(now, params->interval,
+-						    vars->rec_inv_sqrt);
+-	}
+-end:
+-	if (skb && codel_time_after(vars->ldelay, params->ce_threshold) &&
+-	    INET_ECN_set_ce(skb))
+-		stats->ce_mark++;
+-	return skb;
+-}
+-
+-#endif
+diff --git a/include/net/codel_qdisc.h b/include/net/codel_qdisc.h
+deleted file mode 100644
+index 098630f..0000000
+--- a/include/net/codel_qdisc.h
++++ /dev/null
+@@ -1,74 +0,0 @@
+-#ifndef __NET_SCHED_CODEL_QDISC_H
+-#define __NET_SCHED_CODEL_QDISC_H
+-
+-/*
+- * Codel - The Controlled-Delay Active Queue Management algorithm
+- *
+- *  Copyright (C) 2011-2012 Kathleen Nichols <nichols@pollere.com>
+- *  Copyright (C) 2011-2012 Van Jacobson <van@pollere.net>
+- *  Copyright (C) 2012 Michael D. Taht <dave.taht@bufferbloat.net>
+- *  Copyright (C) 2012,2015 Eric Dumazet <edumazet@google.com>
+- *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions
+- * are met:
+- * 1. Redistributions of source code must retain the above copyright
+- *    notice, this list of conditions, and the following disclaimer,
+- *    without modification.
+- * 2. Redistributions in binary form must reproduce the above copyright
+- *    notice, this list of conditions and the following disclaimer in the
+- *    documentation and/or other materials provided with the distribution.
+- * 3. The names of the authors may not be used to endorse or promote products
+- *    derived from this software without specific prior written permission.
+- *
+- * Alternatively, provided that this notice is retained in full, this
+- * software may be distributed under the terms of the GNU General
+- * Public License ("GPL") version 2, in which case the provisions of the
+- * GPL apply INSTEAD OF those given above.
+- *
+- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+- * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+- * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+- * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+- * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+- * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+- * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+- * DAMAGE.
+- *
+- */
+-
+-/* Controlling Queue Delay (CoDel) algorithm
+- * =========================================
+- * Source : Kathleen Nichols and Van Jacobson
+- * http://queue.acm.org/detail.cfm?id=2209336
+- *
+- * Implemented on linux by Dave Taht and Eric Dumazet
+- */
+-
+-/* Qdiscs using codel plugin must use codel_skb_cb in their own cb[] */
+-struct codel_skb_cb {
+-	codel_time_t enqueue_time;
+-	unsigned int mem_usage;
+-};
+-
+-static struct codel_skb_cb *get_codel_cb(const struct sk_buff *skb)
+-{
+-	qdisc_cb_private_validate(skb, sizeof(struct codel_skb_cb));
+-	return (struct codel_skb_cb *)qdisc_skb_cb(skb)->data;
+-}
+-
+-static codel_time_t codel_get_enqueue_time(const struct sk_buff *skb)
+-{
+-	return get_codel_cb(skb)->enqueue_time;
+-}
+-
+-static void codel_set_enqueue_time(struct sk_buff *skb)
+-{
+-	get_codel_cb(skb)->enqueue_time = codel_get_time();
+-}
+-
+-#endif
+diff --git a/include/net/fq.h b/include/net/fq.h
+deleted file mode 100644
+index ac944a6..0000000
+--- a/include/net/fq.h
++++ /dev/null
+@@ -1,105 +0,0 @@
+-/*
+- * Copyright (c) 2016 Qualcomm Atheros, Inc
+- *
+- * GPL v2
+- *
+- * Based on net/sched/sch_fq_codel.c
+- */
+-#ifndef __NET_SCHED_FQ_H
+-#define __NET_SCHED_FQ_H
+-
+-struct fq_tin;
+-
+-/**
+- * struct fq_flow - per traffic flow queue
+- *
+- * @tin: owner of this flow. Used to manage collisions, i.e. when a packet
+- *	hashes to an index which points to a flow that is already owned by a
+- *	different tin the packet is destined to. In such case the implementer
+- *	must provide a fallback flow
+- * @flowchain: can be linked to fq_tin's new_flows or old_flows. Used for DRR++
+- *	(deficit round robin) based round robin queuing similar to the one
+- *	found in net/sched/sch_fq_codel.c
+- * @backlogchain: can be linked to other fq_flow and fq. Used to keep track of
+- *	fat flows and efficient head-dropping if packet limit is reached
+- * @queue: sk_buff queue to hold packets
+- * @backlog: number of bytes pending in the queue. The number of packets can be
+- *	found in @queue.qlen
+- * @deficit: used for DRR++
+- */
+-struct fq_flow {
+-	struct fq_tin *tin;
+-	struct list_head flowchain;
+-	struct list_head backlogchain;
+-	struct sk_buff_head queue;
+-	u32 backlog;
+-	int deficit;
+-};
+-
+-/**
+- * struct fq_tin - a logical container of fq_flows
+- *
+- * Used to group fq_flows into a logical aggregate. DRR++ scheme is used to
+- * pull interleaved packets out of the associated flows.
+- *
+- * @new_flows: linked list of fq_flow
+- * @old_flows: linked list of fq_flow
+- */
+-struct fq_tin {
+-	struct list_head new_flows;
+-	struct list_head old_flows;
+-	u32 backlog_bytes;
+-	u32 backlog_packets;
+-	u32 overlimit;
+-	u32 collisions;
+-	u32 flows;
+-	u32 tx_bytes;
+-	u32 tx_packets;
+-};
+-
+-/**
+- * struct fq - main container for fair queuing purposes
+- *
+- * @backlogs: linked to fq_flows. Used to maintain fat flows for efficient
+- *	head-dropping when @backlog reaches @limit
+- * @limit: max number of packets that can be queued across all flows
+- * @backlog: number of packets queued across all flows
+- */
+-struct fq {
+-	struct fq_flow *flows;
+-	struct list_head backlogs;
+-	spinlock_t lock;
+-	u32 flows_cnt;
+-	u32 perturbation;
+-	u32 limit;
+-	u32 memory_limit;
+-	u32 memory_usage;
+-	u32 quantum;
+-	u32 backlog;
+-	u32 overlimit;
+-	u32 overmemory;
+-	u32 collisions;
+-};
+-
+-typedef struct sk_buff *fq_tin_dequeue_t(struct fq *,
+-					 struct fq_tin *,
+-					 struct fq_flow *flow);
+-
+-typedef void fq_skb_free_t(struct fq *,
+-			   struct fq_tin *,
+-			   struct fq_flow *,
+-			   struct sk_buff *);
+-
+-/* Return %true to filter (drop) the frame. */
+-typedef bool fq_skb_filter_t(struct fq *,
+-			     struct fq_tin *,
+-			     struct fq_flow *,
+-			     struct sk_buff *,
+-			     void *);
+-
+-typedef struct fq_flow *fq_flow_get_default_t(struct fq *,
+-					      struct fq_tin *,
+-					      int idx,
+-					      struct sk_buff *);
+-
+-#endif
+diff --git a/include/net/fq_impl.h b/include/net/fq_impl.h
+deleted file mode 100644
+index be7c0fa..0000000
+--- a/include/net/fq_impl.h
++++ /dev/null
+@@ -1,337 +0,0 @@
+-/*
+- * Copyright (c) 2016 Qualcomm Atheros, Inc
+- *
+- * GPL v2
+- *
+- * Based on net/sched/sch_fq_codel.c
+- */
+-#ifndef __NET_SCHED_FQ_IMPL_H
+-#define __NET_SCHED_FQ_IMPL_H
+-
+-#include <net/fq.h>
+-
+-/* functions that are embedded into includer */
+-
+-static void fq_adjust_removal(struct fq *fq,
+-			      struct fq_flow *flow,
+-			      struct sk_buff *skb)
+-{
+-	struct fq_tin *tin = flow->tin;
+-
+-	tin->backlog_bytes -= skb->len;
+-	tin->backlog_packets--;
+-	flow->backlog -= skb->len;
+-	fq->backlog--;
+-	fq->memory_usage -= skb->truesize;
+-}
+-
+-static void fq_rejigger_backlog(struct fq *fq, struct fq_flow *flow)
+-{
+-	struct fq_flow *i;
+-
+-	if (flow->backlog == 0) {
+-		list_del_init(&flow->backlogchain);
+-	} else {
+-		i = flow;
+-
+-		list_for_each_entry_continue(i, &fq->backlogs, backlogchain)
+-			if (i->backlog < flow->backlog)
+-				break;
+-
+-		list_move_tail(&flow->backlogchain,
+-			       &i->backlogchain);
+-	}
+-}
+-
+-static struct sk_buff *fq_flow_dequeue(struct fq *fq,
+-				       struct fq_flow *flow)
+-{
+-	struct sk_buff *skb;
+-
+-	lockdep_assert_held(&fq->lock);
+-
+-	skb = __skb_dequeue(&flow->queue);
+-	if (!skb)
+-		return NULL;
+-
+-	fq_adjust_removal(fq, flow, skb);
+-	fq_rejigger_backlog(fq, flow);
+-
+-	return skb;
+-}
+-
+-static struct sk_buff *fq_tin_dequeue(struct fq *fq,
+-				      struct fq_tin *tin,
+-				      fq_tin_dequeue_t dequeue_func)
+-{
+-	struct fq_flow *flow;
+-	struct list_head *head;
+-	struct sk_buff *skb;
+-
+-	lockdep_assert_held(&fq->lock);
+-
+-begin:
+-	head = &tin->new_flows;
+-	if (list_empty(head)) {
+-		head = &tin->old_flows;
+-		if (list_empty(head))
+-			return NULL;
+-	}
+-
+-	flow = list_first_entry(head, struct fq_flow, flowchain);
+-
+-	if (flow->deficit <= 0) {
+-		flow->deficit += fq->quantum;
+-		list_move_tail(&flow->flowchain,
+-			       &tin->old_flows);
+-		goto begin;
+-	}
+-
+-	skb = dequeue_func(fq, tin, flow);
+-	if (!skb) {
+-		/* force a pass through old_flows to prevent starvation */
+-		if ((head == &tin->new_flows) &&
+-		    !list_empty(&tin->old_flows)) {
+-			list_move_tail(&flow->flowchain, &tin->old_flows);
+-		} else {
+-			list_del_init(&flow->flowchain);
+-			flow->tin = NULL;
+-		}
+-		goto begin;
+-	}
+-
+-	flow->deficit -= skb->len;
+-	tin->tx_bytes += skb->len;
+-	tin->tx_packets++;
+-
+-	return skb;
+-}
+-
+-static struct fq_flow *fq_flow_classify(struct fq *fq,
+-					struct fq_tin *tin,
+-					struct sk_buff *skb,
+-					fq_flow_get_default_t get_default_func)
+-{
+-	struct fq_flow *flow;
+-	u32 hash;
+-	u32 idx;
+-
+-	lockdep_assert_held(&fq->lock);
+-
+-	hash = skb_get_hash_perturb(skb, fq->perturbation);
+-	idx = reciprocal_scale(hash, fq->flows_cnt);
+-	flow = &fq->flows[idx];
+-
+-	if (flow->tin && flow->tin != tin) {
+-		flow = get_default_func(fq, tin, idx, skb);
+-		tin->collisions++;
+-		fq->collisions++;
+-	}
+-
+-	if (!flow->tin)
+-		tin->flows++;
+-
+-	return flow;
+-}
+-
+-static void fq_recalc_backlog(struct fq *fq,
+-			      struct fq_tin *tin,
+-			      struct fq_flow *flow)
+-{
+-	struct fq_flow *i;
+-
+-	if (list_empty(&flow->backlogchain))
+-		list_add_tail(&flow->backlogchain, &fq->backlogs);
+-
+-	i = flow;
+-	list_for_each_entry_continue_reverse(i, &fq->backlogs,
+-					     backlogchain)
+-		if (i->backlog > flow->backlog)
+-			break;
+-
+-	list_move(&flow->backlogchain, &i->backlogchain);
+-}
+-
+-static void fq_tin_enqueue(struct fq *fq,
+-			   struct fq_tin *tin,
+-			   struct sk_buff *skb,
+-			   fq_skb_free_t free_func,
+-			   fq_flow_get_default_t get_default_func)
+-{
+-	struct fq_flow *flow;
+-	bool oom;
+-
+-	lockdep_assert_held(&fq->lock);
+-
+-	flow = fq_flow_classify(fq, tin, skb, get_default_func);
+-
+-	flow->tin = tin;
+-	flow->backlog += skb->len;
+-	tin->backlog_bytes += skb->len;
+-	tin->backlog_packets++;
+-	fq->memory_usage += skb->truesize;
+-	fq->backlog++;
+-
+-	fq_recalc_backlog(fq, tin, flow);
+-
+-	if (list_empty(&flow->flowchain)) {
+-		flow->deficit = fq->quantum;
+-		list_add_tail(&flow->flowchain,
+-			      &tin->new_flows);
+-	}
+-
+-	__skb_queue_tail(&flow->queue, skb);
+-	oom = (fq->memory_usage > fq->memory_limit);
+-	while (fq->backlog > fq->limit || oom) {
+-		flow = list_first_entry_or_null(&fq->backlogs,
+-						struct fq_flow,
+-						backlogchain);
+-		if (!flow)
+-			return;
+-
+-		skb = fq_flow_dequeue(fq, flow);
+-		if (!skb)
+-			return;
+-
+-		free_func(fq, flow->tin, flow, skb);
+-
+-		flow->tin->overlimit++;
+-		fq->overlimit++;
+-		if (oom) {
+-			fq->overmemory++;
+-			oom = (fq->memory_usage > fq->memory_limit);
+-		}
+-	}
+-}
+-
+-static void fq_flow_filter(struct fq *fq,
+-			   struct fq_flow *flow,
+-			   fq_skb_filter_t filter_func,
+-			   void *filter_data,
+-			   fq_skb_free_t free_func)
+-{
+-	struct fq_tin *tin = flow->tin;
+-	struct sk_buff *skb, *tmp;
+-
+-	lockdep_assert_held(&fq->lock);
+-
+-	skb_queue_walk_safe(&flow->queue, skb, tmp) {
+-		if (!filter_func(fq, tin, flow, skb, filter_data))
+-			continue;
+-
+-		__skb_unlink(skb, &flow->queue);
+-		fq_adjust_removal(fq, flow, skb);
+-		free_func(fq, tin, flow, skb);
+-	}
+-
+-	fq_rejigger_backlog(fq, flow);
+-}
+-
+-static void fq_tin_filter(struct fq *fq,
+-			  struct fq_tin *tin,
+-			  fq_skb_filter_t filter_func,
+-			  void *filter_data,
+-			  fq_skb_free_t free_func)
+-{
+-	struct fq_flow *flow;
+-
+-	lockdep_assert_held(&fq->lock);
+-
+-	list_for_each_entry(flow, &tin->new_flows, flowchain)
+-		fq_flow_filter(fq, flow, filter_func, filter_data, free_func);
+-	list_for_each_entry(flow, &tin->old_flows, flowchain)
+-		fq_flow_filter(fq, flow, filter_func, filter_data, free_func);
+-}
+-
+-static void fq_flow_reset(struct fq *fq,
+-			  struct fq_flow *flow,
+-			  fq_skb_free_t free_func)
+-{
+-	struct sk_buff *skb;
+-
+-	while ((skb = fq_flow_dequeue(fq, flow)))
+-		free_func(fq, flow->tin, flow, skb);
+-
+-	if (!list_empty(&flow->flowchain))
+-		list_del_init(&flow->flowchain);
+-
+-	if (!list_empty(&flow->backlogchain))
+-		list_del_init(&flow->backlogchain);
+-
+-	flow->tin = NULL;
+-
+-	WARN_ON_ONCE(flow->backlog);
+-}
+-
+-static void fq_tin_reset(struct fq *fq,
+-			 struct fq_tin *tin,
+-			 fq_skb_free_t free_func)
+-{
+-	struct list_head *head;
+-	struct fq_flow *flow;
+-
+-	for (;;) {
+-		head = &tin->new_flows;
+-		if (list_empty(head)) {
+-			head = &tin->old_flows;
+-			if (list_empty(head))
+-				break;
+-		}
+-
+-		flow = list_first_entry(head, struct fq_flow, flowchain);
+-		fq_flow_reset(fq, flow, free_func);
+-	}
+-
+-	WARN_ON_ONCE(tin->backlog_bytes);
+-	WARN_ON_ONCE(tin->backlog_packets);
+-}
+-
+-static void fq_flow_init(struct fq_flow *flow)
+-{
+-	INIT_LIST_HEAD(&flow->flowchain);
+-	INIT_LIST_HEAD(&flow->backlogchain);
+-	__skb_queue_head_init(&flow->queue);
+-}
+-
+-static void fq_tin_init(struct fq_tin *tin)
+-{
+-	INIT_LIST_HEAD(&tin->new_flows);
+-	INIT_LIST_HEAD(&tin->old_flows);
+-}
+-
+-static int fq_init(struct fq *fq, int flows_cnt)
+-{
+-	int i;
+-
+-	memset(fq, 0, sizeof(fq[0]));
+-	INIT_LIST_HEAD(&fq->backlogs);
+-	spin_lock_init(&fq->lock);
+-	fq->flows_cnt = max_t(u32, flows_cnt, 1);
+-	fq->perturbation = prandom_u32();
+-	fq->quantum = 300;
+-	fq->limit = 8192;
+-	fq->memory_limit = 16 << 20; /* 16 MBytes */
+-
+-	fq->flows = kcalloc(fq->flows_cnt, sizeof(fq->flows[0]), GFP_KERNEL);
+-	if (!fq->flows)
+-		return -ENOMEM;
+-
+-	for (i = 0; i < fq->flows_cnt; i++)
+-		fq_flow_init(&fq->flows[i]);
+-
+-	return 0;
+-}
+-
+-static void fq_reset(struct fq *fq,
+-		     fq_skb_free_t free_func)
+-{
+-	int i;
+-
+-	for (i = 0; i < fq->flows_cnt; i++)
+-		fq_flow_reset(fq, &fq->flows[i], free_func);
+-
+-	kfree(fq->flows);
+-	fq->flows = NULL;
+-}
+-
+-#endif
+diff --git a/include/net/ieee80211_radiotap.h b/include/net/ieee80211_radiotap.h
+index 459d355..c024a30 100644
+--- a/include/net/ieee80211_radiotap.h
++++ b/include/net/ieee80211_radiotap.h
+@@ -18,7 +18,7 @@
+ #define __RADIOTAP_H
+ 
+ #include <linux/kernel.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ /**
+  * struct ieee82011_radiotap_header - base radiotap header
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index d3281b9..072387c 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -24,7 +24,7 @@
+ #include <net/cfg80211.h>
+ #include <net/codel.h>
+ #include <net/ieee80211_radiotap.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ /**
+  * DOC: Introduction
+diff --git a/net/mac80211/cfg.c b/net/mac80211/cfg.c
+index 9f4f43a..97576c3 100644
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -376,8 +376,6 @@ static int ieee80211_add_key(struct wiphy *wiphy, struct net_device *dev,
+ 	case WLAN_CIPHER_SUITE_WEP40:
+ 	case WLAN_CIPHER_SUITE_TKIP:
+ 	case WLAN_CIPHER_SUITE_WEP104:
+-		if (IS_ERR(local->wep_tx_tfm))
+-			return -EINVAL;
+ 		break;
+ 	case WLAN_CIPHER_SUITE_CCMP:
+ 	case WLAN_CIPHER_SUITE_CCMP_256:
+diff --git a/net/mac80211/ethtool.c b/net/mac80211/ethtool.c
+index 5ac7438..a7e9c41 100644
+--- a/net/mac80211/ethtool.c
++++ b/net/mac80211/ethtool.c
+@@ -15,7 +15,9 @@
+ #include "driver-ops.h"
+ 
+ static int ieee80211_set_ringparam(struct net_device *dev,
+-				   struct ethtool_ringparam *rp)
++				   struct ethtool_ringparam *rp,
++				   struct kernel_ethtool_ringparam *kernel_rp,
++				   struct netlink_ext_ack *extack)
+ {
+ 	struct ieee80211_local *local = wiphy_priv(dev->ieee80211_ptr->wiphy);
+ 
+@@ -26,7 +28,9 @@ static int ieee80211_set_ringparam(struct net_device *dev,
+ }
+ 
+ static void ieee80211_get_ringparam(struct net_device *dev,
+-				    struct ethtool_ringparam *rp)
++				    struct ethtool_ringparam *rp,
++				    struct kernel_ethtool_ringparam *kernel_rp,
++				    struct netlink_ext_ack *extack)
+ {
+ 	struct ieee80211_local *local = wiphy_priv(dev->ieee80211_ptr->wiphy);
+ 
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+index fd9da40..589cfa5 100644
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -14,6 +14,7 @@
+ #ifndef IEEE80211_I_H
+ #define IEEE80211_I_H
+ 
++#include <crypto/arc4.h>
+ #include <linux/kernel.h>
+ #include <linux/device.h>
+ #include <linux/if_ether.h>
+@@ -1283,8 +1284,8 @@ struct ieee80211_local {
+ 
+ 	struct rate_control_ref *rate_ctrl;
+ 
+-	struct crypto_cipher *wep_tx_tfm;
+-	struct crypto_cipher *wep_rx_tfm;
++	struct arc4_ctx wep_tx_ctx;
++	struct arc4_ctx wep_rx_ctx;
+ 	u32 wep_iv;
+ 
+ 	/* see iface.c */
+diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
+index aec93f6..0ca5929 100644
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -1132,7 +1132,11 @@ static void ieee80211_uninit(struct net_device *dev)
+ 	ieee80211_teardown_sdata(IEEE80211_DEV_TO_SUB_IF(dev));
+ }
+ 
+-#if LINUX_VERSION_IS_GEQ(4,19,0)
++#if LINUX_VERSION_IS_GEQ(5,0,0)
++static u16 ieee80211_netdev_select_queue(struct net_device *dev,
++					 struct sk_buff *skb,
++					 struct net_device *sb_dev)
++#elif LINUX_VERSION_IS_GEQ(4,19,0)
+ static u16 ieee80211_netdev_select_queue(struct net_device *dev,
+ 					 struct sk_buff *skb,
+ 					 struct net_device *sb_dev,
+@@ -1168,12 +1172,12 @@ ieee80211_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats)
+ 		tstats = per_cpu_ptr(netdev_tstats(dev), i);
+ 
+ 		do {
+-			start = u64_stats_fetch_begin_irq(&tstats->syncp);
+-			rx_packets = tstats->rx_packets;
+-			tx_packets = tstats->tx_packets;
+-			rx_bytes = tstats->rx_bytes;
+-			tx_bytes = tstats->tx_bytes;
+-		} while (u64_stats_fetch_retry_irq(&tstats->syncp, start));
++			start = u64_stats_fetch_begin(&tstats->syncp);
++			rx_packets = u64_stats_read(&tstats->rx_packets);
++			tx_packets = u64_stats_read(&tstats->tx_packets);
++			rx_bytes = u64_stats_read(&tstats->rx_bytes);
++			tx_bytes = u64_stats_read(&tstats->tx_bytes);
++		} while (u64_stats_fetch_retry(&tstats->syncp, start));
+ 
+ 		stats->rx_packets += rx_packets;
+ 		stats->tx_packets += tx_packets;
+@@ -1254,7 +1258,11 @@ static const struct net_device_ops ieee80211_data_offload_dataif_ops = {
+ #endif
+ };
+ 
+-#if LINUX_VERSION_IS_GEQ(4,19,0)
++#if LINUX_VERSION_IS_GEQ(5,0,0)
++static u16 ieee80211_monitor_select_queue(struct net_device *dev,
++                                          struct sk_buff *skb,
++                                          struct net_device *sb_dev)
++#elif LINUX_VERSION_IS_GEQ(4,19,0)
+ static u16 ieee80211_monitor_select_queue(struct net_device *dev,
+                                           struct sk_buff *skb,
+                                           struct net_device *sb_dev,
+@@ -1894,13 +1902,13 @@ int ieee80211_if_add(struct ieee80211_local *local, const char *name,
+ 		wdev = &sdata->wdev;
+ 
+ 		sdata->dev = NULL;
+-		strlcpy(sdata->name, name, IFNAMSIZ);
++		strscpy(sdata->name, name, IFNAMSIZ);
+ 		ieee80211_assign_perm_addr(local, wdev->address, type);
+ 		memcpy(sdata->vif.addr, wdev->address, ETH_ALEN);
+ 	} else {
+ 		if (local->ops->driver_alloc_netdev){
+ 			ndev = local->ops->driver_alloc_netdev(&local->hw);
+-			if (ndev) strlcpy(ndev->name, name, IFNAMSIZ);
++			if (ndev) strscpy(ndev->name, name, IFNAMSIZ);
+ 		}
+ 		if (!ndev || !local->ops->driver_alloc_netdev)
+ 			ndev = ieee80211_if_alloc(&local->hw, name, name_assign_type, type, params);
+diff --git a/net/mac80211/key.c b/net/mac80211/key.c
+index 3e712db..e53665d 100644
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -20,7 +20,7 @@
+ #include <linux/export.h>
+ #include <net/mac80211.h>
+ #include <crypto/algapi.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include "ieee80211_i.h"
+ #include "driver-ops.h"
+ #include "debugfs_key.h"
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+index 4872298..b611892 100644
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -734,8 +734,7 @@ EXPORT_SYMBOL(ieee80211_alloc_hw_nm);
+ 
+ static int ieee80211_init_cipher_suites(struct ieee80211_local *local)
+ {
+-	bool have_wep = !(IS_ERR(local->wep_tx_tfm) ||
+-			  IS_ERR(local->wep_rx_tfm));
++	bool have_wep = true;
+ 	bool have_mfp = ieee80211_hw_check(&local->hw, MFP_CAPABLE);
+ 	int n_suites = 0, r = 0, w = 0;
+ 	u32 *suites;
+@@ -1200,10 +1199,7 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
+ 	if (!local->hw.weight_multiplier)
+ 		local->hw.weight_multiplier = 1;
+ 
+-	result = ieee80211_wep_init(local);
+-	if (result < 0)
+-		wiphy_debug(local->hw.wiphy, "Failed to initialize wep: %d\n",
+-			    result);
++	ieee80211_wep_init(local);
+ 
+ 	local->hw.conf.flags = IEEE80211_CONF_IDLE;
+ 
+@@ -1315,7 +1311,6 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
+  fail_rate:
+ 	rtnl_unlock();
+ 	ieee80211_led_exit(local);
+-	ieee80211_wep_free(local);
+  fail_flows:
+ 	destroy_workqueue(local->workqueue);
+  fail_workqueue:
+@@ -1372,7 +1367,6 @@ void ieee80211_unregister_hw(struct ieee80211_hw *hw)
+ 
+ 	destroy_workqueue(local->workqueue);
+ 	wiphy_unregister(local->hw.wiphy);
+-	ieee80211_wep_free(local);
+ 	ieee80211_led_exit(local);
+ 	kfree(local->int_scan_req);
+ }
+diff --git a/net/mac80211/mesh.c b/net/mac80211/mesh.c
+index 4ffd61c..5ad36ed 100644
+--- a/net/mac80211/mesh.c
++++ b/net/mac80211/mesh.c
+@@ -10,7 +10,7 @@
+  */
+ 
+ #include <linux/slab.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include "ieee80211_i.h"
+ #include "mesh.h"
+ #include "driver-ops.h"
+diff --git a/net/mac80211/mesh_hwmp.c b/net/mac80211/mesh_hwmp.c
+index f751766..16f487a 100644
+--- a/net/mac80211/mesh_hwmp.c
++++ b/net/mac80211/mesh_hwmp.c
+@@ -10,7 +10,7 @@
+ 
+ #include <linux/slab.h>
+ #include <linux/etherdevice.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include "wme.h"
+ #include "mesh.h"
+ 
+diff --git a/net/mac80211/michael.c b/net/mac80211/michael.c
+index 37e1727..d96437b 100644
+--- a/net/mac80211/michael.c
++++ b/net/mac80211/michael.c
+@@ -9,7 +9,7 @@
+ #include <linux/types.h>
+ #include <linux/bitops.h>
+ #include <linux/ieee80211.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #include "michael.h"
+ 
+diff --git a/net/mac80211/mlme.c b/net/mac80211/mlme.c
+index 5bc7171..f7daf6c 100644
+--- a/net/mac80211/mlme.c
++++ b/net/mac80211/mlme.c
+@@ -25,7 +25,7 @@
+ #include <linux/slab.h>
+ #include <linux/export.h>
+ #include <net/mac80211.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #include "ieee80211_i.h"
+ #include "driver-ops.h"
+@@ -5120,8 +5120,6 @@ int ieee80211_mgd_auth(struct ieee80211_sub_if_data *sdata,
+ 		auth_alg = WLAN_AUTH_OPEN;
+ 		break;
+ 	case NL80211_AUTHTYPE_SHARED_KEY:
+-		if (IS_ERR(local->wep_tx_tfm))
+-			return -EOPNOTSUPP;
+ 		auth_alg = WLAN_AUTH_SHARED_KEY;
+ 		break;
+ 	case NL80211_AUTHTYPE_FT:
+diff --git a/net/mac80211/ocb.c b/net/mac80211/ocb.c
+index d351dc1..f29a92f 100644
+--- a/net/mac80211/ocb.c
++++ b/net/mac80211/ocb.c
+@@ -18,7 +18,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/rtnetlink.h>
+ #include <net/mac80211.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #include "ieee80211_i.h"
+ #include "driver-ops.h"
+diff --git a/net/mac80211/rc80211_minstrel_ht_debugfs.c b/net/mac80211/rc80211_minstrel_ht_debugfs.c
+index 31641d0..0223567 100644
+--- a/net/mac80211/rc80211_minstrel_ht_debugfs.c
++++ b/net/mac80211/rc80211_minstrel_ht_debugfs.c
+@@ -175,7 +175,7 @@ static const struct file_operations minstrel_ht_stat_fops = {
+ 	.open = minstrel_ht_stats_open,
+ 	.read = minstrel_stats_read,
+ 	.release = minstrel_stats_release,
+-	.llseek = no_llseek,
++	.llseek = noop_llseek,
+ };
+ 
+ static char *
+@@ -313,7 +313,7 @@ static const struct file_operations minstrel_ht_stat_csv_fops = {
+ 	.open = minstrel_ht_stats_csv_open,
+ 	.read = minstrel_stats_read,
+ 	.release = minstrel_stats_release,
+-	.llseek = no_llseek,
++	.llseek = noop_llseek,
+ };
+ 
+ void
+diff --git a/net/mac80211/rx.c b/net/mac80211/rx.c
+index 238512e..57f3cb6 100644
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -23,7 +23,7 @@
+ #include <linux/bitops.h>
+ #include <net/mac80211.h>
+ #include <net/ieee80211_radiotap.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #include "ieee80211_i.h"
+ #include "driver-ops.h"
+@@ -40,8 +40,8 @@ static inline void ieee80211_rx_stats(struct net_device *dev, u32 len)
+ 	struct pcpu_sw_netstats *tstats = this_cpu_ptr(netdev_tstats(dev));
+ 
+ 	u64_stats_update_begin(&tstats->syncp);
+-	tstats->rx_packets++;
+-	tstats->rx_bytes += len;
++	u64_stats_inc(&tstats->rx_packets);
++	u64_stats_add(&tstats->rx_bytes, len);
+ 	u64_stats_update_end(&tstats->syncp);
+ }
+ 
+@@ -102,7 +102,7 @@ static void remove_monitor_info(struct sk_buff *skb,
+ {
+ 	if (present_fcs_len)
+ 		__pskb_trim(skb, skb->len - present_fcs_len);
+-	__pskb_pull(skb, rtap_space);
++	pskb_pull(skb, rtap_space);
+ }
+ 
+ static inline bool should_drop_frame(struct sk_buff *skb, int present_fcs_len,
+diff --git a/net/mac80211/status.c b/net/mac80211/status.c
+index 3ac4747..a1e1fde 100644
+--- a/net/mac80211/status.c
++++ b/net/mac80211/status.c
+@@ -13,7 +13,7 @@
+ #include <linux/export.h>
+ #include <linux/etherdevice.h>
+ #include <net/mac80211.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include "ieee80211_i.h"
+ #include "rate.h"
+ #include "mesh.h"
+diff --git a/net/mac80211/tkip.c b/net/mac80211/tkip.c
+index b362282..94c00e7 100644
+--- a/net/mac80211/tkip.c
++++ b/net/mac80211/tkip.c
+@@ -1,18 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright 2002-2004, Instant802 Networks, Inc.
+  * Copyright 2005, Devicescape Software, Inc.
+  * Copyright (C) 2016 Intel Deutschland GmbH
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 as
+- * published by the Free Software Foundation.
+  */
+ #include <linux/kernel.h>
+ #include <linux/bitops.h>
+ #include <linux/types.h>
+ #include <linux/netdevice.h>
+ #include <linux/export.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #include <net/mac80211.h>
+ #include "driver-ops.h"
+@@ -222,7 +219,7 @@ EXPORT_SYMBOL(ieee80211_get_tkip_p2k);
+  * @payload_len is the length of payload (_not_ including IV/ICV length).
+  * @ta is the transmitter addresses.
+  */
+-int ieee80211_tkip_encrypt_data(struct crypto_cipher *tfm,
++int ieee80211_tkip_encrypt_data(struct arc4_ctx *ctx,
+ 				struct ieee80211_key *key,
+ 				struct sk_buff *skb,
+ 				u8 *payload, size_t payload_len)
+@@ -231,7 +228,7 @@ int ieee80211_tkip_encrypt_data(struct crypto_cipher *tfm,
+ 
+ 	ieee80211_get_tkip_p2k(&key->conf, skb, rc4key);
+ 
+-	return ieee80211_wep_encrypt_data(tfm, rc4key, 16,
++	return ieee80211_wep_encrypt_data(ctx, rc4key, 16,
+ 					  payload, payload_len);
+ }
+ 
+@@ -239,7 +236,7 @@ int ieee80211_tkip_encrypt_data(struct crypto_cipher *tfm,
+  * beginning of the buffer containing IEEE 802.11 header payload, i.e.,
+  * including IV, Ext. IV, real data, Michael MIC, ICV. @payload_len is the
+  * length of payload, including IV, Ext. IV, MIC, ICV.  */
+-int ieee80211_tkip_decrypt_data(struct crypto_cipher *tfm,
++int ieee80211_tkip_decrypt_data(struct arc4_ctx *ctx,
+ 				struct ieee80211_key *key,
+ 				u8 *payload, size_t payload_len, u8 *ta,
+ 				u8 *ra, int only_iv, int queue,
+@@ -266,9 +263,21 @@ int ieee80211_tkip_decrypt_data(struct crypto_cipher *tfm,
+ 	if ((keyid >> 6) != key->conf.keyidx)
+ 		return TKIP_DECRYPT_INVALID_KEYIDX;
+ 
+-	if (rx_ctx->ctx.state != TKIP_STATE_NOT_INIT &&
+-	    (iv32 < rx_ctx->iv32 ||
+-	     (iv32 == rx_ctx->iv32 && iv16 <= rx_ctx->iv16)))
++	/* Reject replays if the received TSC is smaller than or equal to the
++	 * last received value in a valid message, but with an exception for
++	 * the case where a new key has been set and no valid frame using that
++	 * key has yet received and the local RSC was initialized to 0. This
++	 * exception allows the very first frame sent by the transmitter to be
++	 * accepted even if that transmitter were to use TSC 0 (IEEE 802.11
++	 * described TSC to be initialized to 1 whenever a new key is taken into
++	 * use).
++	 */
++	if (iv32 < rx_ctx->iv32 ||
++	    (iv32 == rx_ctx->iv32 &&
++	     (iv16 < rx_ctx->iv16 ||
++	      (iv16 == rx_ctx->iv16 &&
++	       (rx_ctx->iv32 || rx_ctx->iv16 ||
++		rx_ctx->ctx.state != TKIP_STATE_NOT_INIT)))))
+ 		return TKIP_DECRYPT_REPLAY;
+ 
+ 	if (only_iv) {
+@@ -297,14 +306,14 @@ int ieee80211_tkip_decrypt_data(struct crypto_cipher *tfm,
+ 
+ 	tkip_mixing_phase2(tk, &rx_ctx->ctx, iv16, rc4key);
+ 
+-	res = ieee80211_wep_decrypt_data(tfm, rc4key, 16, pos, payload_len - 12);
++	res = ieee80211_wep_decrypt_data(ctx, rc4key, 16, pos, payload_len - 12);
+  done:
+ 	if (res == TKIP_DECRYPT_OK) {
+ 		/*
+ 		 * Record previously received IV, will be copied into the
+ 		 * key information after MIC verification. It is possible
+ 		 * that we don't catch replays of fragments but that's ok
+-		 * because the Michael MIC verication will then fail.
++		 * because the Michael MIC verification will then fail.
+ 		 */
+ 		*out_iv32 = iv32;
+ 		*out_iv16 = iv16;
+diff --git a/net/mac80211/tkip.h b/net/mac80211/tkip.h
+index a1bcbfb..9d2f8bd 100644
+--- a/net/mac80211/tkip.h
++++ b/net/mac80211/tkip.h
+@@ -1,9 +1,6 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright 2002-2004, Instant802 Networks, Inc.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 as
+- * published by the Free Software Foundation.
+  */
+ 
+ #ifndef TKIP_H
+@@ -13,7 +10,7 @@
+ #include <linux/crypto.h>
+ #include "key.h"
+ 
+-int ieee80211_tkip_encrypt_data(struct crypto_cipher *tfm,
++int ieee80211_tkip_encrypt_data(struct arc4_ctx *ctx,
+ 				struct ieee80211_key *key,
+ 				struct sk_buff *skb,
+ 				u8 *payload, size_t payload_len);
+@@ -24,7 +21,7 @@ enum {
+ 	TKIP_DECRYPT_INVALID_KEYIDX = -2,
+ 	TKIP_DECRYPT_REPLAY = -3,
+ };
+-int ieee80211_tkip_decrypt_data(struct crypto_cipher *tfm,
++int ieee80211_tkip_decrypt_data(struct arc4_ctx *ctx,
+ 				struct ieee80211_key *key,
+ 				u8 *payload, size_t payload_len, u8 *ta,
+ 				u8 *ra, int only_iv, int queue,
+diff --git a/net/mac80211/trace.h b/net/mac80211/trace.h
+index 6d0c758..0a695d9 100644
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -17,7 +17,7 @@
+ 
+ #define MAXNAME		32
+ #define LOCAL_ENTRY	__array(char, wiphy_name, 32)
+-#define LOCAL_ASSIGN	strlcpy(__entry->wiphy_name, wiphy_name(local->hw.wiphy), MAXNAME)
++#define LOCAL_ASSIGN	strscpy(__entry->wiphy_name, wiphy_name(local->hw.wiphy), MAXNAME)
+ #define LOCAL_PR_FMT	"%s"
+ #define LOCAL_PR_ARG	__entry->wiphy_name
+ 
+@@ -32,7 +32,7 @@
+ 			__string(vif_name, sdata->name)
+ #define VIF_ASSIGN	__entry->vif_type = sdata->vif.type; __entry->sdata = sdata;	\
+ 			__entry->p2p = sdata->vif.p2p;					\
+-			__assign_str(vif_name, sdata->name)
++			__assign_str(vif_name)
+ #define VIF_PR_FMT	" vif:%s(%d%s)"
+ #define VIF_PR_ARG	__get_str(vif_name), __entry->vif_type, __entry->p2p ? "/p2p" : ""
+ 
+@@ -408,20 +408,20 @@ TRACE_EVENT(drv_bss_info_changed,
+ 		__field(u32, basic_rates)
+ 		__array(int, mcast_rate, NUM_NL80211_BANDS)
+ 		__field(u16, ht_operation_mode)
+-		__field(s32, cqm_rssi_thold);
+-		__field(s32, cqm_rssi_hyst);
+-		__field(u32, channel_width);
+-		__field(u32, channel_cfreq1);
++		__field(s32, cqm_rssi_thold)
++		__field(s32, cqm_rssi_hyst)
++		__field(u32, channel_width)
++		__field(u32, channel_cfreq1)
+ 		__dynamic_array(u32, arp_addr_list,
+ 				info->arp_addr_cnt > IEEE80211_BSS_ARP_ADDR_LIST_LEN ?
+ 					IEEE80211_BSS_ARP_ADDR_LIST_LEN :
+-					info->arp_addr_cnt);
+-		__field(int, arp_addr_cnt);
+-		__field(bool, qos);
+-		__field(bool, idle);
+-		__field(bool, ps);
+-		__dynamic_array(u8, ssid, info->ssid_len);
+-		__field(bool, hidden_ssid);
++					info->arp_addr_cnt)
++		__field(int, arp_addr_cnt)
++		__field(bool, qos)
++		__field(bool, idle)
++		__field(bool, ps)
++		__dynamic_array(u8, ssid, info->ssid_len)
++		__field(bool, hidden_ssid)
+ 		__field(int, txpower)
+ 		__field(u8, p2p_oppps_ctwindow)
+ 	),
+@@ -741,7 +741,7 @@ TRACE_EVENT(drv_get_key_seq,
+ 	TP_PROTO(struct ieee80211_sub_if_data *sdata,
+ 		 struct ieee80211_key_conf *key),
+ 
+-	TP_ARGS(local, key),
++	TP_ARGS(sdata, key),
+ 
+ 	TP_STRUCT__entry(
+ 		VIF_ENTRY
+@@ -1713,8 +1713,8 @@ TRACE_EVENT(drv_start_ap,
+ 		VIF_ENTRY
+ 		__field(u8, dtimper)
+ 		__field(u16, bcnint)
+-		__dynamic_array(u8, ssid, info->ssid_len);
+-		__field(bool, hidden_ssid);
++		__dynamic_array(u8, ssid, info->ssid_len)
++		__field(bool, hidden_ssid)
+ 	),
+ 
+ 	TP_fast_assign(
+@@ -1780,7 +1780,7 @@ TRACE_EVENT(drv_join_ibss,
+ 		VIF_ENTRY
+ 		__field(u8, dtimper)
+ 		__field(u16, bcnint)
+-		__dynamic_array(u8, ssid, info->ssid_len);
++		__dynamic_array(u8, ssid, info->ssid_len)
+ 	),
+ 
+ 	TP_fast_assign(
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+index addf4b0..ece9d89 100644
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -27,8 +27,9 @@
+ #include <net/cfg80211.h>
+ #include <net/mac80211.h>
+ #include <net/codel.h>
++#include <net/gso.h>
+ #include <net/codel_impl.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <net/fq_impl.h>
+ 
+ #include "ieee80211_i.h"
+@@ -47,8 +48,8 @@ static inline void ieee80211_tx_stats(struct net_device *dev, u32 len)
+ 	struct pcpu_sw_netstats *tstats = this_cpu_ptr(netdev_tstats(dev));
+ 
+ 	u64_stats_update_begin(&tstats->syncp);
+-	tstats->tx_packets++;
+-	tstats->tx_bytes += len;
++	u64_stats_inc(&tstats->tx_packets);
++	u64_stats_add(&tstats->tx_bytes, len);
+ 	u64_stats_update_end(&tstats->syncp);
+ }
+ 
+@@ -1400,10 +1401,10 @@ static void ieee80211_txq_enqueue(struct ieee80211_local *local,
+ 	struct fq *fq = &local->fq;
+ 	struct fq_tin *tin = &txqi->tin;
+ 
++	u32 flow_idx = fq_flow_idx(fq, skb);
++
+ 	ieee80211_set_skb_enqueue_time(skb);
+-	fq_tin_enqueue(fq, tin, skb,
+-		       fq_skb_free_func,
+-		       fq_flow_get_default_func);
++	fq_tin_enqueue(fq, tin, flow_idx, skb, fq_skb_free_func);
+ }
+ 
+ static bool fq_vlan_filter_func(struct fq *fq, struct fq_tin *tin,
+@@ -2705,8 +2706,7 @@ static struct sk_buff *ieee80211_build_hdr(struct ieee80211_sub_if_data *sdata,
+ 		goto free;
+ 	}
+ 
+-	if (unlikely(!multicast && skb->sk &&
+-		     skb_shinfo(skb)->tx_flags & SKBTX_WIFI_STATUS)) {
++	if (unlikely(!multicast && sk_requests_wifi_status(skb->sk))) {
+ 		struct sk_buff *ack_skb = skb_clone_sk(skb);
+ 
+ 		if (ack_skb) {
+@@ -3257,7 +3257,7 @@ static bool ieee80211_amsdu_aggregate(struct ieee80211_sub_if_data *sdata,
+ 	 */
+ 
+ 	tin = &txqi->tin;
+-	flow = fq_flow_classify(fq, tin, skb, fq_flow_get_default_func);
++	flow = fq_flow_classify(fq, tin, fq_flow_idx(fq, skb), skb);
+ 	head = skb_peek_tail(&flow->queue);
+ 	if (!head || skb_is_gso(head))
+ 		goto out;
+@@ -3325,7 +3325,6 @@ out_recalc:
+ 		flow->backlog += head->len - orig_len;
+ 		tin->backlog_bytes += head->len - orig_len;
+ 
+-		fq_recalc_backlog(fq, tin, flow);
+ 	}
+ out:
+ 	spin_unlock_bh(&fq->lock);
+@@ -3421,7 +3420,7 @@ static bool ieee80211_xmit_fast(struct ieee80211_sub_if_data *sdata,
+ 		return false;
+ 
+ 	/* don't handle TX status request here either */
+-	if (skb->sk && skb_shinfo(skb)->tx_flags & SKBTX_WIFI_STATUS)
++	if (sk_requests_wifi_status(skb->sk))
+ 		return false;
+ 
+ 	if (hdr->frame_control & cpu_to_le16(IEEE80211_STYPE_QOS_DATA)) {
+diff --git a/net/mac80211/wep.c b/net/mac80211/wep.c
+index bfe9ed9..12bbf91 100644
+--- a/net/mac80211/wep.c
++++ b/net/mac80211/wep.c
+@@ -1,11 +1,9 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Software WEP encryption implementation
+  * Copyright 2002, Jouni Malinen <jkmaline@cc.hut.fi>
+  * Copyright 2003, Instant802 Networks, Inc.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 as
+- * published by the Free Software Foundation.
++ * Copyright (C) 2023 Intel Corporation
+  */
+ 
+ #include <linux/netdevice.h>
+@@ -18,40 +16,17 @@
+ #include <linux/mm.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #include <net/mac80211.h>
+ #include "ieee80211_i.h"
+ #include "wep.h"
+ 
+ 
+-int ieee80211_wep_init(struct ieee80211_local *local)
++void ieee80211_wep_init(struct ieee80211_local *local)
+ {
+ 	/* start WEP IV from a random value */
+ 	get_random_bytes(&local->wep_iv, IEEE80211_WEP_IV_LEN);
+-
+-	local->wep_tx_tfm = crypto_alloc_cipher("arc4", 0, 0);
+-	if (IS_ERR(local->wep_tx_tfm)) {
+-		local->wep_rx_tfm = ERR_PTR(-EINVAL);
+-		return PTR_ERR(local->wep_tx_tfm);
+-	}
+-
+-	local->wep_rx_tfm = crypto_alloc_cipher("arc4", 0, 0);
+-	if (IS_ERR(local->wep_rx_tfm)) {
+-		crypto_free_cipher(local->wep_tx_tfm);
+-		local->wep_tx_tfm = ERR_PTR(-EINVAL);
+-		return PTR_ERR(local->wep_rx_tfm);
+-	}
+-
+-	return 0;
+-}
+-
+-void ieee80211_wep_free(struct ieee80211_local *local)
+-{
+-	if (!IS_ERR(local->wep_tx_tfm))
+-		crypto_free_cipher(local->wep_tx_tfm);
+-	if (!IS_ERR(local->wep_rx_tfm))
+-		crypto_free_cipher(local->wep_rx_tfm);
+ }
+ 
+ static inline bool ieee80211_wep_weak_iv(u32 iv, int keylen)
+@@ -131,21 +106,17 @@ static void ieee80211_wep_remove_iv(struct ieee80211_local *local,
+ /* Perform WEP encryption using given key. data buffer must have tailroom
+  * for 4-byte ICV. data_len must not include this ICV. Note: this function
+  * does _not_ add IV. data = RC4(data | CRC32(data)) */
+-int ieee80211_wep_encrypt_data(struct crypto_cipher *tfm, u8 *rc4key,
++int ieee80211_wep_encrypt_data(struct arc4_ctx *ctx, u8 *rc4key,
+ 			       size_t klen, u8 *data, size_t data_len)
+ {
+ 	__le32 icv;
+-	int i;
+-
+-	if (IS_ERR(tfm))
+-		return -1;
+ 
+ 	icv = cpu_to_le32(~crc32_le(~0, data, data_len));
+ 	put_unaligned(icv, (__le32 *)(data + data_len));
+ 
+-	crypto_cipher_setkey(tfm, rc4key, klen);
+-	for (i = 0; i < data_len + IEEE80211_WEP_ICV_LEN; i++)
+-		crypto_cipher_encrypt_one(tfm, data + i, data + i);
++	arc4_setkey(ctx, rc4key, klen);
++	arc4_crypt(ctx, data, data, data_len + IEEE80211_WEP_ICV_LEN);
++	memzero_explicit(ctx, sizeof(*ctx));
+ 
+ 	return 0;
+ }
+@@ -184,7 +155,7 @@ int ieee80211_wep_encrypt(struct ieee80211_local *local,
+ 	/* Add room for ICV */
+ 	skb_put(skb, IEEE80211_WEP_ICV_LEN);
+ 
+-	return ieee80211_wep_encrypt_data(local->wep_tx_tfm, rc4key, keylen + 3,
++	return ieee80211_wep_encrypt_data(&local->wep_tx_ctx, rc4key, keylen + 3,
+ 					  iv + IEEE80211_WEP_IV_LEN, len);
+ }
+ 
+@@ -192,18 +163,14 @@ int ieee80211_wep_encrypt(struct ieee80211_local *local,
+ /* Perform WEP decryption using given key. data buffer includes encrypted
+  * payload, including 4-byte ICV, but _not_ IV. data_len must not include ICV.
+  * Return 0 on success and -1 on ICV mismatch. */
+-int ieee80211_wep_decrypt_data(struct crypto_cipher *tfm, u8 *rc4key,
++int ieee80211_wep_decrypt_data(struct arc4_ctx *ctx, u8 *rc4key,
+ 			       size_t klen, u8 *data, size_t data_len)
+ {
+ 	__le32 crc;
+-	int i;
+-
+-	if (IS_ERR(tfm))
+-		return -1;
+ 
+-	crypto_cipher_setkey(tfm, rc4key, klen);
+-	for (i = 0; i < data_len + IEEE80211_WEP_ICV_LEN; i++)
+-		crypto_cipher_decrypt_one(tfm, data + i, data + i);
++	arc4_setkey(ctx, rc4key, klen);
++	arc4_crypt(ctx, data, data, data_len + IEEE80211_WEP_ICV_LEN);
++	memzero_explicit(ctx, sizeof(*ctx));
+ 
+ 	crc = cpu_to_le32(~crc32_le(~0, data, data_len));
+ 	if (memcmp(&crc, data + data_len, IEEE80211_WEP_ICV_LEN) != 0)
+@@ -256,7 +223,7 @@ static int ieee80211_wep_decrypt(struct ieee80211_local *local,
+ 	/* Copy rest of the WEP key (the secret part) */
+ 	memcpy(rc4key + 3, key->conf.key, key->conf.keylen);
+ 
+-	if (ieee80211_wep_decrypt_data(local->wep_rx_tfm, rc4key, klen,
++	if (ieee80211_wep_decrypt_data(&local->wep_rx_ctx, rc4key, klen,
+ 				       skb->data + hdrlen +
+ 				       IEEE80211_WEP_IV_LEN, len))
+ 		ret = -1;
+diff --git a/net/mac80211/wep.h b/net/mac80211/wep.h
+index 9615749..4ffe835 100644
+--- a/net/mac80211/wep.h
++++ b/net/mac80211/wep.h
+@@ -1,11 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Software WEP encryption implementation
+  * Copyright 2002, Jouni Malinen <jkmaline@cc.hut.fi>
+  * Copyright 2003, Instant802 Networks, Inc.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 as
+- * published by the Free Software Foundation.
+  */
+ 
+ #ifndef WEP_H
+@@ -16,14 +13,13 @@
+ #include "ieee80211_i.h"
+ #include "key.h"
+ 
+-int ieee80211_wep_init(struct ieee80211_local *local);
+-void ieee80211_wep_free(struct ieee80211_local *local);
+-int ieee80211_wep_encrypt_data(struct crypto_cipher *tfm, u8 *rc4key,
++void ieee80211_wep_init(struct ieee80211_local *local);
++int ieee80211_wep_encrypt_data(struct arc4_ctx *ctx, u8 *rc4key,
+ 				size_t klen, u8 *data, size_t data_len);
+ int ieee80211_wep_encrypt(struct ieee80211_local *local,
+ 			  struct sk_buff *skb,
+ 			  const u8 *key, int keylen, int keyidx);
+-int ieee80211_wep_decrypt_data(struct crypto_cipher *tfm, u8 *rc4key,
++int ieee80211_wep_decrypt_data(struct arc4_ctx *ctx, u8 *rc4key,
+ 			       size_t klen, u8 *data, size_t data_len);
+ 
+ ieee80211_rx_result
+diff --git a/net/mac80211/wpa.c b/net/mac80211/wpa.c
+index 58d0b25..5d9d78c 100644
+--- a/net/mac80211/wpa.c
++++ b/net/mac80211/wpa.c
+@@ -14,7 +14,7 @@
+ #include <linux/compiler.h>
+ #include <linux/ieee80211.h>
+ #include <linux/gfp.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <net/mac80211.h>
+ #include <crypto/aes.h>
+ #include <crypto/algapi.h>
+@@ -242,7 +242,7 @@ static int tkip_encrypt_skb(struct ieee80211_tx_data *tx, struct sk_buff *skb)
+ 	/* Add room for ICV */
+ 	skb_put(skb, IEEE80211_TKIP_ICV_LEN);
+ 
+-	return ieee80211_tkip_encrypt_data(tx->local->wep_tx_tfm,
++	return ieee80211_tkip_encrypt_data(&tx->local->wep_tx_ctx,
+ 					   key, skb, pos, len);
+ }
+ 
+@@ -293,7 +293,7 @@ ieee80211_crypto_tkip_decrypt(struct ieee80211_rx_data *rx)
+ 	if (status->flag & RX_FLAG_DECRYPTED)
+ 		hwaccel = 1;
+ 
+-	res = ieee80211_tkip_decrypt_data(rx->local->wep_rx_tfm,
++	res = ieee80211_tkip_decrypt_data(&rx->local->wep_rx_ctx,
+ 					  key, skb->data + hdrlen,
+ 					  skb->len - hdrlen, rx->sta->sta.addr,
+ 					  hdr->addr1, hwaccel, rx->security_idx,
+diff --git a/net/wireless/core.c b/net/wireless/core.c
+index 74f623b..86e0b4f 100644
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -10,6 +10,10 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/if.h>
++
++#ifndef NETIF_F_NETNS_LOCAL
++#define NETIF_F_NETNS_LOCAL 0ULL
++#endif
+ #include <linux/module.h>
+ #include <linux/err.h>
+ #include <linux/list.h>
+@@ -142,12 +146,17 @@ int cfg80211_dev_rename(struct cfg80211_registered_device *rdev,
+ 	if (result)
+ 		return result;
+ 
++#if LINUX_VERSION_IS_GEQ(6,18,0)
++	if (!IS_ERR_OR_NULL(rdev->wiphy.debugfsdir))
++		debugfs_change_name(rdev->wiphy.debugfsdir, "%s", newname);
++#else
+ 	if (rdev->wiphy.debugfsdir &&
+ 	    !debugfs_rename(rdev->wiphy.debugfsdir->d_parent,
+ 			    rdev->wiphy.debugfsdir,
+ 			    rdev->wiphy.debugfsdir->d_parent,
+ 			    newname))
+ 		pr_err("failed to rename debugfs dir to %s!\n", newname);
++#endif
+ 
+ 	nl80211_notify_wiphy(rdev, NL80211_CMD_NEW_WIPHY);
+ 
+diff --git a/net/wireless/ethtool.c b/net/wireless/ethtool.c
+index a9c0f36..8f35b78 100644
+--- a/net/wireless/ethtool.c
++++ b/net/wireless/ethtool.c
+@@ -8,18 +8,18 @@ void cfg80211_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
+ {
+ 	struct wireless_dev *wdev = dev->ieee80211_ptr;
+ 
+-	strlcpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
++	strscpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+ 		sizeof(info->driver));
+ 
+-	strlcpy(info->version, init_utsname()->release, sizeof(info->version));
++	strscpy(info->version, init_utsname()->release, sizeof(info->version));
+ 
+ 	if (wdev->wiphy->fw_version[0])
+-		strlcpy(info->fw_version, wdev->wiphy->fw_version,
++		strscpy(info->fw_version, wdev->wiphy->fw_version,
+ 			sizeof(info->fw_version));
+ 	else
+-		strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
++		strscpy(info->fw_version, "N/A", sizeof(info->fw_version));
+ 
+-	strlcpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
++	strscpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
+ 		sizeof(info->bus_info));
+ }
+ EXPORT_SYMBOL(cfg80211_get_drvinfo);
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index fb9a0c4..d39377b 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -535,10 +535,8 @@ const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
+ 	[NL80211_ATTR_HE_CAPABILITY] = { .type = NLA_BINARY,
+ 					 .len = NL80211_HE_MAX_CAPABILITY_LEN },
+ 
+-	[NL80211_ATTR_FTM_RESPONDER] = {
+-		.type = NLA_NESTED,
+-		.validation_data = nl80211_ftm_responder_policy,
+-	},
++	[NL80211_ATTR_FTM_RESPONDER] =
++		NLA_POLICY_NESTED(nl80211_ftm_responder_policy),
+ 	[NL80211_ATTR_TIMEOUT] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[NL80211_ATTR_PEER_MEASUREMENTS] =
+ 		NLA_POLICY_NESTED(nl80211_pmsr_attr_policy),
+@@ -685,20 +683,33 @@ nl80211_packet_pattern_policy[MAX_NL80211_PKTPAT + 1] = {
+ 
+ int nl80211_prepare_wdev_dump(struct netlink_callback *cb,
+ 			      struct cfg80211_registered_device **rdev,
+-			      struct wireless_dev **wdev)
++			      struct wireless_dev **wdev,
++			      struct nlattr **attrbuf)
+ {
+ 	int err;
+ 
+ 	if (!cb->args[0]) {
++		struct nlattr **attrbuf_free = NULL;
++
++		if (!attrbuf) {
++			attrbuf = kcalloc(NUM_NL80211_ATTR, sizeof(*attrbuf),
++					  GFP_KERNEL);
++			if (!attrbuf)
++				return -ENOMEM;
++			attrbuf_free = attrbuf;
++		}
++
+ 		err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
+-				  genl_family_attrbuf(&nl80211_fam),
+-				  nl80211_fam.maxattr, nl80211_policy, NULL);
+-		if (err)
++				  attrbuf, nl80211_fam.maxattr,
++				  nl80211_policy, NULL);
++		if (err) {
++			kfree(attrbuf_free);
+ 			return err;
++		}
+ 
+ 		*wdev = __cfg80211_wdev_from_attrs(
+-					sock_net(cb->skb->sk),
+-					genl_family_attrbuf(&nl80211_fam));
++					sock_net(cb->skb->sk), attrbuf);
++		kfree(attrbuf_free);
+ 		if (IS_ERR(*wdev))
+ 			return PTR_ERR(*wdev);
+ 		*rdev = wiphy_to_rdev((*wdev)->wiphy);
+@@ -2293,7 +2304,7 @@ static int nl80211_dump_wiphy_parse(struct sk_buff *skb,
+ 				    struct netlink_callback *cb,
+ 				    struct nl80211_dump_wiphy_state *state)
+ {
+-	struct nlattr **tb = genl_family_attrbuf(&nl80211_fam);
++	struct nlattr *tb[NUM_NL80211_ATTR];
+ 	int ret = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize, tb,
+ 			      nl80211_fam.maxattr, nl80211_policy, NULL);
+ 	/* ignore parse errors for backward compatibility */
+@@ -5018,7 +5029,7 @@ static int nl80211_dump_station(struct sk_buff *skb,
+ 	int err;
+ 
+ 	rtnl_lock();
+-	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev);
++	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev, NULL);
+ 	if (err)
+ 		goto out_err;
+ 
+@@ -5876,7 +5887,7 @@ static int nl80211_dump_mpath(struct sk_buff *skb,
+ 	int err;
+ 
+ 	rtnl_lock();
+-	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev);
++	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev, NULL);
+ 	if (err)
+ 		goto out_err;
+ 
+@@ -6072,7 +6083,7 @@ static int nl80211_dump_mpp(struct sk_buff *skb,
+ 	int err;
+ 
+ 	rtnl_lock();
+-	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev);
++	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev, NULL);
+ 	if (err)
+ 		goto out_err;
+ 
+@@ -8439,7 +8450,7 @@ static int nl80211_dump_scan(struct sk_buff *skb, struct netlink_callback *cb)
+ 	int err;
+ 
+ 	rtnl_lock();
+-	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev);
++	err = nl80211_prepare_wdev_dump(cb, &rdev, &wdev, NULL);
+ 	if (err) {
+ 		rtnl_unlock();
+ 		return err;
+@@ -8551,7 +8562,7 @@ static int nl80211_send_survey(struct sk_buff *msg, u32 portid, u32 seq,
+ 
+ static int nl80211_dump_survey(struct sk_buff *skb, struct netlink_callback *cb)
+ {
+-	struct nlattr **attrbuf = genl_family_attrbuf(&nl80211_fam);
++	struct nlattr *attrbuf[NUM_NL80211_ATTR];
+ 	struct survey_info survey;
+ 	struct cfg80211_registered_device *rdev;
+ 	struct wireless_dev *wdev;
+@@ -8560,7 +8571,7 @@ static int nl80211_dump_survey(struct sk_buff *skb, struct netlink_callback *cb)
+ 	bool radio_stats;
+ 
+ 	rtnl_lock();
+-	res = nl80211_prepare_wdev_dump(cb, &rdev, &wdev);
++	res = nl80211_prepare_wdev_dump(cb, &rdev, &wdev, attrbuf);
+ 	if (res)
+ 		goto out_err;
+ 
+@@ -9481,7 +9492,7 @@ static int nl80211_testmode_dump(struct sk_buff *skb,
+ 			goto out_err;
+ 		}
+ 	} else {
+-		struct nlattr **attrbuf = genl_family_attrbuf(&nl80211_fam);
++		struct nlattr *attrbuf[NUM_NL80211_ATTR];
+ 
+ 		err = nlmsg_parse(cb->nlh, GENL_HDRLEN + nl80211_fam.hdrsize,
+ 				  attrbuf, nl80211_fam.maxattr,
+@@ -12606,7 +12617,7 @@ static int nl80211_prepare_vendor_dump(struct sk_buff *skb,
+ 				       struct cfg80211_registered_device **rdev,
+ 				       struct wireless_dev **wdev)
+ {
+-	struct nlattr **attrbuf = genl_family_attrbuf(&nl80211_fam);
++	struct nlattr *attrbuf[NUM_NL80211_ATTR];
+ 	u32 vid, subcmd;
+ 	unsigned int i;
+ 	int vcmd_idx = -1;
+@@ -13340,7 +13351,7 @@ nla_put_failure:
+ #define NL80211_FLAG_NEED_WDEV_UP	(NL80211_FLAG_NEED_WDEV |\
+ 					 NL80211_FLAG_CHECK_NETDEV_UP)
+ #define NL80211_FLAG_CLEAR_SKB		0x20
+-static int nl80211_pre_doit(__genl_const struct genl_ops *ops,
++static int nl80211_pre_doit(const struct genl_split_ops *ops,
+ 							struct sk_buff *skb, struct genl_info *info)
+ {
+ 	struct cfg80211_registered_device *rdev;
+@@ -13402,7 +13413,7 @@ static int nl80211_pre_doit(__genl_const struct genl_ops *ops,
+ 	return 0;
+ }
+ 
+-static void nl80211_post_doit(__genl_const struct genl_ops *ops,
++static void nl80211_post_doit(const struct genl_split_ops *ops,
+ 							  struct sk_buff *skb, struct genl_info *info)
+ {
+ 	if (info->user_ptr[1]) {
+@@ -14573,7 +14584,7 @@ void nl80211_common_reg_change_event(enum nl80211_commands cmd_id,
+ 
+ 	rcu_read_lock();
+ 	genlmsg_multicast_allns(&nl80211_fam, msg, 0,
+-				NL80211_MCGRP_REGULATORY, GFP_ATOMIC);
++				NL80211_MCGRP_REGULATORY);
+ 	rcu_read_unlock();
+ 
+ 	return;
+@@ -15073,7 +15084,7 @@ void nl80211_send_beacon_hint_event(struct wiphy *wiphy,
+ 
+ 	rcu_read_lock();
+ 	genlmsg_multicast_allns(&nl80211_fam, msg, 0,
+-				NL80211_MCGRP_REGULATORY, GFP_ATOMIC);
++				NL80211_MCGRP_REGULATORY);
+ 	rcu_read_unlock();
+ 
+ 	return;
+diff --git a/net/wireless/nl80211.h b/net/wireless/nl80211.h
+index 7284954..234c4f5 100644
+--- a/net/wireless/nl80211.h
++++ b/net/wireless/nl80211.h
+@@ -26,7 +26,8 @@ static inline u64 wdev_id(struct wireless_dev *wdev)
+ 
+ int nl80211_prepare_wdev_dump(struct netlink_callback *cb,
+ 			      struct cfg80211_registered_device **rdev,
+-			      struct wireless_dev **wdev);
++			      struct wireless_dev **wdev,
++			      struct nlattr **attrbuf);
+ 
+ int nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
+ 			  struct genl_info *info,
+diff --git a/net/wireless/radiotap.c b/net/wireless/radiotap.c
+index 6582d15..78bff39 100644
+--- a/net/wireless/radiotap.c
++++ b/net/wireless/radiotap.c
+@@ -18,7 +18,7 @@
+ #include <linux/export.h>
+ #include <net/cfg80211.h>
+ #include <net/ieee80211_radiotap.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ /* function prototypes and related defs are in include/net/cfg80211.h */
+ 
+diff --git a/net/wireless/reg.c b/net/wireless/reg.c
+index 75879bd..64e5577 100644
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -135,7 +135,7 @@ static u32 reg_is_indoor_portid;
+ static void restore_regulatory_settings(bool reset_user, bool cached);
+ static void print_regdomain(const struct ieee80211_regdomain *rd);
+ 
+-static const struct ieee80211_regdomain *get_cfg80211_regdom(void)
++const struct ieee80211_regdomain *get_cfg80211_regdom(void)
+ {
+ 	return rcu_dereference_rtnl(cfg80211_regdomain);
+ }
+diff --git a/net/wireless/sysfs.c b/net/wireless/sysfs.c
+index ce5a5d7..fbfd977 100644
+--- a/net/wireless/sysfs.c
++++ b/net/wireless/sysfs.c
+@@ -87,11 +87,13 @@ static void wiphy_dev_release(struct device *dev)
+ 	cfg80211_dev_free(rdev);
+ }
+ 
++#if LINUX_VERSION_IS_LESS(6,18,0)
+ static int wiphy_uevent(struct device *dev, struct kobj_uevent_env *env)
+ {
+ 	/* TODO, we probably need stuff here */
+ 	return 0;
+ }
++#endif
+ 
+ #ifdef CONFIG_PM_SLEEP
+ static void cfg80211_leave_all(struct cfg80211_registered_device *rdev)
+@@ -159,7 +161,7 @@ static SIMPLE_DEV_PM_OPS(wiphy_pm_ops, wiphy_suspend, wiphy_resume);
+ #define WIPHY_PM_OPS NULL
+ #endif
+ 
+-static const void *wiphy_namespace(struct device *d)
++static const void *wiphy_namespace(const struct device *d)
+ {
+ 	struct wiphy *wiphy = container_of(d, struct wiphy, dev);
+ 
+@@ -168,14 +170,15 @@ static const void *wiphy_namespace(struct device *d)
+ 
+ struct class ieee80211_class = {
+ 	.name = "ieee80211",
+-	.owner = THIS_MODULE,
+ 	.dev_release = wiphy_dev_release,
+ #if LINUX_VERSION_IS_GEQ(3,11,0)
+ 	.dev_groups = ieee80211_groups,
+ #else
+ 	.dev_attrs = ieee80211_dev_attrs,
+ #endif
++#if LINUX_VERSION_IS_LESS(6,18,0)
+ 	.dev_uevent = wiphy_uevent,
++#endif
+ 	.pm = WIPHY_PM_OPS,
+ 	.ns_type = &net_ns_type_operations,
+ 	.namespace = wiphy_namespace,
+diff --git a/net/wireless/trace.h b/net/wireless/trace.h
+index fb4d7f7..6672c7a 100644
+--- a/net/wireless/trace.h
++++ b/net/wireless/trace.h
+@@ -24,7 +24,7 @@
+ 
+ #define MAXNAME		32
+ #define WIPHY_ENTRY	__array(char, wiphy_name, 32)
+-#define WIPHY_ASSIGN	strlcpy(__entry->wiphy_name, wiphy_name(wiphy), MAXNAME)
++#define WIPHY_ASSIGN	strscpy(__entry->wiphy_name, wiphy_name(wiphy), MAXNAME)
+ #define WIPHY_PR_FMT	"%s"
+ #define WIPHY_PR_ARG	__entry->wiphy_name
+ 
+@@ -340,7 +340,7 @@ TRACE_EVENT(rdev_add_virtual_intf,
+ 	),
+ 	TP_fast_assign(
+ 		WIPHY_ASSIGN;
+-		__assign_str(vir_intf_name, name ? name : "<noname>");
++		__assign_str(vir_intf_name);
+ 		__entry->type = type;
+ 	),
+ 	TP_printk(WIPHY_PR_FMT ", virtual intf name: %s, type: %d",
+@@ -1988,7 +1988,7 @@ TRACE_EVENT(rdev_start_nan,
+ 		WIPHY_ENTRY
+ 		WDEV_ENTRY
+ 		__field(u8, master_pref)
+-		__field(u8, bands);
++		__field(u8, bands)
+ 	),
+ 	TP_fast_assign(
+ 		WIPHY_ASSIGN;
+@@ -2010,8 +2010,8 @@ TRACE_EVENT(rdev_nan_change_conf,
+ 		WIPHY_ENTRY
+ 		WDEV_ENTRY
+ 		__field(u8, master_pref)
+-		__field(u8, bands);
+-		__field(u32, changes);
++		__field(u8, bands)
++		__field(u32, changes)
+ 	),
+ 	TP_fast_assign(
+ 		WIPHY_ASSIGN;
+diff --git a/net/wireless/util.c b/net/wireless/util.c
+index 1fe2fcc..86a16be 100644
+--- a/net/wireless/util.c
++++ b/net/wireless/util.c
+@@ -1963,7 +1963,7 @@ void cfg80211_send_layer2_update(struct net_device *dev, const u8 *addr)
+ 	skb->dev = dev;
+ 	skb->protocol = eth_type_trans(skb, dev);
+ 	memset(skb->cb, 0, sizeof(skb->cb));
+-	netif_rx_ni(skb);
++	netif_rx(skb);
+ }
+ EXPORT_SYMBOL(cfg80211_send_layer2_update);
+ 
