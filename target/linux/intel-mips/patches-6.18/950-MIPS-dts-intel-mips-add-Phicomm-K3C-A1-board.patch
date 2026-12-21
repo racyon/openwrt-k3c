@@ -28,7 +28,7 @@ to be verified on hardware.
 +dtb-y	+= phicomm_k3c_a1.dtb
 --- /dev/null
 +++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,403 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Phicomm K3C A1 (GRX350 / xRX500): 256 MiB DRAM, 128 MiB NAND,
@@ -100,6 +100,17 @@ to be verified on hardware.
 +		bootcore@2e000000 {
 +			reg = <0x2e000000 0x2000000>;
 +			no-map;
++		};
++	};
++
++	keys {
++		compatible = "gpio-keys";
++
++		reset {
++			label = "reset";
++			/* polarity from the vendor tree, verify on hardware */
++			gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
++			linux,code = <KEY_RESTART>;
 +		};
 +	};
 +
@@ -228,6 +239,8 @@ to be verified on hardware.
 +			partition@1340000 {
 +				label = "ubi";
 +				reg = <0x1340000 0x6c00000>;
++				/* Remove only together with a safe install procedure. */
++				read-only;
 +			};
 +			partition@7f40000 {
 +				label = "res";
