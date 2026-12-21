@@ -1,22 +1,39 @@
 #!/bin/sh /etc/rc.common
-# Minimal bring-up service for the iwlwav WAVE500B driver + hostapd_wave.
-# Disabled by default; enable with: /etc/init.d/wave enable && /etc/init.d/wave start
+# Manual bring-up of the iwlwav WAVE500B driver and hostapd_wave.
+# The driver is not loaded at boot. Disabled by default:
+#   /etc/init.d/wave enable && /etc/init.d/wave start
 
 START=95
 STOP=10
 USE_PROCD=1
 
-start_service() {
-	# kmod-iwlwav-driver ships /etc/modules.d/60-iwlwav-driver, but make
-	# sure mtlkroot is ready before mtlk when started manually.
-	modprobe mtlkroot 2>/dev/null
-	modprobe mtlk 2>/dev/null
+# wlan0.conf is for the 2.4 GHz radio, wlan2.conf for the 5 GHz one. The
+# driver does not create interfaces itself and the phy order is not fixed,
+# so pick the name from the band each phy reports.
+create_interfaces() {
+	local phy dev
+	for phy in $(ls /sys/class/ieee80211/ 2>/dev/null); do
+		if iw phy "$phy" info | grep -q "5180"; then
+			dev=wlan2
+		else
+			dev=wlan0
+		fi
+		[ -e "/sys/class/net/$dev" ] && continue
+		iw phy "$phy" interface add "$dev" type __ap ||
+			logger -t wave "cannot create $dev on $phy"
+	done
+}
 
-	for dev in wlan0 wlan1; do
+start_service() {
+	modprobe mtlkroot
+	modprobe mtlk || return 1
+	create_interfaces
+
+	for dev in wlan0 wlan2; do
 		conf="/etc/hostapd_wave/${dev}.conf"
-		[ -f "$conf" ] || continue
+		[ -f "$conf" ] && [ -e "/sys/class/net/$dev" ] || continue
 		procd_open_instance "hostapd-${dev}"
-		procd_set_param command /usr/sbin/hostapd_wave -dd "$conf"
+		procd_set_param command /usr/sbin/hostapd_wave "$conf"
 		procd_set_param respawn
 		procd_set_param stdout 1
 		procd_set_param stderr 1

@@ -23,7 +23,7 @@ define Package/hostapd_wave
   SECTION:=net
   CATEGORY:=Network
   TITLE:=hostapd for Lantiq/Intel WAVE (LTQ vendor commands)
-  DEPENDS:=+libnl-tiny
+  DEPENDS:=+libnl-tiny +iw
 endef
 
 define Package/hostapd_wave/description
@@ -62,7 +62,7 @@ define Package/hostapd_wave/install
 	$(INSTALL_DIR) $(1)/etc/hostapd_wave
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/hostapd/hostapd.eap_user $(1)/etc/hostapd_wave/hostapd.eap_user
 	$(INSTALL_DATA) ./files/wlan0.conf $(1)/etc/hostapd_wave/wlan0.conf
-	$(INSTALL_DATA) ./files/wlan1.conf $(1)/etc/hostapd_wave/wlan1.conf
+	$(INSTALL_DATA) ./files/wlan2.conf $(1)/etc/hostapd_wave/wlan2.conf
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/wave.init $(1)/etc/init.d/wave
 endef
