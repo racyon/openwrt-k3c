@@ -68,6 +68,10 @@ platform_ubi_is_foreign() {
 }
 
 platform_check_image() {
+	if [ "$(board_name)" = "phicomm,k3c-a1" ]; then
+		echo "sysupgrade is not supported on this board yet."
+		return 1
+	fi
 	nand_do_platform_check "$(board_name)" "$1"
 }
 
@@ -194,14 +198,11 @@ platform_do_upgrade() {
 		nand_do_upgrade_success
 		;;
 	phicomm,k3c-a1)
-		# The vendor "system_sw" area is labelled "ubi" in our DTS and the
-		# root volume is "rootfs": the kernel drops the boot loader command
-		# line, so these names are what UBI auto-attach and ubiblock expect.
-		# The boot loader still reads kernelA from system_sw by itself.
-		CI_UBIPART="ubi"
-		CI_KERNPART="kernelA"
-		CI_ROOTPART="rootfs"
-		nand_do_upgrade "$1"
+		# Disabled until a safe procedure exists: the generic NAND code
+		# reformats system_sw when it cannot attach it and removes kernelA
+		# before writing, and the boot loader needs bootcore from there.
+		echo "sysupgrade is not supported on this board yet."
+		exit 1
 		;;
 	*)
 		echo "sysupgrade is not supported on this board."
