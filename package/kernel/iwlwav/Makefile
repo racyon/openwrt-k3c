@@ -31,7 +31,6 @@ define KernelPackage/iwlwav-driver
 	$(PKG_BUILD_DIR)/net/mac80211/mac80211.ko \
 	$(PKG_BUILD_DIR)/drivers/net/wireless/intel/iwlwav/mtlk.ko \
 	$(PKG_BUILD_DIR)/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/mtlkroot.ko
-  AUTOLOAD:=$(call AutoLoad,60,compat cfg80211 mac80211 mtlkroot mtlk)
 endef
 
 define KernelPackage/iwlwav-driver/description
