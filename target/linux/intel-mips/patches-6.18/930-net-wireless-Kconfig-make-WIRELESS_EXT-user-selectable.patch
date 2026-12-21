@@ -1,0 +1,31 @@
+From: K3C OpenWrt port <noreply@example.invalid>
+Subject: net: wireless: Kconfig: make WIRELESS_EXT and WEXT_PRIV user selectable
+
+CONFIG_WIRELESS_EXT and CONFIG_WEXT_PRIV are hidden symbols in mainline, so
+values supplied through OpenWrt KernelPackage KCONFIG=... are dropped by
+olddefconfig. The Intel/Lantiq iwlwav driver needs
+struct net_device::wireless_handlers (WIRELESS_EXT) and struct
+iw_handler_def::private/private_args (WEXT_PRIV). Give both symbols a
+prompt so the overrides set by the kmod-iwlwav-driver package stick.
+
+--- a/net/wireless/Kconfig
++++ b/net/wireless/Kconfig
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config WIRELESS_EXT
+-	bool
++	bool "Wireless extensions (WEXT)"
++	default n
+ 
+ config WEXT_CORE
+ 	def_bool y
+@@ -12,7 +13,8 @@
+ 	depends on WEXT_CORE
+ 
+ config WEXT_PRIV
+-	bool
++	bool "Wireless extensions private ioctls (WEXT_PRIV)"
++	default n
+ 
+ config CFG80211
+ 	tristate "cfg80211 - wireless configuration API"
