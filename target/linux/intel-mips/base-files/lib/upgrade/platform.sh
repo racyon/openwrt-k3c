@@ -194,12 +194,13 @@ platform_do_upgrade() {
 		nand_do_upgrade_success
 		;;
 	phicomm,k3c-a1)
-		# Vendor UGW layout: system_sw UBI holds kernelA (static, the
-		# uImage kernel) and rootfsA (ubifs). nand.sh handles the volume
-		# creation and the rootfs_data volume.
-		CI_UBIPART="system_sw"
+		# The vendor "system_sw" area is labelled "ubi" in our DTS and the
+		# root volume is "rootfs": the kernel drops the boot loader command
+		# line, so these names are what UBI auto-attach and ubiblock expect.
+		# The boot loader still reads kernelA from system_sw by itself.
+		CI_UBIPART="ubi"
 		CI_KERNPART="kernelA"
-		CI_ROOTPART="rootfsA"
+		CI_ROOTPART="rootfs"
 		nand_do_upgrade "$1"
 		;;
 	*)

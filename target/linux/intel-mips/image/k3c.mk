@@ -3,8 +3,8 @@
 # Phicomm K3C A1 (GRX350 / xRX500), 256 MiB DRAM, 128 MiB NAND.
 #
 # Flash layout is the vendor UGW one, not AVM's: a raw U-Boot, a raw
-# Bootcore partition and one UBI container ("system_sw") with kernelA and
-# rootfsA volumes. sysupgrade writes through nand_do_upgrade (see
+# Bootcore partition and one UBI container (vendor name "system_sw",
+# labelled "ubi" in our DTS) with kernelA and rootfs volumes. sysupgrade writes through nand_do_upgrade (see
 # base-files/lib/upgrade/platform.sh).
 
 define Device/phicomm_k3c-a1

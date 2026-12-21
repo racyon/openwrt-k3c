@@ -225,7 +225,7 @@ to be verified on hardware.
 +				read-only;
 +			};
 +			partition@1340000 {
-+				label = "system_sw";
++				label = "ubi";
 +				reg = <0x1340000 0x6c00000>;
 +			};
 +			partition@7f40000 {
