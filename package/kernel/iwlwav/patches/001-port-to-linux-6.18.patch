@@ -5171,7 +5171,7 @@ index 75879bd..64e5577 100644
  	return rcu_dereference_rtnl(cfg80211_regdomain);
  }
 diff --git a/net/wireless/sysfs.c b/net/wireless/sysfs.c
-index ce5a5d7..fbfd977 100644
+index ce5a5d7..d6f09b7 100644
 --- a/net/wireless/sysfs.c
 +++ b/net/wireless/sysfs.c
 @@ -87,11 +87,13 @@ static void wiphy_dev_release(struct device *dev)
@@ -5188,16 +5188,26 @@ index ce5a5d7..fbfd977 100644
  
  #ifdef CONFIG_PM_SLEEP
  static void cfg80211_leave_all(struct cfg80211_registered_device *rdev)
-@@ -159,7 +161,7 @@ static SIMPLE_DEV_PM_OPS(wiphy_pm_ops, wiphy_suspend, wiphy_resume);
+@@ -159,23 +161,33 @@ static SIMPLE_DEV_PM_OPS(wiphy_pm_ops, wiphy_suspend, wiphy_resume);
  #define WIPHY_PM_OPS NULL
  #endif
  
 -static const void *wiphy_namespace(struct device *d)
++#if LINUX_VERSION_IS_GEQ(6,18,65)
++static const struct ns_common *wiphy_namespace(const struct device *d)
++{
++	struct wiphy *wiphy = container_of(d, struct wiphy, dev);
++
++	return to_ns_common(wiphy_net(wiphy));
++}
++#else
 +static const void *wiphy_namespace(const struct device *d)
  {
  	struct wiphy *wiphy = container_of(d, struct wiphy, dev);
  
-@@ -168,14 +170,15 @@ static const void *wiphy_namespace(struct device *d)
+ 	return wiphy_net(wiphy);
+ }
++#endif
  
  struct class ieee80211_class = {
  	.name = "ieee80211",
