@@ -1,0 +1,409 @@
+From: K3C OpenWrt port <noreply@example.invalid>
+Subject: MIPS: dts: intel-mips: add Phicomm K3C A1 board
+
+Add a device tree for the Phicomm K3C A1, a GRX350 (xRX500 family)
+board with 256 MiB DRAM, 128 MiB NAND and the Lantiq WAVE500B Wi-Fi
+chips on PCIe.
+
+SoC level description comes from xrx500.dtsi. Board specifics:
+- NAND partitions and software BCH 4-bit/512-byte ECC as used by the
+  vendor boot loader layout (uboot/Bootcore/system_sw/...).
+- LAN switch with three front-panel LAN ports on the LAN macro's GPHYs
+  (ports 3/4/5 = lan3/lan2/lan1) and WAN on the second macro's fifth
+  GPHY (port 15, PHY address 1).
+- PCIe reset GPIOs for the A1 variant (pcie0 = GPIO 17, pcie1 = GPIO 18,
+  pcie2 = GPIO 16 active high).
+- Front-panel LEDs and USB VBUS regulators from the vendor device tree.
+
+The front-panel LAN/WAN to GSWIP port mapping is a best guess and has
+to be verified on hardware.
+
+--- a/arch/mips/boot/dts/intel-mips/Makefile
++++ b/arch/mips/boot/dts/intel-mips/Makefile
+@@ -6,3 +6,4 @@ dtb-y	+= seale_avm_fritz7583_vdsl.dtb
+ dtb-y	+= seale_avm_fritz7590.dtb
+ dtb-y	+= seale_avm_fritz7590ax.dtb
+ dtb-y	+= seale_avm_fritz7590ax_v2.dtb
++dtb-y	+= phicomm_k3c_a1.dtb
+--- /dev/null
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
+@@ -0,0 +1,379 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Phicomm K3C A1 (GRX350 / xRX500): 256 MiB DRAM, 128 MiB NAND,
++ * Lantiq WAVE500B Wi-Fi on PCIe.
++ */
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/interrupt-controller/mips-gic.h>
++
++#include "xrx500.dtsi"
++
++/ {
++	model = "Phicomm K3C A1";
++	compatible = "phicomm,k3c-a1", "intel,xrx500";
++
++	aliases {
++		serial0 = &asc0;
++		led-boot = &led_power;
++		led-running = &led_power;
++		led-failsafe = &led_sys;
++		led-upgrade = &led_sys;
++	};
++
++	chosen {
++		bootargs = "";
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@20000000 {
++		device_type = "memory";
++		reg = <0x20000000 0x10000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		vmb_mailbox: vmb@20000000 {
++			reg = <0x20000000 0x1000>;
++			no-map;
++		};
++
++		ramoops@23700000 {
++			compatible = "ramoops";
++			reg = <0x23700000 0x100000>;
++			record-size = <0x4000>;
++			console-size = <0x80000>;
++			mem-type = <1>;
++		};
++
++		cbm_std_pool: cbm-std-pool@23800000 {
++			reg = <0x23800000 0x1200000>;
++			no-map;
++		};
++
++		cbm_jbo_pool: cbm-jbo-pool@24a00000 {
++			reg = <0x24a00000 0x800000>;
++			no-map;
++		};
++
++		cpunet@2dfc0000 {
++			reg = <0x2dfc0000 0x40000>;
++			no-map;
++		};
++
++		bootcore@2e000000 {
++			reg = <0x2e000000 0x2000000>;
++			no-map;
++		};
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led_power: led-0 {
++			label = "green:power";
++			gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>;
++			default-state = "on";
++		};
++
++		led_sys: led-1 {
++			label = "green:sys";
++			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_internet: led-2 {
++			label = "green:internet";
++			gpios = <&gpio1 3 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_wan: led-3 {
++			label = "green:wan";
++			gpios = <&gpio0 14 GPIO_ACTIVE_HIGH>;
++			default-state = "off";
++		};
++
++		led_lan1: led-4 {
++			label = "green:lan1";
++			gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
++			default-state = "off";
++		};
++
++		led_lan2: led-5 {
++			label = "green:lan2";
++			gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
++			default-state = "off";
++		};
++
++		led_lan3: led-6 {
++			label = "green:lan3";
++			gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>;
++			default-state = "off";
++		};
++	};
++
++	usb0_vbus: regulator-usb0-vbus {
++		compatible = "regulator-fixed";
++		regulator-name = "usb0_vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpio = <&gpio0 7 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	usb1_vbus: regulator-usb1-vbus {
++		compatible = "regulator-fixed";
++		regulator-name = "usb1_vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpio = <&gpio0 2 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++};
++
++&ebu_nand {
++	status = "okay";
++	lantiq,cs = <1>;
++
++	nand0: nand@0 {
++		reg = <0>;
++		label = "nand0";
++		nand-ecc-mode = "soft";
++		nand-ecc-algo = "bch";
++		nand-ecc-strength = <4>;
++		nand-ecc-step-size = <512>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "uboot";
++				reg = <0x000000 0x100000>;
++				read-only;
++			};
++			partition@100000 {
++				label = "ubootconfigA";
++				reg = <0x100000 0x40000>;
++				read-only;
++			};
++			partition@140000 {
++				label = "ubootconfigB";
++				reg = <0x140000 0x40000>;
++				read-only;
++			};
++			partition@180000 {
++				label = "gphyfirmware";
++				reg = <0x180000 0x40000>;
++				read-only;
++			};
++			partition@1c0000 {
++				label = "calibration";
++				reg = <0x1c0000 0x100000>;
++				read-only;
++			};
++			partition@2c0000 {
++				label = "Bootcore";
++				reg = <0x2c0000 0x1000000>;
++				read-only;
++			};
++			partition@12c0000 {
++				label = "pro_info";
++				reg = <0x12c0000 0x40000>;
++				read-only;
++			};
++			partition@1300000 {
++				label = "dev_info";
++				reg = <0x1300000 0x40000>;
++				read-only;
++			};
++			partition@1340000 {
++				label = "system_sw";
++				reg = <0x1340000 0x6c00000>;
++			};
++			partition@7f40000 {
++				label = "res";
++				reg = <0x7f40000 0xc0000>;
++				read-only;
++			};
++		};
++	};
++};
++
++&gswl {
++	status = "okay";
++
++	gphy_fw: gphy-fw {
++		compatible = "lantiq,xrx500-gphy-fw";
++		firmware-name = "lantiq/xrx500-phy-fw.bin";
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		gphy@f8a {
++			reg = <0xf8a>;
++			resets = <&rcu_reset0 29 28>;
++			reset-names = "gphy";
++		};
++		gphy@f8e {
++			reg = <0xf8e>;
++			resets = <&rcu_reset0 28 23>;
++			reset-names = "gphy";
++		};
++		gphy@f92 {
++			reg = <0xf92>;
++			resets = <&rcu_reset0 26 22>;
++			reset-names = "gphy";
++		};
++		gphy@f96 {
++			reg = <0xf96>;
++			resets = <&rcu_reset0 25 25>;
++			reset-names = "gphy";
++		};
++		gphy@f9a {
++			reg = <0xf9a>;
++			resets = <&rcu_reset0 31 30>;
++			reset-names = "gphy";
++		};
++	};
++
++	mdio {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		gphy_lan1: ethernet-phy@5 {
++			compatible = "ethernet-phy-idd565.a409",
++				     "ethernet-phy-ieee802.3-c22";
++			reg = <0x05>;
++		};
++		gphy_lan2: ethernet-phy@4 {
++			compatible = "ethernet-phy-idd565.a409",
++				     "ethernet-phy-ieee802.3-c22";
++			reg = <0x04>;
++		};
++		gphy_lan3: ethernet-phy@3 {
++			compatible = "ethernet-phy-idd565.a409",
++				     "ethernet-phy-ieee802.3-c22";
++			reg = <0x03>;
++		};
++	};
++
++	ports {
++		port@3 {
++			reg = <3>;
++			label = "lan3";
++			phy-mode = "internal";
++			phy-handle = <&gphy_lan3>;
++		};
++		port@4 {
++			reg = <4>;
++			label = "lan2";
++			phy-mode = "internal";
++			phy-handle = <&gphy_lan2>;
++		};
++		port@5 {
++			reg = <5>;
++			label = "lan1";
++			phy-mode = "internal";
++			phy-handle = <&gphy_lan1>;
++		};
++	};
++};
++
++/*
++ * The WAN socket sits on the second switch macro's fifth integrated PHY
++ * (port 15, PHY address 1), as on the vendor layout.
++ */
++&gswr {
++	status = "okay";
++
++	mdio {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		gphy_wan: ethernet-phy@1 {
++			compatible = "ethernet-phy-idd565.a409",
++				     "ethernet-phy-ieee802.3-c22";
++			reg = <0x01>;
++		};
++	};
++
++	ports {
++		port@f {
++			reg = <15>;
++			label = "wan";
++			phy-mode = "internal";
++			phy-handle = <&gphy_wan>;
++		};
++	};
++};
++
++&conduit_wan {
++	status = "okay";
++};
++
++&cbm {
++	memory-region = <&cbm_std_pool>, <&cbm_jbo_pool>;
++	memory-region-names = "std-pool", "jumbo-pool";
++	status = "okay";
++};
++
++&pcie_phy0 {
++	status = "okay";
++	intel,ssc-enable = <1>;
++};
++
++&pcie_phy1 {
++	status = "okay";
++	intel,ssc-enable = <1>;
++};
++
++&pcie_phy2 {
++	status = "okay";
++	intel,ssc-enable = <1>;
++};
++
++&pcie0 {
++	status = "okay";
++	intel,inbound-swap = <1>;
++	intel,outbound-swap = <0>;
++	reset-gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
++};
++
++&pcie1 {
++	status = "okay";
++	intel,inbound-swap = <1>;
++	intel,outbound-swap = <0>;
++	reset-gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
++};
++
++&pcie2 {
++	status = "okay";
++	intel,inbound-swap = <1>;
++	intel,outbound-swap = <0>;
++	reset-gpios = <&gpio0 16 GPIO_ACTIVE_HIGH>;
++};
++
++&usb0_phy {
++	status = "okay";
++	vbus-supply = <&usb0_vbus>;
++};
++
++&usb0 {
++	status = "okay";
++};
++
++&usb1_phy {
++	status = "okay";
++	vbus-supply = <&usb1_vbus>;
++};
++
++&usb1 {
++	status = "okay";
++};

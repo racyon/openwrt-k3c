@@ -193,6 +193,15 @@ platform_do_upgrade() {
 
 		nand_do_upgrade_success
 		;;
+	phicomm,k3c-a1)
+		# Vendor UGW layout: system_sw UBI holds kernelA (static, the
+		# uImage kernel) and rootfsA (ubifs). nand.sh handles the volume
+		# creation and the rootfs_data volume.
+		CI_UBIPART="system_sw"
+		CI_KERNPART="kernelA"
+		CI_ROOTPART="rootfsA"
+		nand_do_upgrade "$1"
+		;;
 	*)
 		echo "sysupgrade is not supported on this board."
 		exit 1

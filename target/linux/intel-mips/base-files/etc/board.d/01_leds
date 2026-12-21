@@ -105,6 +105,11 @@ avm,fritz7580|avm,fritz7583-vdsl)
 	#
 	ucidef_set_led_netdev "wan" "WAN" "green:internet" "wan"
 	;;
+phicomm,k3c-a1)
+	# The internet lamp follows the WAN interface; the separate wan lamp
+	# is left to the user.
+	ucidef_set_led_netdev "wan" "WAN" "green:internet" "wan"
+	;;
 avm,fritz7590|avm,fritz7590ax|avm,fritz7590ax-v2)
 	#
 	# The wifi lamp is handled above and needs nothing special here even
