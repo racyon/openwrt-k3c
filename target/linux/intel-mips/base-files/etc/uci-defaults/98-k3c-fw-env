@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Phicomm K3C A1: write /etc/fw_env.config so fw_printenv/fw_setenv can read and
+# change the U-Boot environment (needed to arm/commit the update_chk one-shot
+# trial; see scripts/k3c-trial-install.sh and docs/INSTALL.md §9).
+#
+# The env is redundant across ubootconfigA (mtd1) and ubootconfigB (mtd2).
+# Geometry confirmed by reading the NAND dump: each copy is CRC(4, big-endian)
+# + flags(1) + data, ENV_SIZE 0x4000, inside a 0x20000 NAND erase block. The
+# target is big-endian, so the bundled fw_printenv computes the CRC the same
+# way the stock U-Boot wrote it and the env verifies.
+#
+# VERIFY ON HARDWARE before any write: run `fw_printenv` once; it must read the
+# stock variables (bootcmd, active_bank, update_chk, switchbank*) with no CRC
+# warning. Only then is `fw_setenv` safe. A wrong geometry corrupts the env.
+
+. /lib/functions.sh
+[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+
+cat > /etc/fw_env.config <<'CFG'
+# device        offset  env_size  flash_sector_size
+/dev/mtd1       0x0     0x4000    0x20000
+/dev/mtd2       0x0     0x4000    0x20000
+CFG
+
+exit 0

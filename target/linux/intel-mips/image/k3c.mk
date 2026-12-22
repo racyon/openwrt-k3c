@@ -15,7 +15,7 @@ define Device/phicomm_k3c-a1
 	kmod-iwlwav-driver kmod-leds-gpio \
 	wav500-firmware iw_wave hostapd_wave \
 	kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat \
-	block-mount iw pciutils usbutils
+	block-mount iw pciutils usbutils uboot-envtools
   SUPPORTED_DEVICES := phicomm,k3c-a1
 
   FILESYSTEMS := squashfs ubifs
