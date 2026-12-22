@@ -1,0 +1,177 @@
+net: dsa: lantiq: xRX500 routing: add a kernel-callable session API
+
+The session tables added in 951 are driven only through debugfs. Add
+gswip_xrx500_rt_session_{add,del,stats}() so an in-kernel caller - the
+conduit's flowtable offload - can install, remove and poll a NAPT
+session under the same lock and the same "enabled" precondition the
+debugfs path uses. struct gswip_xrx500_rt_flow is the stable shape the
+caller fills. No caller yet; still not exercised on hardware.
+
+Signed-off-by: k3c <k3c@local>
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
+@@ -30,12 +30,41 @@
+ 				       unsigned int slot,
+ 				       const struct gswip_xrx500_rt_rule *rule);
+ 
++/**
++ * struct gswip_xrx500_rt_flow - one NAPT session for the kernel session API
++ * @saddr/@daddr/@nat_addr: addresses to match and the rewrite address, host order
++ * @sport/@dport/@nat_port: L4 ports to match and the rewrite port, host order
++ * @ports: destination switch-port map
++ * @subif: destination sub-interface
++ * @mtu: egress MTU
++ * @smac/@dmac: source and destination MAC to write on a hit
++ * @ext_id: protocol discriminator that goes into the session key
++ * @upstream: rewrite the source (SNAT) rather than the destination (DNAT)
++ *
++ * Mirrors the driver's internal session; the stable shape a caller such as
++ * the conduit's flowtable offload builds and hands in.
++ */
++struct gswip_xrx500_rt_flow {
++	u32 saddr, daddr, nat_addr;
++	u16 sport, dport, nat_port;
++	u16 ports, subif, mtu;
++	u8 smac[6], dmac[6];
++	u8 ext_id;
++	bool upstream;
++};
++
+ #if IS_REACHABLE(CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500_RT)
+ struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
+ 					       gswip_xrx500_rt_rule_fn fn);
+ void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt);
+ void gswip_xrx500_rt_reset(struct gswip_xrx500_rt *rt);
+ int gswip_xrx500_rt_set_fid(struct gswip_xrx500_rt *rt, u16 fid);
++int gswip_xrx500_rt_session_add(struct gswip_xrx500_rt *rt,
++				const struct gswip_xrx500_rt_flow *flow);
++int gswip_xrx500_rt_session_del(struct gswip_xrx500_rt *rt,
++				unsigned int handle);
++int gswip_xrx500_rt_session_stats(struct gswip_xrx500_rt *rt,
++				  unsigned int handle, u64 *packets, bool *hit);
+ #else
+ static inline struct gswip_xrx500_rt *
+ gswip_xrx500_rt_create(struct gswip_priv *priv, gswip_xrx500_rt_rule_fn fn)
+@@ -49,6 +78,26 @@
+ {
+ 	return 0;
+ }
++
++static inline int
++gswip_xrx500_rt_session_add(struct gswip_xrx500_rt *rt,
++			    const struct gswip_xrx500_rt_flow *flow)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int
++gswip_xrx500_rt_session_del(struct gswip_xrx500_rt *rt, unsigned int handle)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int
++gswip_xrx500_rt_session_stats(struct gswip_xrx500_rt *rt, unsigned int handle,
++			      u64 *packets, bool *hit)
++{
++	return -EOPNOTSUPP;
++}
+ #endif
+ 
+ #endif /* __LANTIQ_GSWIP_XRX500_RT_H */
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -1046,5 +1046,92 @@
+ }
+ EXPORT_SYMBOL_GPL(gswip_xrx500_rt_set_fid);
+ 
++/*
++ * Kernel-callable session API. The debugfs path drives rt_session_add/del for
++ * hand testing; these wrappers let an in-kernel caller (the conduit's
++ * flowtable offload) install, remove and poll a session under the same lock
++ * and the same "enabled" precondition.
++ */
++
++static int rt_session_stat(struct gswip_xrx500_rt *rt, unsigned int index,
++			   u64 *packets, bool *hit)
++{
++	struct rt_row row;
++	int err;
++
++	if (index >= RT_SESSIONS || !rt->node[index].valid)
++		return -ENOENT;
++
++	err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_READ, &row);
++	if (err)
++		return err;
++
++	if (packets)
++		*packets = row.val[10] | (u32)row.val[11] << 16;
++	if (hit)
++		*hit = !!(row.val[12] & RT_VAL12_HIT);
++
++	return 0;
++}
++
++/**
++ * gswip_xrx500_rt_session_add() - install one NAPT session
++ * Return: the handle (session row), or a negative errno.
++ */
++int gswip_xrx500_rt_session_add(struct gswip_xrx500_rt *rt,
++				const struct gswip_xrx500_rt_flow *flow)
++{
++	struct rt_session s = {
++		.saddr = flow->saddr, .daddr = flow->daddr,
++		.nat_addr = flow->nat_addr,
++		.sport = flow->sport, .dport = flow->dport,
++		.nat_port = flow->nat_port,
++		.ports = flow->ports, .subif = flow->subif, .mtu = flow->mtu,
++		.ext_id = flow->ext_id, .upstream = flow->upstream,
++	};
++	int ret;
++
++	ether_addr_copy(s.smac, flow->smac);
++	ether_addr_copy(s.dmac, flow->dmac);
++
++	mutex_lock(&rt->lock);
++	ret = rt->enabled ? rt_session_add(rt, &s) : -ENODEV;
++	mutex_unlock(&rt->lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_session_add);
++
++/**
++ * gswip_xrx500_rt_session_del() - remove a session by its handle
++ */
++int gswip_xrx500_rt_session_del(struct gswip_xrx500_rt *rt, unsigned int handle)
++{
++	int ret;
++
++	mutex_lock(&rt->lock);
++	ret = rt->enabled ? rt_session_del(rt, handle) : -ENODEV;
++	mutex_unlock(&rt->lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_session_del);
++
++/**
++ * gswip_xrx500_rt_session_stats() - read a session hit flag and packet count
++ */
++int gswip_xrx500_rt_session_stats(struct gswip_xrx500_rt *rt,
++				  unsigned int handle, u64 *packets, bool *hit)
++{
++	int ret;
++
++	mutex_lock(&rt->lock);
++	ret = rt->enabled ? rt_session_stat(rt, handle, packets, hit) : -ENODEV;
++	mutex_unlock(&rt->lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_session_stats);
++
+ MODULE_DESCRIPTION("Lantiq / Intel GSWIP 3.0 routing-session tables");
+ MODULE_LICENSE("GPL");
