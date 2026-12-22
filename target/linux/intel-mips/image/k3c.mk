@@ -21,8 +21,8 @@ define Device/phicomm_k3c-a1
   FILESYSTEMS := squashfs ubifs
   BLOCKSIZE := 128k
   PAGESIZE := 2048
-  SUBPAGESIZE := 512
-  MKUBIFS_OPTS := -m 2048 -e 126KiB -c 4096
+  SUBPAGESIZE := 2048
+  MKUBIFS_OPTS := -m 2048 -e 124KiB -c 4096
   UBINIZE_OPTS := -E 5
 
   KERNEL_LOADADDR := 0x80500000
