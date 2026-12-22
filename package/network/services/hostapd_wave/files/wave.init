@@ -37,6 +37,7 @@ create_interfaces() {
 }
 
 start_service() {
+	local conf dev
 	if [ ! -f "$WAVE_GUARD" ]; then
 		logger -t wave "not starting: $WAVE_GUARD absent (Wi-Fi opt-in; see /etc/init.d/wave)"
 		return 0

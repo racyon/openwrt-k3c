@@ -181,14 +181,14 @@ Signed-off-by: k3c <k3c@local>
  	return rt;
  }
  EXPORT_SYMBOL_GPL(gswip_xrx500_rt_create);
-@@ -987,6 +1015,8 @@
-  */
- void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt)
+@@ -989,6 +1017,8 @@
  {
-+	if (rt->cbm_registered)
-+		gswip_xrx500_cbm_rt_unregister();
  	if (!rt)
  		return;
++	if (rt->cbm_registered)
++		gswip_xrx500_cbm_rt_unregister();
+ 
+ 	debugfs_remove_recursive(rt->dir);
  
 --- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
 +++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
@@ -214,7 +214,7 @@ Signed-off-by: k3c <k3c@local>
  #include "dma/lantiq_dmax.h"
  
  #define XRX500_CBM_DRV_NAME "xrx500-cbm"
-@@ -2405,11 +2413,393 @@
+@@ -2405,11 +2413,395 @@
  	.get_ethtool_stats	= xrx500_cbm_get_ethtool_stats,
  };
  
@@ -509,7 +509,9 @@ Signed-off-by: k3c <k3c@local>
 +		return err;
 +
 +	/* The hardware packet count is 32-bit; take the delta modulo 2^32 so a
-+	 * counter wrap does not explode into a near-2^64 spurious delta.
++	 * counter wrap does not explode into a near-2^64 spurious delta. The byte
++	 * count is reported as 0: the PAE session counter is packets only, and a
++	 * fabricated byte figure would feed conntrack wrong accounting.
 +	 */
 +	delta = (u32)(packets - entry->last_packets);
 +	entry->last_packets = packets;
