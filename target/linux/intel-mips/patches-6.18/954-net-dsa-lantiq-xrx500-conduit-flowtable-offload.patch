@@ -1,0 +1,590 @@
+net: dsa: lantiq: xRX500: conduit flowtable (NAPT) hardware offload
+
+Add the download-path glue that turns a netfilter flowtable IPv4 TCP/UDP
+NAPT session into a GSWIP-R PAE routing session. DSA forwards TC_SETUP_FT
+for a DSA user port to its conduit (net/dsa/user.c), so the conduit
+(xrx500-cbm, built-in) grows .ndo_setup_tc + a flow_block that handles
+REPLACE/DESTROY/STATS, modelled on mtk_ppe_offload.c.
+
+The routing-session module (loadable) registers its add/del/stats through
+a small ops vector exported by the built-in conduit (gswip_xrx500_cbm_rt_
+register), so the built-in never link-depends on the module. The shared
+contract (struct gswip_xrx500_rt_flow + ops) moves to a new header
+include/linux/gswip_xrx500_rt.h.
+
+IPv4 HNAPT only, one rewrite per session, no VLAN/PPPoE/IPv6/bridge.
+TUs compile; module<->built-in link and all runtime behaviour unverified
+(no hardware).
+
+Signed-off-by: k3c <k3c@local>
+---
+--- a/include/linux/gswip_xrx500_rt.h
++++ b/include/linux/gswip_xrx500_rt.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Contract between the GSWIP-R conduit (built-in) and the xRX500 routing-
++ * session module (loadable). The module fills gswip_xrx500_rt_ops and
++ * registers it; the conduit calls it when it offloads a flowtable session.
++ */
++#ifndef __LINUX_GSWIP_XRX500_RT_H
++#define __LINUX_GSWIP_XRX500_RT_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++/**
++ * struct gswip_xrx500_rt_flow - one NAPT session the conduit hands the module
++ * @saddr/@daddr/@nat_addr: addresses to match and the rewrite address, host order
++ * @sport/@dport/@nat_port: L4 ports to match and the rewrite port, host order
++ * @ports: destination switch-port map
++ * @subif: destination sub-interface
++ * @mtu: egress MTU
++ * @smac/@dmac: source and destination MAC to write on a hit
++ * @ext_id: protocol discriminator that goes into the session key
++ * @upstream: rewrite the source (SNAT) rather than the destination (DNAT)
++ */
++struct gswip_xrx500_rt_flow {
++	u32 saddr, daddr, nat_addr;
++	u16 sport, dport, nat_port;
++	u16 ports, subif, mtu;
++	u8 smac[6], dmac[6];
++	u8 ext_id;
++	bool upstream;
++};
++
++/**
++ * struct gswip_xrx500_rt_ops - what the routing module offers the conduit
++ * @session_add: install a session, return a handle (>= 0) or a negative errno
++ * @session_del: remove a session by its handle
++ * @session_stats: read a session packet count and hit flag
++ *
++ * @ctx is the module's own state, passed back on every call.
++ */
++struct gswip_xrx500_rt_ops {
++	int (*session_add)(void *ctx, const struct gswip_xrx500_rt_flow *flow);
++	int (*session_del)(void *ctx, unsigned int handle);
++	int (*session_stats)(void *ctx, unsigned int handle,
++			     u64 *packets, bool *hit);
++};
++
++#if IS_ENABLED(CONFIG_INTEL_XRX500_CBM_CONDUIT)
++int gswip_xrx500_cbm_rt_register(const struct gswip_xrx500_rt_ops *ops,
++				 void *ctx);
++void gswip_xrx500_cbm_rt_unregister(void);
++#else
++static inline int
++gswip_xrx500_cbm_rt_register(const struct gswip_xrx500_rt_ops *ops, void *ctx)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void gswip_xrx500_cbm_rt_unregister(void) { }
++#endif
++
++#endif /* __LINUX_GSWIP_XRX500_RT_H */
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
+@@ -3,6 +3,7 @@
+ #define __LANTIQ_GSWIP_XRX500_RT_H
+ 
+ #include <linux/err.h>
++#include <linux/gswip_xrx500_rt.h>
+ #include <linux/kconfig.h>
+ #include <linux/types.h>
+ 
+@@ -30,29 +31,6 @@
+ 				       unsigned int slot,
+ 				       const struct gswip_xrx500_rt_rule *rule);
+ 
+-/**
+- * struct gswip_xrx500_rt_flow - one NAPT session for the kernel session API
+- * @saddr/@daddr/@nat_addr: addresses to match and the rewrite address, host order
+- * @sport/@dport/@nat_port: L4 ports to match and the rewrite port, host order
+- * @ports: destination switch-port map
+- * @subif: destination sub-interface
+- * @mtu: egress MTU
+- * @smac/@dmac: source and destination MAC to write on a hit
+- * @ext_id: protocol discriminator that goes into the session key
+- * @upstream: rewrite the source (SNAT) rather than the destination (DNAT)
+- *
+- * Mirrors the driver's internal session; the stable shape a caller such as
+- * the conduit's flowtable offload builds and hands in.
+- */
+-struct gswip_xrx500_rt_flow {
+-	u32 saddr, daddr, nat_addr;
+-	u16 sport, dport, nat_port;
+-	u16 ports, subif, mtu;
+-	u8 smac[6], dmac[6];
+-	u8 ext_id;
+-	bool upstream;
+-};
+-
+ #if IS_REACHABLE(CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500_RT)
+ struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
+ 					       gswip_xrx500_rt_rule_fn fn);
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -955,6 +955,29 @@
+  *
+  * Return: the state, or an error pointer.
+  */
++
++/* Adapters so the conduit can reach the session API through opaque ctx. */
++static int rt_cbm_add(void *ctx, const struct gswip_xrx500_rt_flow *flow)
++{
++	return gswip_xrx500_rt_session_add(ctx, flow);
++}
++
++static int rt_cbm_del(void *ctx, unsigned int handle)
++{
++	return gswip_xrx500_rt_session_del(ctx, handle);
++}
++
++static int rt_cbm_stats(void *ctx, unsigned int handle, u64 *packets, bool *hit)
++{
++	return gswip_xrx500_rt_session_stats(ctx, handle, packets, hit);
++}
++
++static const struct gswip_xrx500_rt_ops rt_cbm_ops = {
++	.session_add = rt_cbm_add,
++	.session_del = rt_cbm_del,
++	.session_stats = rt_cbm_stats,
++};
++
+ struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
+ 					       gswip_xrx500_rt_rule_fn fn)
+ {
+@@ -977,6 +1000,9 @@
+ 	debugfs_create_file_unsafe("path", 0600, rt->dir, rt, &rt_path_fops);
+ 	debugfs_create_file("sessions", 0600, rt->dir, rt, &rt_sessions_fops);
+ 
++	if (gswip_xrx500_cbm_rt_register(&rt_cbm_ops, rt))
++		pr_warn("gswip-xrx500-rt: conduit offload ops already registered\n");
++
+ 	return rt;
+ }
+ EXPORT_SYMBOL_GPL(gswip_xrx500_rt_create);
+@@ -987,6 +1013,7 @@
+  */
+ void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt)
+ {
++	gswip_xrx500_cbm_rt_unregister();
+ 	if (!rt)
+ 		return;
+ 
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -49,6 +49,8 @@
+ #include <linux/spinlock.h>
+ #include <linux/timer.h>
+ #include <linux/types.h>
++#include <linux/ip.h>
++#include <linux/slab.h>
+ 
+ #include <asm/barrier.h>
+ #include <asm/io.h>
+@@ -60,6 +62,12 @@
+  * line is claimed there. The receive path below drives its channel through
+  * that interface.
+  */
++#include <net/dsa.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++
++#include <linux/gswip_xrx500_rt.h>
++
+ #include "dma/lantiq_dmax.h"
+ 
+ #define XRX500_CBM_DRV_NAME "xrx500-cbm"
+@@ -2405,11 +2413,390 @@
+ 	.get_ethtool_stats	= xrx500_cbm_get_ethtool_stats,
+ };
+ 
++
++/* -------------------------------------------------------------------------
++ * Flowtable (NAPT) hardware offload.
++ *
++ * The software flowtable offers each IPv4 TCP/UDP NAPT flow to its egress
++ * device. For a flow that leaves through a DSA user port, DSA forwards the
++ * offer to this conduit's ndo_setup_tc as TC_SETUP_FT (net/dsa/user.c). We
++ * translate it into a GSWIP-R PAE routing session and install it through the
++ * routing module's ops, which the module registers below. Modelled on
++ * drivers/net/ethernet/mediatek/mtk_ppe_offload.c.
++ *
++ * First cut: IPv4 HNAPT only, one rewrite (SNAT or DNAT) per session, no
++ * VLAN/PPPoE/bridge/IPv6. Not exercised on hardware.
++ * ------------------------------------------------------------------------- */
++
++static DEFINE_MUTEX(xrx500_cbm_rt_lock);
++static const struct gswip_xrx500_rt_ops *xrx500_cbm_rt_ops;
++static void *xrx500_cbm_rt_ctx;
++static LIST_HEAD(xrx500_cbm_flows);
++
++struct xrx500_cbm_flow {
++	struct list_head node;
++	unsigned long cookie;
++	int handle;
++	u64 last_packets;
++};
++
++int gswip_xrx500_cbm_rt_register(const struct gswip_xrx500_rt_ops *ops, void *ctx)
++{
++	int ret = 0;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	if (xrx500_cbm_rt_ops) {
++		ret = -EBUSY;
++	} else {
++		xrx500_cbm_rt_ops = ops;
++		xrx500_cbm_rt_ctx = ctx;
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_cbm_rt_register);
++
++void gswip_xrx500_cbm_rt_unregister(void)
++{
++	struct xrx500_cbm_flow *fl, *tmp;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node) {
++		list_del(&fl->node);
++		kfree(fl);
++	}
++	xrx500_cbm_rt_ops = NULL;
++	xrx500_cbm_rt_ctx = NULL;
++	mutex_unlock(&xrx500_cbm_rt_lock);
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_cbm_rt_unregister);
++
++/* caller holds xrx500_cbm_rt_lock */
++static struct xrx500_cbm_flow *xrx500_cbm_flow_find(unsigned long cookie)
++{
++	struct xrx500_cbm_flow *fl;
++
++	list_for_each_entry(fl, &xrx500_cbm_flows, node)
++		if (fl->cookie == cookie)
++			return fl;
++
++	return NULL;
++}
++
++static void xrx500_cbm_mangle_eth(const struct flow_action_entry *act, void *eth)
++{
++	void *dest = eth + act->mangle.offset;
++	const void *src = &act->mangle.val;
++
++	if (act->mangle.offset > 8)
++		return;
++	if (act->mangle.mask == 0xffff) {
++		src += 2;
++		dest += 2;
++	}
++	memcpy(dest, src, act->mangle.mask ? 2 : 4);
++}
++
++static int xrx500_cbm_dsa_port(struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	if (IS_ERR(dp))
++		return -ENODEV;
++
++	return dp->index;
++#else
++	return -ENODEV;
++#endif
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static int xrx500_cbm_flow_replace(struct flow_cls_offload *f)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct flow_match_ipv4_addrs addrs;
++	struct flow_match_control ctrl;
++	struct flow_match_basic basic;
++	struct flow_match_ports ports;
++	struct gswip_xrx500_rt_flow flow = {};
++	struct ethhdr eth = {};
++	struct net_device *odev = NULL;
++	struct flow_action_entry *act;
++	struct xrx500_cbm_flow *entry;
++	u32 new_saddr = 0, new_daddr = 0;
++	u16 new_sport = 0, new_dport = 0;
++	bool snat_ip = false, dnat_ip = false;
++	bool snat_pt = false, dnat_pt = false;
++	int i, port, handle;
++
++	if (!xrx500_cbm_rt_ops)
++		return -EOPNOTSUPP;
++	if (xrx500_cbm_flow_find(f->cookie))
++		return -EEXIST;
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return -EOPNOTSUPP;
++
++	flow_rule_match_control(rule, &ctrl);
++	if (ctrl.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
++		return -EOPNOTSUPP;
++
++	flow_rule_match_basic(rule, &basic);
++	switch (basic.key->ip_proto) {
++	case IPPROTO_TCP:
++		flow.ext_id = 0;
++		break;
++	case IPPROTO_UDP:
++		flow.ext_id = 1;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	flow_rule_match_ipv4_addrs(rule, &addrs);
++	flow_rule_match_ports(rule, &ports);
++	flow.saddr = ntohl(addrs.key->src);
++	flow.daddr = ntohl(addrs.key->dst);
++	flow.sport = ntohs(ports.key->src);
++	flow.dport = ntohs(ports.key->dst);
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			switch (act->mangle.htype) {
++			case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
++				xrx500_cbm_mangle_eth(act, &eth);
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++				if (act->mangle.offset == offsetof(struct iphdr, saddr)) {
++					new_saddr = ntohl(act->mangle.val);
++					snat_ip = true;
++				} else if (act->mangle.offset == offsetof(struct iphdr, daddr)) {
++					new_daddr = ntohl(act->mangle.val);
++					dnat_ip = true;
++				} else {
++					return -EOPNOTSUPP;
++				}
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++			case FLOW_ACT_MANGLE_HDR_TYPE_UDP: {
++				u32 val = ntohl(act->mangle.val);
++
++				if (act->mangle.offset == 0) {
++					if (act->mangle.mask == ~htonl(0xffff)) {
++						new_dport = val & 0xffff;
++						dnat_pt = true;
++					} else {
++						new_sport = val >> 16;
++						snat_pt = true;
++					}
++				} else if (act->mangle.offset == 2) {
++					new_dport = val & 0xffff;
++					dnat_pt = true;
++				} else {
++					return -EOPNOTSUPP;
++				}
++				break;
++			}
++			default:
++				return -EOPNOTSUPP;
++			}
++			break;
++		case FLOW_ACTION_REDIRECT:
++			odev = act->dev;
++			break;
++		case FLOW_ACTION_CSUM:
++		case FLOW_ACTION_PRIORITY:
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++	}
++
++	if (!odev)
++		return -EOPNOTSUPP;
++
++	port = xrx500_cbm_dsa_port(odev);
++	if (port < 0)
++		return port;
++
++	flow.ports = BIT(port);
++	flow.subif = 0;
++	flow.mtu = odev->mtu;
++	ether_addr_copy(flow.dmac, eth.h_dest);
++	ether_addr_copy(flow.smac, eth.h_source);
++
++	if (dnat_ip || dnat_pt) {
++		flow.upstream = false;
++		flow.nat_addr = dnat_ip ? new_daddr : flow.daddr;
++		flow.nat_port = dnat_pt ? new_dport : flow.dport;
++	} else if (snat_ip || snat_pt) {
++		flow.upstream = true;
++		flow.nat_addr = snat_ip ? new_saddr : flow.saddr;
++		flow.nat_port = snat_pt ? new_sport : flow.sport;
++	} else {
++		flow.upstream = false;
++		flow.nat_addr = flow.daddr;
++		flow.nat_port = flow.dport;
++	}
++
++	if (!is_valid_ether_addr(flow.dmac) || !is_valid_ether_addr(flow.smac))
++		return -EINVAL;
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	handle = xrx500_cbm_rt_ops->session_add(xrx500_cbm_rt_ctx, &flow);
++	if (handle < 0) {
++		kfree(entry);
++		return handle;
++	}
++
++	entry->cookie = f->cookie;
++	entry->handle = handle;
++	list_add_tail(&entry->node, &xrx500_cbm_flows);
++
++	return 0;
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static int xrx500_cbm_flow_destroy(struct flow_cls_offload *f)
++{
++	struct xrx500_cbm_flow *entry;
++	int err = 0;
++
++	entry = xrx500_cbm_flow_find(f->cookie);
++	if (!entry)
++		return -ENOENT;
++
++	if (xrx500_cbm_rt_ops)
++		err = xrx500_cbm_rt_ops->session_del(xrx500_cbm_rt_ctx,
++						     entry->handle);
++	list_del(&entry->node);
++	kfree(entry);
++
++	return err;
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static int xrx500_cbm_flow_stats(struct flow_cls_offload *f)
++{
++	struct xrx500_cbm_flow *entry;
++	u64 packets = 0, delta;
++	bool hit = false;
++	int err;
++
++	entry = xrx500_cbm_flow_find(f->cookie);
++	if (!entry)
++		return -ENOENT;
++	if (!xrx500_cbm_rt_ops)
++		return -EOPNOTSUPP;
++
++	err = xrx500_cbm_rt_ops->session_stats(xrx500_cbm_rt_ctx, entry->handle,
++					       &packets, &hit);
++	if (err)
++		return err;
++
++	delta = packets - entry->last_packets;
++	entry->last_packets = packets;
++
++	flow_stats_update(&f->stats, 0, delta, 0,
++			  (delta || hit) ? jiffies : f->stats.lastused,
++			  FLOW_ACTION_HW_STATS_IMMEDIATE);
++
++	return 0;
++}
++
++static int xrx500_cbm_setup_tc_block_cb(enum tc_setup_type type,
++					void *type_data, void *cb_priv)
++{
++	struct flow_cls_offload *cls = type_data;
++	int err;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	switch (cls->command) {
++	case FLOW_CLS_REPLACE:
++		err = xrx500_cbm_flow_replace(cls);
++		break;
++	case FLOW_CLS_DESTROY:
++		err = xrx500_cbm_flow_destroy(cls);
++		break;
++	case FLOW_CLS_STATS:
++		err = xrx500_cbm_flow_stats(cls);
++		break;
++	default:
++		err = -EOPNOTSUPP;
++		break;
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	return err;
++}
++
++static int xrx500_cbm_setup_tc_block(struct net_device *dev,
++				     struct flow_block_offload *f)
++{
++	static LIST_HEAD(block_cb_list);
++	struct flow_block_cb *block_cb;
++	flow_setup_cb_t *cb = xrx500_cbm_setup_tc_block_cb;
++
++	f->driver_block_list = &block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, cb, dev);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++		block_cb = flow_block_cb_alloc(cb, dev, dev, NULL);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, cb, dev);
++		if (!block_cb)
++			return -ENOENT;
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			       void *type_data)
++{
++	switch (type) {
++	case TC_SETUP_BLOCK:
++	case TC_SETUP_FT:
++		return xrx500_cbm_setup_tc_block(dev, type_data);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static const struct net_device_ops xrx500_cbm_netdev_ops = {
+ 	.ndo_open = xrx500_cbm_open,
+ 	.ndo_stop = xrx500_cbm_stop,
+ 	.ndo_start_xmit = xrx500_cbm_xmit,
+ 	.ndo_select_queue = xrx500_cbm_select_queue,
++	.ndo_setup_tc = xrx500_cbm_setup_tc,
+ 	.ndo_set_mac_address = eth_mac_addr,
+ 	.ndo_validate_addr = eth_validate_addr,
+ };
