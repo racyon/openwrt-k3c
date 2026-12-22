@@ -1,11 +1,23 @@
 #!/bin/sh /etc/rc.common
 # Manual bring-up of the iwlwav WAVE500B driver and hostapd_wave.
-# The driver is not loaded at boot. Disabled by default:
-#   /etc/init.d/wave enable && /etc/init.d/wave start
+#
+# The image build enables every init script, so this one gets an S95 symlink
+# and runs at boot. The iwlwav driver is not runtime-verified yet: if it oopses
+# the box panics (panic=1) and reboots, and on a headless/no-UART boot that is
+# unrecoverable without a power cycle. So this service does NOTHING at boot
+# unless the operator opts in by creating the guard file:
+#
+#   touch /etc/wave.enabled   # persist intent (survives in the overlay)
+#   /etc/init.d/wave restart  # load driver + bring up AP
+#
+# Remove /etc/wave.enabled to go back to a Wi-Fi-silent boot. Once the driver
+# is trusted on hardware, drop this guard (see ISSUES W4).
 
 START=95
 STOP=10
 USE_PROCD=1
+
+WAVE_GUARD=/etc/wave.enabled
 
 # wlan0.conf is for the 2.4 GHz radio, wlan2.conf for the 5 GHz one. The
 # driver does not create interfaces itself and the phy order is not fixed,
@@ -25,6 +37,10 @@ create_interfaces() {
 }
 
 start_service() {
+	if [ ! -f "$WAVE_GUARD" ]; then
+		logger -t wave "not starting: $WAVE_GUARD absent (Wi-Fi opt-in; see /etc/init.d/wave)"
+		return 0
+	fi
 	modprobe mtlkroot
 	modprobe mtlk || return 1
 	create_interfaces
