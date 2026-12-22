@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Per-unit WAVE500B RF calibration for the Phicomm K3C A1.
+#
+# This unit has no calibration EEPROM; the factory RF calibration for its
+# radios lives in the "calibration" NAND partition (1 MiB). Confirmed by
+# reading a dumped partition, the stock layout is a nest of archives:
+#
+#   calibration   = gzip( tar( wlanconfig.gz ) )
+#   wlanconfig.gz = gzip( tar( cal_wlan0.bin, cal_wlan1.bin, cal_wlan2.bin ) )
+#
+# each cal_wlan*.bin being 1024 bytes. The iwlwav/WAVE driver requests them
+# by those names through the firmware loader. Extracting here, at request
+# time, keeps the image generic: every unit supplies its own calibration and
+# none is baked into the build (the blobs are per-unit, like a MAC).
+#
+# NOTE (unverified on hardware): this assumes the driver fetches the cal
+# files via request_firmware (the user-helper fallback is on in the generic
+# config). If iwlwav instead opens /lib/firmware/cal_wlan*.bin directly, this
+# hotplug hook is never triggered and the extraction must move to a boot
+# script that runs before the driver loads. See ISSUES W1.
+
+[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+
+case "$FIRMWARE" in
+cal_wlan0.bin|cal_wlan1.bin|cal_wlan2.bin) ;;
+*) exit 0 ;;
+esac
+
+[ -e "/lib/firmware/$FIRMWARE" ] && exit 0
+
+. /lib/functions.sh
+. /lib/functions/caldata.sh
+
+cal_mtd="$(find_mtd_chardev calibration)"
+[ -n "$cal_mtd" ] || caldata_die "no calibration mtd partition"
+
+tmp="/tmp/wav500-caldata"
+if [ ! -s "$tmp/$FIRMWARE" ]; then
+	mkdir -p "$tmp"
+	# calibration -> gunzip -> tar(member wlanconfig.gz) -> gunzip -> tar
+	dd if="$cal_mtd" 2>/dev/null | gunzip 2>/dev/null | \
+		tar xOf - wlanconfig.gz 2>/dev/null | gunzip 2>/dev/null | \
+		tar xf - -C "$tmp" 2>/dev/null
+fi
+
+[ -s "$tmp/$FIRMWARE" ] || caldata_die "failed to extract $FIRMWARE from $cal_mtd"
+cp "$tmp/$FIRMWARE" "/lib/firmware/$FIRMWARE"
