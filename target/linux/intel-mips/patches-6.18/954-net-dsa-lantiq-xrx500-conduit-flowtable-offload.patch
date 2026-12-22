@@ -20,7 +20,7 @@ Signed-off-by: k3c <k3c@local>
 ---
 --- a/include/linux/gswip_xrx500_rt.h
 +++ b/include/linux/gswip_xrx500_rt.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,69 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Contract between the GSWIP-R conduit (built-in) and the xRX500 routing-
@@ -32,6 +32,13 @@ Signed-off-by: k3c <k3c@local>
 +
 +#include <linux/errno.h>
 +#include <linux/types.h>
++
++/*
++ * Protocol discriminator that the parser rules arm and the session key
++ * carries. Must match RT_EXT_ID_* in the routing module (patch 951).
++ */
++#define GSWIP_XRX500_RT_EXT_ID_TCP	0
++#define GSWIP_XRX500_RT_EXT_ID_UDP	100
 +
 +/**
 + * struct gswip_xrx500_rt_flow - one NAPT session the conduit hands the module
@@ -125,7 +132,15 @@ Signed-off-by: k3c <k3c@local>
  					       gswip_xrx500_rt_rule_fn fn);
 --- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
 +++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
-@@ -955,6 +955,29 @@
+@@ -180,6 +180,7 @@
+ 	/* Protects everything below. Taken outside the table lock. */
+ 	struct mutex lock;
+ 	bool enabled;
++	bool cbm_registered;
+ 	u16 fid;
+ 	u8 path;
+ 	DECLARE_BITMAP(linked, RT_SESSIONS);
+@@ -955,6 +956,29 @@
   *
   * Return: the state, or an error pointer.
   */
@@ -155,21 +170,23 @@ Signed-off-by: k3c <k3c@local>
  struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
  					       gswip_xrx500_rt_rule_fn fn)
  {
-@@ -977,6 +1000,9 @@
+@@ -977,6 +1001,10 @@
  	debugfs_create_file_unsafe("path", 0600, rt->dir, rt, &rt_path_fops);
  	debugfs_create_file("sessions", 0600, rt->dir, rt, &rt_sessions_fops);
  
-+	if (gswip_xrx500_cbm_rt_register(&rt_cbm_ops, rt))
++	rt->cbm_registered = !gswip_xrx500_cbm_rt_register(&rt_cbm_ops, rt);
++	if (!rt->cbm_registered)
 +		pr_warn("gswip-xrx500-rt: conduit offload ops already registered\n");
 +
  	return rt;
  }
  EXPORT_SYMBOL_GPL(gswip_xrx500_rt_create);
-@@ -987,6 +1013,7 @@
+@@ -987,6 +1015,8 @@
   */
  void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt)
  {
-+	gswip_xrx500_cbm_rt_unregister();
++	if (rt->cbm_registered)
++		gswip_xrx500_cbm_rt_unregister();
  	if (!rt)
  		return;
  
@@ -197,7 +214,7 @@ Signed-off-by: k3c <k3c@local>
  #include "dma/lantiq_dmax.h"
  
  #define XRX500_CBM_DRV_NAME "xrx500-cbm"
-@@ -2405,11 +2413,390 @@
+@@ -2405,11 +2413,393 @@
  	.get_ethtool_stats	= xrx500_cbm_get_ethtool_stats,
  };
  
@@ -337,10 +354,10 @@ Signed-off-by: k3c <k3c@local>
 +	flow_rule_match_basic(rule, &basic);
 +	switch (basic.key->ip_proto) {
 +	case IPPROTO_TCP:
-+		flow.ext_id = 0;
++		flow.ext_id = GSWIP_XRX500_RT_EXT_ID_TCP;
 +		break;
 +	case IPPROTO_UDP:
-+		flow.ext_id = 1;
++		flow.ext_id = GSWIP_XRX500_RT_EXT_ID_UDP;
 +		break;
 +	default:
 +		return -EOPNOTSUPP;
@@ -491,7 +508,10 @@ Signed-off-by: k3c <k3c@local>
 +	if (err)
 +		return err;
 +
-+	delta = packets - entry->last_packets;
++	/* The hardware packet count is 32-bit; take the delta modulo 2^32 so a
++	 * counter wrap does not explode into a near-2^64 spurious delta.
++	 */
++	delta = (u32)(packets - entry->last_packets);
 +	entry->last_packets = packets;
 +
 +	flow_stats_update(&f->stats, 0, delta, 0,
