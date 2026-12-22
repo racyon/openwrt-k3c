@@ -187,6 +187,7 @@ CONFIG_NET_DSA_TAG_GSWIP3=y
 # follows it, being a library the switch driver links against.
 CONFIG_NET_DSA_LANTIQ_COMMON=m
 CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500=m
+CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500_RT=m
 
 # The GSWIP 2.x driver and its tagging driver belong to the xRX200/xRX300
 # switch, which this SoC does not carry; the backport that brought the

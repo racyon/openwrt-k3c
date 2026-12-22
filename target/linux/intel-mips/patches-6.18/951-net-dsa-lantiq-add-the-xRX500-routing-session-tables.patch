@@ -1,0 +1,1343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: net: dsa: lantiq: add the xRX500 routing-session tables
+
+The WAN switch macro of the xRX500 can look a frame up in a table of 4096
+sessions and translate its addresses and ports. Add access to those tables
+through debugfs, together with the two classification rules that arm the
+lookup for IPv4 TCP and UDP frames from the external port.
+
+This is bring-up code and accelerates nothing. A frame that hits a session
+still goes to the processor, and there is no flowtable hook. The hardware is
+not touched until "enable" is written in debugfs. Not tested on hardware.
+
+Table layouts were derived from the vendor's switch API sources.
+
+Assisted-by: Claude:claude-opus-5-6
+
+--- a/drivers/net/dsa/lantiq/Kconfig
++++ b/drivers/net/dsa/lantiq/Kconfig
+@@ -37,3 +37,17 @@
+ 	  The integrated PHYs need their firmware from the file system, which
+ 	  a built-in driver cannot reach when it probes, so build this as a
+ 	  module.
++
++config NET_DSA_LANTIQ_GSWIP_XRX500_RT
++	tristate "Lantiq / Intel GSWIP 3.0 routing-session tables (experimental)"
++	depends on NET_DSA_LANTIQ_GSWIP_XRX500
++	depends on DEBUG_FS
++	help
++	  Debugfs access to the routing-session tables of the WAN switch macro
++	  of the xRX500 SoC family, which can translate addresses in hardware.
++
++	  This is for hardware bring-up. It accelerates nothing: a frame that
++	  hits a session is rewritten and still delivered to the processor.
++	  The hardware is left alone until it is enabled in debugfs.
++
++	  If unsure, say N.
+--- a/drivers/net/dsa/lantiq/Makefile
++++ b/drivers/net/dsa/lantiq/Makefile
+@@ -1,3 +1,4 @@
+ obj-$(CONFIG_NET_DSA_LANTIQ_GSWIP) += lantiq_gswip.o
+ obj-$(CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500) += lantiq_gswip_xrx500.o
++obj-$(CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500_RT) += lantiq_gswip_xrx500_rt.o
+ obj-$(CONFIG_NET_DSA_LANTIQ_COMMON) += lantiq_gswip_common.o
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "lantiq_gswip.h"
++#include "lantiq_gswip_xrx500_rt.h"
+ #include "lantiq_pce_xrx500.h"
+ 
+ #include <linux/clk.h>
+@@ -117,6 +118,19 @@
+  */
+ #define GSWIP_XRX500_PCE_FLOW_VAL2_FID		GENMASK(15, 8)
+ 
++/* Fields a rule that arms the routing-session lookup fills in: the parser-flag
++ * rows to match, the processing path, and the qualifiers of the lookup. The
++ * four mask-compare bits of the last word are active low and stay clear, so
++ * both addresses and both ports take part.
++ */
++#define GSWIP_XRX500_PCE_FLOW_KEY12_FLAGS_LO	GENMASK(7, 0)
++#define GSWIP_XRX500_PCE_FLOW_KEY12_FLAGS_HI	GENMASK(15, 8)
++#define GSWIP_XRX500_PCE_FLOW_VAL8_PATH		GENMASK(2, 1)
++#define GSWIP_XRX500_PCE_FLOW_VAL8_PATH_EN	BIT(0)
++#define GSWIP_XRX500_PCE_FLOW_VAL9_EXT_ID	GENMASK(15, 8)
++#define GSWIP_XRX500_PCE_FLOW_VAL9_RT_ACCEL	BIT(1)
++#define GSWIP_XRX500_PCE_FLOW_VAL9_RT_CTRL	BIT(0)
++
+ /* A field of a rule's key is told not to compare by writing all ones into it,
+  * truncated to the width the field is implemented at, so a field left at zero
+  * is not an unused field but a live compare against the value zero. A field's
+@@ -288,6 +302,7 @@
+  *	rows, 0 to leave the register alone
+  * @enable_all_ports: arm every port of the macro rather than only the ones
+  *	the device tree describes
++ * @routing: the macro has the routing-session tables
+  */
+ struct gswip_xrx500_model {
+ 	struct gswip_hw_info hw_info;
+@@ -296,6 +311,7 @@
+ 	bool pmac_long_untagged;
+ 	u8 pce_tfcr_num;
+ 	bool enable_all_ports;
++	bool routing;
+ };
+ 
+ /**
+@@ -317,6 +333,7 @@
+  * @fw_order: allocation order of @fw_page
+  * @fw_dma: address the PHY cores fetch the image from
+  * @fw_len: length of the mapped image
++ * @rt: routing-session tables, NULL where there are none
+  */
+ struct gswip_xrx500 {
+ 	struct gswip_priv priv;
+@@ -326,6 +343,7 @@
+ 	unsigned int fw_order;
+ 	dma_addr_t fw_dma;
+ 	size_t fw_len;
++	struct gswip_xrx500_rt *rt;
+ };
+ 
+ static const struct gswip_xrx500_model *
+@@ -931,6 +949,9 @@
+ 		}
+ 	}
+ 
++	/* The reset at the start of setup() emptied the routing tables. */
++	gswip_xrx500_rt_reset(container_of(priv, struct gswip_xrx500, priv)->rt);
++
+ 	err = gswip_xrx500_pmac_ingress(priv);
+ 	if (err)
+ 		return err;
+@@ -983,7 +1004,8 @@
+  * access from the control word last.
+  */
+ static int gswip_xrx500_flow_rule_write(struct gswip_priv *priv,
+-					unsigned int slot, u16 port, u16 fid)
++					unsigned int slot, u16 port, u16 fid,
++					const struct gswip_xrx500_rt_rule *rt)
+ {
+ 	u16 key[GSWIP_XRX500_PCE_FLOW_KEYS] = {
+ 		FIELD_PREP(GSWIP_XRX500_PCE_FLOW_KEY0_PORT, port) |
+@@ -1001,6 +1023,21 @@
+ 
+ 	val[2] = FIELD_PREP(GSWIP_XRX500_PCE_FLOW_VAL2_FID, fid);
+ 
++	if (rt) {
++		key[12] = FIELD_PREP(GSWIP_XRX500_PCE_FLOW_KEY12_FLAGS_LO,
++				     rt->flags) |
++			  FIELD_PREP(GSWIP_XRX500_PCE_FLOW_KEY12_FLAGS_HI,
++				     rt->flags + 1);
++		if (rt->path)
++			val[8] = GSWIP_XRX500_PCE_FLOW_VAL8_PATH_EN |
++				 FIELD_PREP(GSWIP_XRX500_PCE_FLOW_VAL8_PATH,
++					    rt->path);
++		val[9] = FIELD_PREP(GSWIP_XRX500_PCE_FLOW_VAL9_EXT_ID,
++				    rt->ext_id) |
++			 GSWIP_XRX500_PCE_FLOW_VAL9_RT_ACCEL |
++			 GSWIP_XRX500_PCE_FLOW_VAL9_RT_CTRL;
++	}
++
+ 	mutex_lock(&priv->pce_table_lock);
+ 
+ 	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+@@ -1024,7 +1061,8 @@
+ 	}
+ 
+ 	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+-		     GSWIP_PCE_TBL_CTRL_BAS | GSWIP_PCE_TBL_CTRL_VLD |
++		     GSWIP_PCE_TBL_CTRL_BAS |
++		     (!rt || rt->valid ? GSWIP_PCE_TBL_CTRL_VLD : 0) |
+ 		     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+ 		     GSWIP_XRX500_PCE_TBL_FLOW);
+ 
+@@ -1046,11 +1084,29 @@
+ static int gswip_xrx500_port_set_fid(struct dsa_switch *ds, int port, u16 fid)
+ {
+ 	struct gswip_priv *priv = ds->priv;
++	int err;
+ 
+ 	if (dsa_is_cpu_port(ds, port))
+ 		return 0;
+ 
+-	return gswip_xrx500_flow_rule_write(priv, port, port, fid);
++	err = gswip_xrx500_flow_rule_write(priv, port, port, fid, NULL);
++	if (err || port != GSWIP_XRX500_R_EXT_PORT)
++		return err;
++
++	return gswip_xrx500_rt_set_fid(container_of(priv, struct gswip_xrx500,
++						    priv)->rt, fid);
++}
++
++/* A rule for frames from the external port that also looks the frame up in the
++ * routing-session table.
++ */
++static int gswip_xrx500_rt_rule_write(struct gswip_priv *priv,
++				      unsigned int slot,
++				      const struct gswip_xrx500_rt_rule *rule)
++{
++	return gswip_xrx500_flow_rule_write(priv, slot,
++					    GSWIP_XRX500_R_EXT_PORT, rule->fid,
++					    rule);
+ }
+ 
+ /* Every one of these PHYs faces a switch port, so it should carry the
+@@ -1171,14 +1227,26 @@
+ 
+ 	gswip_xrx500_wait_phys(priv);
+ 
++	if (gswip_xrx500_model(priv)->routing) {
++		chip->rt = gswip_xrx500_rt_create(priv,
++						  gswip_xrx500_rt_rule_write);
++		if (IS_ERR(chip->rt)) {
++			err = PTR_ERR(chip->rt);
++			chip->rt = NULL;
++			goto out_gphy;
++		}
++	}
++
+ 	err = gswip_probe_common(priv, version);
+ 	if (err)
+-		goto out_gphy;
++		goto out_rt;
+ 
+ 	platform_set_drvdata(pdev, chip);
+ 
+ 	return 0;
+ 
++out_rt:
++	gswip_xrx500_rt_destroy(chip->rt);
+ out_gphy:
+ 	gswip_xrx500_gphy_release(chip);
+ 
+@@ -1193,6 +1261,7 @@
+ 		return;
+ 
+ 	dsa_unregister_switch(chip->priv.ds);
++	gswip_xrx500_rt_destroy(chip->rt);
+ 	gswip_xrx500_gphy_release(chip);
+ }
+ 
+@@ -1240,6 +1309,7 @@
+ 	.pmac_long_untagged = true,
+ 	.pce_tfcr_num = GSWIP_XRX500_PCE_TFCR_NUM_R,
+ 	.enable_all_ports = true,
++	.routing = true,
+ 	.hw_info = {
+ 		.max_ports = GSWIP_XRX500_R_MAX_PORTS,
+ 		.allowed_cpu_ports = BIT(0),
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -0,0 +1,1050 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Routing-session tables of the xRX500 WAN switch macro (GSWIP-R / PAE)
++ *
++ * The second switch macro can look a frame up in a table of 4096 sessions and
++ * rewrite addresses, ports and TTL on a hit. This file drives those tables and
++ * nothing else: there is no flowtable hook, and no change to where the packet
++ * MAC sends a frame, so a hit is still delivered to the processor. It exists to
++ * find out on hardware whether the lookup and the rewrite work.
++ *
++ * Nothing here touches the hardware until "enable" is written in debugfs.
++ *
++ * Table layouts and the search-chain rules were derived from the vendor's
++ * switch API sources for this SoC family (gsw_pae.c, gsw_flow_pce.c).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bitmap.h>
++#include <linux/debugfs.h>
++#include <linux/etherdevice.h>
++#include <linux/inet.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#include "lantiq_gswip.h"
++#include "lantiq_gswip_xrx500_rt.h"
++
++/* The routing tables share the address, key, mask and value registers with the
++ * classification tables and have a control register of their own, so every
++ * access takes the same lock as the classification tables do.
++ */
++#define RT_TBL_CTRL			0x46D
++#define  RT_TBL_CTRL_BAS		BIT(15)
++#define  RT_TBL_CTRL_VLD		BIT(12)
++#define  RT_TBL_CTRL_OPMOD		GENMASK(6, 5)
++#define  RT_TBL_CTRL_TABLE		GENMASK(4, 0)
++
++#define RT_KEYS				16
++#define RT_VALS				16
++#define RT_REG_KEY(x)			(0x447 - (x))
++#define RT_REG_VAL(x)			((x) < 5 ? 0x44D - (x) : 0x43C - (x))
++
++#define RT_TABLE_SESSION		0
++#define RT_TABLE_IP			1
++#define RT_TABLE_MAC			2
++#define RT_TABLE_MTU			6
++
++#define RT_OP_READ			0
++#define RT_OP_WRITE			1
++/* Session table only: update the next pointer and leave the rest alone. */
++#define RT_OP_NEXT			2
++
++#define RT_SESSIONS			4096
++#define RT_IPS				2048
++#define RT_MACS				512
++/* The source-MAC index has eight bits in the session row. */
++#define RT_SMACS			256
++#define RT_MTUS				8
++/* The engine gives up on a search chain after this many rows. */
++#define RT_CHAIN_MAX			15
++
++#define RT_KEY4_VALID			BIT(15)
++#define RT_VAL1_SUBIF			GENMASK(15, 3)
++#define RT_VAL4_SMAC			GENMASK(15, 8)
++#define RT_VAL4_MTU			GENMASK(2, 0)
++#define RT_VAL7_RTP_NONE		0x3F00
++#define RT_VAL12_UPSTREAM		BIT(0)
++#define RT_VAL12_MODE			GENMASK(3, 2)
++#define  RT_MODE_NAPT			3
++#define RT_VAL12_TTL			BIT(12)
++#define RT_VAL12_HIT			BIT(15)
++
++#define RT_EXT_ID_TCP			0
++#define RT_EXT_ID_UDP			100
++
++/* Parser-flag table. A row covers one 16-bit half of the parser flags. Each of
++ * its four key words stands for one nibble and has a bit per nibble value that
++ * is to match.
++ */
++#define RT_PCE_TBL_FLAGS		0x18
++#define RT_FLAGS_ROW_TCP		0
++#define RT_FLAGS_ROW_UDP		2
++#define RT_FLAGS_ROWS			4
++
++#define RT_FLAG_HI_FRAGMENT		BIT(10)
++#define RT_FLAG_HI_IPV6_EXT		BIT(8)
++#define RT_FLAG_HI_IPV4_OPTS		BIT(7)
++#define RT_FLAG_HI_UDP			BIT(5)
++#define RT_FLAG_HI_TCP			BIT(4)
++#define RT_FLAG_HI_NO_ROUTE		BIT(3)
++#define RT_FLAG_HI_INNER_V6		BIT(2)
++#define RT_FLAG_HI_INNER_V4		BIT(1)
++#define RT_FLAG_HI_OUTER_V6		BIT(0)
++#define RT_FLAG_HI_CARE \
++	(RT_FLAG_HI_FRAGMENT | RT_FLAG_HI_IPV6_EXT | RT_FLAG_HI_IPV4_OPTS | \
++	 RT_FLAG_HI_UDP | RT_FLAG_HI_TCP | RT_FLAG_HI_NO_ROUTE | \
++	 RT_FLAG_HI_INNER_V6 | RT_FLAG_HI_INNER_V4 | RT_FLAG_HI_OUTER_V6)
++
++#define RT_FLAG_LO_OUTER_V4		BIT(15)
++#define RT_FLAG_LO_GRE			BIT(3)
++#define RT_FLAG_LO_CAPWAP		BIT(2)
++#define RT_FLAG_LO_CARE \
++	(RT_FLAG_LO_OUTER_V4 | RT_FLAG_LO_GRE | RT_FLAG_LO_CAPWAP)
++
++/* Only one rule acts on a frame, and the external port's own rule sits in the
++ * slot of its number, 15. The routing rules therefore have to come earlier.
++ * Slots are named after ports, and this macro has no port 1 or 2 in use.
++ */
++#define RT_RULE_SLOT_TCP		1
++#define RT_RULE_SLOT_UDP		2
++
++struct rt_row {
++	u16 key[RT_KEYS];
++	u16 val[RT_VALS];
++	bool valid;
++};
++
++/**
++ * struct rt_session - what a session matches and what a hit turns it into
++ * @saddr: source address to match, host order
++ * @daddr: destination address to match, host order
++ * @nat_addr: address to write, host order
++ * @sport: source port to match
++ * @dport: destination port to match
++ * @nat_port: port to write
++ * @ports: destination port map
++ * @subif: destination sub-interface
++ * @mtu: largest IP packet to rewrite
++ * @smac: source MAC address to write
++ * @dmac: destination MAC address to write
++ * @ext_id: protocol discriminator
++ * @upstream: rewrite the source rather than the destination
++ */
++struct rt_session {
++	u32 saddr, daddr, nat_addr;
++	u16 sport, dport, nat_port;
++	u16 ports, subif, mtu;
++	u8 smac[ETH_ALEN], dmac[ETH_ALEN];
++	u8 ext_id;
++	bool upstream;
++};
++
++/* Shadow of one session row. Rows form chains through a next pointer that the
++ * last row points at itself. A search begins at the row the hash names and
++ * follows the chain, and a row that is itself in some other chain is simply
++ * joined, so chains of different hashes may run together. A row may therefore
++ * leave its chain only when it is neither valid nor the start of a search.
++ */
++struct rt_node {
++	s16 next, prev;
++	u16 hash;
++	u16 starts;
++	u16 dip, sip, nip, smac, dmac, mtu;
++	bool valid;
++};
++
++struct rt_ip {
++	u32 addr;
++	u16 ref;
++};
++
++struct rt_mac {
++	u8 addr[ETH_ALEN];
++	u16 ref;
++};
++
++struct rt_mtu {
++	u16 mtu;
++	u16 ref;
++};
++
++struct gswip_xrx500_rt {
++	struct gswip_priv *priv;
++	gswip_xrx500_rt_rule_fn rule_write;
++	struct dentry *dir;
++	/* Protects everything below. Taken outside the table lock. */
++	struct mutex lock;
++	bool enabled;
++	u16 fid;
++	u8 path;
++	DECLARE_BITMAP(linked, RT_SESSIONS);
++	struct rt_node node[RT_SESSIONS];
++	struct rt_ip ip[RT_IPS];
++	struct rt_mac mac[RT_MACS];
++	struct rt_mtu mtu[RT_MTUS];
++};
++
++static int rt_wait(struct gswip_priv *priv, unsigned int reg)
++{
++	u32 ctrl;
++
++	return regmap_read_poll_timeout(priv->gswip, reg, ctrl,
++					!(ctrl & RT_TBL_CTRL_BAS), 20, 50000);
++}
++
++static int rt_row_access(struct gswip_xrx500_rt *rt, u8 table, u16 index,
++			 u8 op, struct rt_row *row)
++{
++	struct gswip_priv *priv = rt->priv;
++	bool write = op != RT_OP_READ;
++	unsigned int i;
++	u32 tmp;
++	int err;
++
++	mutex_lock(&priv->pce_table_lock);
++
++	/* Both control registers start accesses over the same data words. */
++	err = rt_wait(priv, GSWIP_PCE_TBL_CTRL);
++	if (!err)
++		err = rt_wait(priv, RT_TBL_CTRL);
++	if (err)
++		goto out;
++
++	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, index);
++
++	if (write) {
++		for (i = 0; i < RT_KEYS; i++)
++			regmap_write(priv->gswip, RT_REG_KEY(i), row->key[i]);
++		regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
++		for (i = 0; i < RT_VALS; i++)
++			regmap_write(priv->gswip, RT_REG_VAL(i), row->val[i]);
++	}
++
++	regmap_write(priv->gswip, RT_TBL_CTRL,
++		     RT_TBL_CTRL_BAS |
++		     (write && row->valid ? RT_TBL_CTRL_VLD : 0) |
++		     FIELD_PREP(RT_TBL_CTRL_OPMOD, op) |
++		     FIELD_PREP(RT_TBL_CTRL_TABLE, table));
++
++	err = rt_wait(priv, RT_TBL_CTRL);
++	if (err || write)
++		goto out;
++
++	for (i = 0; i < RT_KEYS; i++) {
++		regmap_read(priv->gswip, RT_REG_KEY(i), &tmp);
++		row->key[i] = tmp;
++	}
++	for (i = 0; i < RT_VALS; i++) {
++		regmap_read(priv->gswip, RT_REG_VAL(i), &tmp);
++		row->val[i] = tmp;
++	}
++	regmap_read(priv->gswip, RT_TBL_CTRL, &tmp);
++	row->valid = tmp & RT_TBL_CTRL_VLD;
++out:
++	mutex_unlock(&priv->pce_table_lock);
++
++	return err;
++}
++
++/* The words of a flag row: one per nibble, one bit per matching value. */
++static u16 rt_flag_word(u16 want, u16 care, unsigned int nibble)
++{
++	unsigned int v, shift = nibble * 4;
++	u16 word = 0;
++
++	for (v = 0; v < 16; v++)
++		if (!((v ^ (want >> shift)) & (care >> shift) & 0xf))
++			word |= BIT(v);
++
++	return word;
++}
++
++static int rt_flag_row_write(struct gswip_xrx500_rt *rt, u16 row, u16 want,
++			     u16 care, bool valid)
++{
++	struct gswip_priv *priv = rt->priv;
++	unsigned int i;
++	int err;
++
++	mutex_lock(&priv->pce_table_lock);
++
++	err = rt_wait(priv, GSWIP_PCE_TBL_CTRL);
++	if (err)
++		goto out;
++
++	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, row);
++	for (i = 0; i < RT_KEYS; i++)
++		regmap_write(priv->gswip, RT_REG_KEY(i),
++			     valid && i < 4 ? rt_flag_word(want, care, i) : 0);
++	regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
++	for (i = 0; i < RT_VALS; i++)
++		regmap_write(priv->gswip, RT_REG_VAL(i), 0);
++	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
++		     GSWIP_PCE_TBL_CTRL_BAS | GSWIP_PCE_TBL_CTRL_KEYFORM |
++		     (valid ? GSWIP_PCE_TBL_CTRL_VLD : 0) |
++		     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR | RT_PCE_TBL_FLAGS);
++	err = rt_wait(priv, GSWIP_PCE_TBL_CTRL);
++
++	/* The common table helper keeps the bits it does not own, and the key
++	 * format is one of them, so it must not be left set.
++	 */
++	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
++out:
++	mutex_unlock(&priv->pce_table_lock);
++
++	return err;
++}
++
++/* CRC-16 with polynomial 0x1021 and a zero seed, of which the engine keeps the
++ * low twelve bits.
++ */
++static u16 rt_hash(const struct rt_session *s)
++{
++	u8 data[13] = {
++		s->saddr >> 24, s->saddr >> 16, s->saddr >> 8, s->saddr,
++		s->daddr >> 24, s->daddr >> 16, s->daddr >> 8, s->daddr,
++		s->sport >> 8, s->sport, s->dport >> 8, s->dport, s->ext_id,
++	};
++	unsigned int i, bit;
++	u16 crc = 0;
++
++	for (i = 0; i < sizeof(data); i++) {
++		crc ^= data[i] << 8;
++		for (bit = 0; bit < 8; bit++)
++			crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
++	}
++
++	return crc & (RT_SESSIONS - 1);
++}
++
++static int rt_ip_get(struct gswip_xrx500_rt *rt, u32 addr)
++{
++	struct rt_row row = { .val = { addr & 0xffff, addr >> 16 } };
++	int i, slot = -ENOSPC, err;
++
++	for (i = 0; i < RT_IPS; i++) {
++		if (!rt->ip[i].ref) {
++			if (slot < 0)
++				slot = i;
++		} else if (rt->ip[i].addr == addr) {
++			rt->ip[i].ref++;
++			return i;
++		}
++	}
++	if (slot < 0)
++		return slot;
++
++	err = rt_row_access(rt, RT_TABLE_IP, slot, RT_OP_WRITE, &row);
++	if (err)
++		return err;
++
++	rt->ip[slot].addr = addr;
++	rt->ip[slot].ref = 1;
++
++	return slot;
++}
++
++/* Row 0 stands for "leave the address alone" and is never handed out. */
++static int rt_mac_get(struct gswip_xrx500_rt *rt, const u8 *addr, int limit)
++{
++	struct rt_row row = { .val = {
++		addr[4] << 8 | addr[5], addr[2] << 8 | addr[3],
++		addr[0] << 8 | addr[1],
++	} };
++	int i, slot = -ENOSPC, err;
++
++	for (i = 1; i < limit; i++) {
++		if (!rt->mac[i].ref) {
++			if (slot < 0)
++				slot = i;
++		} else if (ether_addr_equal_unaligned(rt->mac[i].addr, addr)) {
++			rt->mac[i].ref++;
++			return i;
++		}
++	}
++	if (slot < 0)
++		return slot;
++
++	err = rt_row_access(rt, RT_TABLE_MAC, slot, RT_OP_WRITE, &row);
++	if (err)
++		return err;
++
++	memcpy(rt->mac[slot].addr, addr, ETH_ALEN);
++	rt->mac[slot].ref = 1;
++
++	return slot;
++}
++
++static int rt_mtu_get(struct gswip_xrx500_rt *rt, u16 mtu)
++{
++	/* The engine passes what is strictly below the value in the table. */
++	struct rt_row row = { .val = { mtu + 1 } };
++	int i, slot = -ENOSPC, err;
++
++	for (i = 0; i < RT_MTUS; i++) {
++		if (!rt->mtu[i].ref) {
++			if (slot < 0)
++				slot = i;
++		} else if (rt->mtu[i].mtu == mtu) {
++			rt->mtu[i].ref++;
++			return i;
++		}
++	}
++	if (slot < 0)
++		return slot;
++
++	err = rt_row_access(rt, RT_TABLE_MTU, slot, RT_OP_WRITE, &row);
++	if (err)
++		return err;
++
++	rt->mtu[slot].mtu = mtu;
++	rt->mtu[slot].ref = 1;
++
++	return slot;
++}
++
++/* A row nobody refers to is not reached, so its contents may stay. */
++static void rt_node_put_refs(struct gswip_xrx500_rt *rt, struct rt_node *n)
++{
++	rt->ip[n->dip].ref--;
++	rt->ip[n->sip].ref--;
++	rt->ip[n->nip].ref--;
++	rt->mac[n->smac].ref--;
++	rt->mac[n->dmac].ref--;
++	rt->mtu[n->mtu].ref--;
++}
++
++static int rt_node_get_refs(struct gswip_xrx500_rt *rt, struct rt_node *n,
++			    const struct rt_session *s)
++{
++	int ret;
++
++	ret = rt_ip_get(rt, s->daddr);
++	if (ret < 0)
++		return ret;
++	n->dip = ret;
++
++	ret = rt_ip_get(rt, s->saddr);
++	if (ret < 0)
++		goto err_dip;
++	n->sip = ret;
++
++	ret = rt_ip_get(rt, s->nat_addr);
++	if (ret < 0)
++		goto err_sip;
++	n->nip = ret;
++
++	ret = rt_mac_get(rt, s->smac, RT_SMACS);
++	if (ret < 0)
++		goto err_nip;
++	n->smac = ret;
++
++	ret = rt_mac_get(rt, s->dmac, RT_MACS);
++	if (ret < 0)
++		goto err_smac;
++	n->dmac = ret;
++
++	ret = rt_mtu_get(rt, s->mtu);
++	if (ret < 0)
++		goto err_dmac;
++	n->mtu = ret;
++
++	return 0;
++
++err_dmac:
++	rt->mac[n->dmac].ref--;
++err_smac:
++	rt->mac[n->smac].ref--;
++err_nip:
++	rt->ip[n->nip].ref--;
++err_sip:
++	rt->ip[n->sip].ref--;
++err_dip:
++	rt->ip[n->dip].ref--;
++
++	return ret;
++}
++
++static u16 rt_next_ptr(struct gswip_xrx500_rt *rt, u16 index)
++{
++	return rt->node[index].next < 0 ? index : rt->node[index].next;
++}
++
++static int rt_link_write(struct gswip_xrx500_rt *rt, u16 index)
++{
++	struct rt_row row;
++	int err;
++
++	err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_READ, &row);
++	if (err)
++		return err;
++
++	row.valid = rt->node[index].valid;
++	row.key[4] &= ~RT_KEY4_VALID;
++	if (row.valid)
++		row.key[4] |= RT_KEY4_VALID;
++	row.key[5] = rt_next_ptr(rt, index);
++
++	return rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_NEXT, &row);
++}
++
++/* Take a row out of its chain once nothing needs it there. */
++static int rt_node_release(struct gswip_xrx500_rt *rt, u16 index)
++{
++	struct rt_node *n = &rt->node[index];
++	int err = 0;
++
++	if (n->valid || n->starts || !test_bit(index, rt->linked))
++		return 0;
++
++	if (n->next >= 0)
++		rt->node[n->next].prev = n->prev;
++	if (n->prev >= 0) {
++		rt->node[n->prev].next = n->next;
++		err = rt_link_write(rt, n->prev);
++	}
++	n->next = -1;
++	n->prev = -1;
++	__clear_bit(index, rt->linked);
++
++	return err;
++}
++
++static void rt_session_row(struct gswip_xrx500_rt *rt, u16 index,
++			   const struct rt_session *s, struct rt_row *row)
++{
++	const struct rt_node *n = &rt->node[index];
++
++	*row = (struct rt_row) {
++		.key = {
++			[0] = n->dip,
++			[1] = n->sip,
++			[2] = s->dport,
++			[3] = s->sport,
++			[4] = s->ext_id | RT_KEY4_VALID,
++			[5] = rt_next_ptr(rt, index),
++		},
++		.val = {
++			[0] = s->ports,
++			[1] = FIELD_PREP(RT_VAL1_SUBIF, s->subif),
++			[2] = n->nip,
++			[3] = s->nat_port,
++			[4] = FIELD_PREP(RT_VAL4_SMAC, n->smac) |
++			      FIELD_PREP(RT_VAL4_MTU, n->mtu),
++			[5] = n->dmac,
++			[7] = RT_VAL7_RTP_NONE,
++			[12] = (s->upstream ? RT_VAL12_UPSTREAM : 0) |
++			       FIELD_PREP(RT_VAL12_MODE, RT_MODE_NAPT) |
++			       RT_VAL12_TTL,
++		},
++		.valid = true,
++	};
++}
++
++static bool rt_session_matches(struct gswip_xrx500_rt *rt, u16 index,
++			       const struct rt_session *s, int *err)
++{
++	const struct rt_node *n = &rt->node[index];
++	struct rt_row row;
++
++	if (!n->valid || rt->ip[n->dip].addr != s->daddr ||
++	    rt->ip[n->sip].addr != s->saddr)
++		return false;
++
++	*err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_READ, &row);
++
++	return !*err && row.key[2] == s->dport && row.key[3] == s->sport &&
++	       (row.key[4] & 0xff) == s->ext_id;
++}
++
++/* Returns the row the session went into, or a negative error. */
++static int rt_session_add(struct gswip_xrx500_rt *rt,
++			  const struct rt_session *s)
++{
++	u16 hash = rt_hash(s);
++	int index = -1, tail = -1, pos, steps = 0, err = 0;
++	struct rt_node *n;
++	struct rt_row row;
++
++	if (test_bit(hash, rt->linked)) {
++		for (pos = hash; pos >= 0; pos = rt->node[pos].next) {
++			if (rt_session_matches(rt, pos, s, &err))
++				return -EEXIST;
++			if (err)
++				return err;
++			tail = pos;
++			steps++;
++		}
++	}
++
++	if (!rt->node[hash].valid) {
++		/* Either free, or an emptied row still holding a chain. */
++		index = hash;
++		tail = -1;
++	} else {
++		if (steps >= RT_CHAIN_MAX)
++			return -ENOSPC;
++		index = find_first_zero_bit(rt->linked, RT_SESSIONS);
++		if (index >= RT_SESSIONS)
++			return -ENOSPC;
++	}
++
++	n = &rt->node[index];
++	err = rt_node_get_refs(rt, n, s);
++	if (err)
++		return err;
++
++	/* The row is complete before anything points at it. */
++	rt_session_row(rt, index, s, &row);
++	err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_WRITE, &row);
++	if (err) {
++		rt_node_put_refs(rt, n);
++		return err;
++	}
++
++	n->valid = true;
++	n->hash = hash;
++	rt->node[hash].starts++;
++	__set_bit(index, rt->linked);
++
++	if (tail >= 0) {
++		n->prev = tail;
++		rt->node[tail].next = index;
++		err = rt_link_write(rt, tail);
++		if (err)
++			return err;
++	}
++
++	return index;
++}
++
++static int rt_session_del(struct gswip_xrx500_rt *rt, unsigned int index)
++{
++	struct rt_row row = { };
++	struct rt_node *n;
++	u16 hash;
++	int err;
++
++	if (index >= RT_SESSIONS || !rt->node[index].valid)
++		return -ENOENT;
++
++	n = &rt->node[index];
++	hash = n->hash;
++
++	/* Stop it matching, but keep the chain through it intact. */
++	row.key[5] = rt_next_ptr(rt, index);
++	err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_WRITE, &row);
++	if (err)
++		return err;
++
++	n->valid = false;
++	rt->node[hash].starts--;
++	rt_node_put_refs(rt, n);
++
++	err = rt_node_release(rt, index);
++	if (!err && hash != index)
++		err = rt_node_release(rt, hash);
++
++	return err;
++}
++
++static void rt_shadow_clear(struct gswip_xrx500_rt *rt)
++{
++	unsigned int i;
++
++	memset(rt->node, 0, sizeof(rt->node));
++	memset(rt->ip, 0, sizeof(rt->ip));
++	memset(rt->mac, 0, sizeof(rt->mac));
++	memset(rt->mtu, 0, sizeof(rt->mtu));
++	bitmap_zero(rt->linked, RT_SESSIONS);
++	for (i = 0; i < RT_SESSIONS; i++) {
++		rt->node[i].next = -1;
++		rt->node[i].prev = -1;
++	}
++}
++
++static int rt_sessions_clear(struct gswip_xrx500_rt *rt)
++{
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < RT_SESSIONS; i++) {
++		struct rt_row row = { .key[5] = i };
++
++		err = rt_row_access(rt, RT_TABLE_SESSION, i, RT_OP_WRITE, &row);
++		if (err)
++			return err;
++		cond_resched();
++	}
++	rt_shadow_clear(rt);
++
++	return 0;
++}
++
++static int rt_rules_write(struct gswip_xrx500_rt *rt, bool valid)
++{
++	struct gswip_xrx500_rt_rule rule = {
++		.fid = rt->fid,
++		.path = rt->path,
++		.valid = valid,
++	};
++	int err, err2;
++
++	rule.flags = RT_FLAGS_ROW_TCP;
++	rule.ext_id = RT_EXT_ID_TCP;
++	err = rt->rule_write(rt->priv, RT_RULE_SLOT_TCP, &rule);
++	if (err && valid)
++		return err;
++
++	rule.flags = RT_FLAGS_ROW_UDP;
++	rule.ext_id = RT_EXT_ID_UDP;
++	err2 = rt->rule_write(rt->priv, RT_RULE_SLOT_UDP, &rule);
++
++	return err ?: err2;
++}
++
++static int rt_disable(struct gswip_xrx500_rt *rt)
++{
++	unsigned int i;
++	int err;
++
++	/* The rules go first: without them no frame reaches a session. */
++	err = rt_rules_write(rt, false);
++	if (err)
++		return err;
++
++	for (i = 0; i < RT_FLAGS_ROWS; i++) {
++		err = rt_flag_row_write(rt, i, 0, 0, false);
++		if (err)
++			return err;
++	}
++
++	rt->enabled = false;
++
++	return rt_sessions_clear(rt);
++}
++
++static int rt_enable(struct gswip_xrx500_rt *rt)
++{
++	int err;
++
++	err = rt_sessions_clear(rt);
++	if (err)
++		return err;
++
++	err = rt_flag_row_write(rt, RT_FLAGS_ROW_TCP, RT_FLAG_LO_OUTER_V4,
++				RT_FLAG_LO_CARE, true);
++	if (!err)
++		err = rt_flag_row_write(rt, RT_FLAGS_ROW_TCP + 1,
++					RT_FLAG_HI_TCP, RT_FLAG_HI_CARE, true);
++	if (!err)
++		err = rt_flag_row_write(rt, RT_FLAGS_ROW_UDP,
++					RT_FLAG_LO_OUTER_V4, RT_FLAG_LO_CARE,
++					true);
++	if (!err)
++		err = rt_flag_row_write(rt, RT_FLAGS_ROW_UDP + 1,
++					RT_FLAG_HI_UDP, RT_FLAG_HI_CARE, true);
++	if (!err)
++		err = rt_rules_write(rt, true);
++	if (err) {
++		rt_disable(rt);
++		return err;
++	}
++
++	rt->enabled = true;
++
++	return 0;
++}
++
++static int rt_enable_get(void *data, u64 *val)
++{
++	struct gswip_xrx500_rt *rt = data;
++
++	*val = rt->enabled;
++
++	return 0;
++}
++
++static int rt_enable_set(void *data, u64 val)
++{
++	struct gswip_xrx500_rt *rt = data;
++	int err = 0;
++
++	if (val > 1)
++		return -EINVAL;
++
++	mutex_lock(&rt->lock);
++	/* No domain yet means the port has not been set up. */
++	if (val && !rt->fid)
++		err = -EAGAIN;
++	else if (val != rt->enabled)
++		err = val ? rt_enable(rt) : rt_disable(rt);
++	mutex_unlock(&rt->lock);
++
++	return err;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(rt_enable_fops, rt_enable_get, rt_enable_set,
++			 "%llu\n");
++
++static int rt_path_get(void *data, u64 *val)
++{
++	struct gswip_xrx500_rt *rt = data;
++
++	*val = rt->path;
++
++	return 0;
++}
++
++static int rt_path_set(void *data, u64 val)
++{
++	struct gswip_xrx500_rt *rt = data;
++	int err = 0;
++
++	if (val > 3)
++		return -EINVAL;
++
++	mutex_lock(&rt->lock);
++	rt->path = val;
++	if (rt->enabled)
++		err = rt_rules_write(rt, true);
++	mutex_unlock(&rt->lock);
++
++	return err;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(rt_path_fops, rt_path_get, rt_path_set, "%llu\n");
++
++static int rt_parse_ip(const char *str, u32 *addr)
++{
++	__be32 val;
++
++	if (!in4_pton(str, -1, (u8 *)&val, -1, NULL))
++		return -EINVAL;
++	*addr = be32_to_cpu(val);
++
++	return 0;
++}
++
++/* tcp|udp snat|dnat SIP:PORT DIP:PORT NATIP:PORT SMAC DMAC PORTMAP MTU */
++static int rt_parse_session(const char *buf, struct rt_session *s)
++{
++	char proto[4], dir[5], sip[16], dip[16], nip[16], smac[18], dmac[18];
++
++	memset(s, 0, sizeof(*s));
++	if (sscanf(buf,
++		   "add %3s %4s %15[0-9.]:%hu %15[0-9.]:%hu %15[0-9.]:%hu %17s %17s %hx %hu",
++		   proto, dir, sip, &s->sport, dip, &s->dport, nip,
++		   &s->nat_port, smac, dmac, &s->ports, &s->mtu) != 12)
++		return -EINVAL;
++
++	if (!strcmp(proto, "tcp"))
++		s->ext_id = RT_EXT_ID_TCP;
++	else if (!strcmp(proto, "udp"))
++		s->ext_id = RT_EXT_ID_UDP;
++	else
++		return -EINVAL;
++
++	if (!strcmp(dir, "snat"))
++		s->upstream = true;
++	else if (strcmp(dir, "dnat"))
++		return -EINVAL;
++
++	if (rt_parse_ip(sip, &s->saddr) || rt_parse_ip(dip, &s->daddr) ||
++	    rt_parse_ip(nip, &s->nat_addr) || !mac_pton(smac, s->smac) ||
++	    !mac_pton(dmac, s->dmac))
++		return -EINVAL;
++
++	if (!s->ports || s->mtu < 68 || s->mtu > 1500)
++		return -EINVAL;
++
++	return 0;
++}
++
++static ssize_t rt_sessions_write(struct file *file, const char __user *ubuf,
++				 size_t len, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct gswip_xrx500_rt *rt = m->private;
++	struct rt_session s;
++	unsigned int index;
++	char buf[192];
++	int ret;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	mutex_lock(&rt->lock);
++	if (!rt->enabled)
++		ret = -ENODEV;
++	else if (sscanf(buf, "del %u", &index) == 1)
++		ret = rt_session_del(rt, index);
++	else if (!rt_parse_session(buf, &s))
++		ret = rt_session_add(rt, &s);
++	else
++		ret = -EINVAL;
++	mutex_unlock(&rt->lock);
++
++	return ret < 0 ? ret : len;
++}
++
++static int rt_sessions_show(struct seq_file *m, void *v)
++{
++	struct gswip_xrx500_rt *rt = m->private;
++	unsigned int i;
++	int err = 0;
++
++	mutex_lock(&rt->lock);
++	for (i = 0; rt->enabled && i < RT_SESSIONS; i++) {
++		const struct rt_node *n = &rt->node[i];
++		__be32 sip, dip, nip;
++		struct rt_row row;
++
++		if (!n->valid)
++			continue;
++
++		err = rt_row_access(rt, RT_TABLE_SESSION, i, RT_OP_READ, &row);
++		if (err)
++			break;
++
++		sip = cpu_to_be32(rt->ip[n->sip].addr);
++		dip = cpu_to_be32(rt->ip[n->dip].addr);
++		nip = cpu_to_be32(rt->ip[n->nip].addr);
++		seq_printf(m, "%u: hash %u ext %u %pI4:%u > %pI4:%u %s %pI4:%u ports 0x%x hit %u count %u\n",
++			   i, n->hash, row.key[4] & 0xff, &sip, row.key[3],
++			   &dip, row.key[2],
++			   row.val[12] & RT_VAL12_UPSTREAM ? "snat" : "dnat",
++			   &nip, row.val[3], row.val[0],
++			   !!(row.val[12] & RT_VAL12_HIT),
++			   row.val[10] | (u32)row.val[11] << 16);
++		seq_printf(m, "  key %*phN\n  val %*phN\n",
++			   (int)sizeof(row.key), row.key,
++			   (int)sizeof(row.val), row.val);
++	}
++	mutex_unlock(&rt->lock);
++
++	return err;
++}
++
++static int rt_sessions_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, rt_sessions_show, inode->i_private);
++}
++
++static const struct file_operations rt_sessions_fops = {
++	.owner = THIS_MODULE,
++	.open = rt_sessions_open,
++	.read = seq_read,
++	.write = rt_sessions_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/**
++ * gswip_xrx500_rt_create() - set up the routing-table state of a macro
++ * @priv: switch the tables belong to
++ * @fn: writes one classification rule
++ *
++ * Does not touch the hardware.
++ *
++ * Return: the state, or an error pointer.
++ */
++struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
++					       gswip_xrx500_rt_rule_fn fn)
++{
++	struct gswip_xrx500_rt *rt;
++
++	rt = kvzalloc(sizeof(*rt), GFP_KERNEL);
++	if (!rt)
++		return ERR_PTR(-ENOMEM);
++
++	rt->priv = priv;
++	rt->rule_write = fn;
++	/* What the vendor's rules ask for. */
++	rt->path = 1;
++	mutex_init(&rt->lock);
++	rt_shadow_clear(rt);
++
++	rt->dir = debugfs_create_dir("gswip-xrx500-rt", NULL);
++	debugfs_create_file_unsafe("enable", 0600, rt->dir, rt,
++				   &rt_enable_fops);
++	debugfs_create_file_unsafe("path", 0600, rt->dir, rt, &rt_path_fops);
++	debugfs_create_file("sessions", 0600, rt->dir, rt, &rt_sessions_fops);
++
++	return rt;
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_create);
++
++/**
++ * gswip_xrx500_rt_destroy() - take the rules out and free the state
++ * @rt: state, may be NULL
++ */
++void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt)
++{
++	if (!rt)
++		return;
++
++	debugfs_remove_recursive(rt->dir);
++
++	mutex_lock(&rt->lock);
++	if (rt->enabled)
++		rt_disable(rt);
++	mutex_unlock(&rt->lock);
++
++	kvfree(rt);
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_destroy);
++
++/**
++ * gswip_xrx500_rt_reset() - follow a reset of the switch macro
++ * @rt: state, may be NULL
++ *
++ * The rules and the tables are gone, so only the bookkeeping is left to clear.
++ */
++void gswip_xrx500_rt_reset(struct gswip_xrx500_rt *rt)
++{
++	if (!rt)
++		return;
++
++	mutex_lock(&rt->lock);
++	rt->enabled = false;
++	rt_shadow_clear(rt);
++	mutex_unlock(&rt->lock);
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_reset);
++
++/**
++ * gswip_xrx500_rt_set_fid() - follow the external port's forwarding domain
++ * @rt: state, may be NULL
++ * @fid: the domain the port is in now
++ *
++ * The routing rules act in place of the port's own rule, so they have to assign
++ * the same domain.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int gswip_xrx500_rt_set_fid(struct gswip_xrx500_rt *rt, u16 fid)
++{
++	int err = 0;
++
++	if (!rt)
++		return 0;
++
++	mutex_lock(&rt->lock);
++	rt->fid = fid;
++	if (rt->enabled)
++		err = rt_rules_write(rt, true);
++	mutex_unlock(&rt->lock);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_rt_set_fid);
++
++MODULE_DESCRIPTION("Lantiq / Intel GSWIP 3.0 routing-session tables");
++MODULE_LICENSE("GPL");
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __LANTIQ_GSWIP_XRX500_RT_H
++#define __LANTIQ_GSWIP_XRX500_RT_H
++
++#include <linux/err.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct gswip_priv;
++struct gswip_xrx500_rt;
++
++/**
++ * struct gswip_xrx500_rt_rule - classification rule that arms the session lookup
++ * @flags: row of the parser-flag table for the low flag half; the high half
++ *	is the row after it
++ * @fid: forwarding domain the rule assigns, as the port's own rule would
++ * @ext_id: protocol discriminator that goes into the session key
++ * @path: accelerator processing-path selector, 0 to 3
++ * @valid: write the rule, or clear the slot
++ */
++struct gswip_xrx500_rt_rule {
++	u8 flags;
++	u16 fid;
++	u8 ext_id;
++	u8 path;
++	bool valid;
++};
++
++typedef int (*gswip_xrx500_rt_rule_fn)(struct gswip_priv *priv,
++				       unsigned int slot,
++				       const struct gswip_xrx500_rt_rule *rule);
++
++#if IS_REACHABLE(CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500_RT)
++struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
++					       gswip_xrx500_rt_rule_fn fn);
++void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt);
++void gswip_xrx500_rt_reset(struct gswip_xrx500_rt *rt);
++int gswip_xrx500_rt_set_fid(struct gswip_xrx500_rt *rt, u16 fid);
++#else
++static inline struct gswip_xrx500_rt *
++gswip_xrx500_rt_create(struct gswip_priv *priv, gswip_xrx500_rt_rule_fn fn)
++{
++	return NULL;
++}
++
++static inline void gswip_xrx500_rt_destroy(struct gswip_xrx500_rt *rt) { }
++static inline void gswip_xrx500_rt_reset(struct gswip_xrx500_rt *rt) { }
++static inline int gswip_xrx500_rt_set_fid(struct gswip_xrx500_rt *rt, u16 fid)
++{
++	return 0;
++}
++#endif
++
++#endif /* __LANTIQ_GSWIP_XRX500_RT_H */

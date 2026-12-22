@@ -36,9 +36,12 @@ $(eval $(call KernelPackage,leds-lgm-sso))
 define KernelPackage/dsa-lantiq-gswip-xrx500
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Lantiq/Intel GSWIP 3.0 switch support
-  KCONFIG:=CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500
+  KCONFIG:= \
+	CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500 \
+	CONFIG_NET_DSA_LANTIQ_GSWIP_XRX500_RT
   FILES:= \
 	$(LINUX_DIR)/drivers/net/dsa/lantiq/lantiq_gswip_common.ko \
+	$(LINUX_DIR)/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.ko \
 	$(LINUX_DIR)/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.ko
   DEPENDS:=@TARGET_intel_mips +xrx500-phy11g-firmware
   #
@@ -49,10 +52,10 @@ define KernelPackage/dsa-lantiq-gswip-xrx500
   # comes up, because until the switch registers there are no ports at
   # all and failsafe has no LAN jack.
   #
-  # The two modules are named in link order. The second depends on the
-  # first, which is a library rather than a driver of its own.
+  # The modules are named in link order. The last depends on the others,
+  # which are libraries rather than drivers of their own.
   #
-  AUTOLOAD:=$(call AutoLoad,41,lantiq_gswip_common lantiq_gswip_xrx500,1)
+  AUTOLOAD:=$(call AutoLoad,41,lantiq_gswip_common lantiq_gswip_xrx500_rt lantiq_gswip_xrx500,1)
 endef
 
 define KernelPackage/dsa-lantiq-gswip-xrx500/description
