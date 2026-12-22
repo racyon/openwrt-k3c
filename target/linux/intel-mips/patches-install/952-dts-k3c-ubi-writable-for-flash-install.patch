@@ -1,0 +1,17 @@
+From: Phicomm K3C A1 port
+Subject: [INSTALL-ONLY] intel-mips: make the K3C ubi partition writable
+
+NOT in patches-6.18/ on purpose: the default (RAM-boot validation) image must
+keep the ubi partition read-only so auto-attach never touches the stock UBI.
+Copy this into patches-6.18/ ONLY to build the flash-install image, then
+remove it again. See INSTALL.md section 8 and RAMBOOT.md.
+
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
+@@ -209,5 +209,4 @@
+ 				label = "ubi";
+ 				reg = <0x1340000 0x6c00000>;
+-				/* Remove only together with a safe install procedure. */
+-				read-only;
++				/* Writable: flash-install image only (INSTALL.md 8). */
+ 			};
