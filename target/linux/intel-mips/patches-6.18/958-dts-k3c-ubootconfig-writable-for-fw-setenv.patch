@@ -1,0 +1,25 @@
+From: Phicomm K3C A1 port
+Subject: intel-mips: k3c: make ubootconfigA/B writable for fw_setenv
+
+The board ships uboot-envtools and a uci-defaults hook (98-k3c-fw-env)
+that writes /etc/fw_env.config so fw_printenv/fw_setenv manage the U-Boot
+environment (arming/committing the update_chk A/B one-shot trial). That
+needs the two redundant env partitions writable, but they were marked
+read-only, so fw_setenv failed with EACCES on /dev/mtd2. Drop read-only
+from ubootconfigA and ubootconfigB only; every other partition stays ro.
+
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts	2026-12-23 14:00:49.307977508 +0000
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts	2026-12-23 14:00:49.307977508 +0000
+@@ -185,12 +185,10 @@
+ 			partition@100000 {
+ 				label = "ubootconfigA";
+ 				reg = <0x100000 0x40000>;
+-				read-only;
+ 			};
+ 			partition@140000 {
+ 				label = "ubootconfigB";
+ 				reg = <0x140000 0x40000>;
+-				read-only;
+ 			};
+ 			partition@180000 {
+ 				label = "gphyfirmware";
