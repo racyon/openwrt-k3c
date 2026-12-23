@@ -1,0 +1,181 @@
+#!/bin/sh /etc/rc.common
+# Phicomm K3C Wi-Fi: wav500 FullMAC driver + hostapd, set up by /etc/config/wav500.
+
+USE_PROCD=1
+START=96
+STOP=9
+
+# Starts that did not live for two minutes. A driver crash panics the box, so
+# after two in a row Wi-Fi stays off instead of boot-looping.
+TRIES=/etc/wav500.tries
+RUN=/var/run/wav500
+# Set by a manual (overlay) install; images have the modules in /lib/modules.
+MODDIR=/usr/lib/wav500
+FWDIR=/lib/firmware/wav500
+
+log() { logger -t wav500 "$*"; }
+
+# Per-unit calibration is in the "calibration" partition: a tar.gz holding
+# wlanconfig.gz, which holds cal_wlan0.bin (5GHz) and cal_wlan1.bin (2.4GHz).
+extract_cal() {
+	local mtd tmp rc f src
+
+	[ -s $FWDIR/cal_wlan0.bin ] && [ -s $FWDIR/cal_wlan1.bin ] && return 0
+	mtd=$(find_mtd_part calibration)
+	[ -n "$mtd" ] || { log "no calibration partition"; return 1; }
+	tmp=$(mktemp -d /tmp/wav500-cal.XXXXXX) || return 1
+	tar -xzf "$mtd" -C "$tmp" 2>/dev/null
+	zcat "$tmp/wlanconfig.gz" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null
+	mkdir -p $FWDIR
+	rc=0
+	for f in cal_wlan0.bin cal_wlan1.bin; do
+		src=$(find "$tmp" -name $f | head -n 1)
+		[ -s "$src" ] && cp "$src" $FWDIR/$f || rc=1
+	done
+	rm -rf "$tmp"
+	[ $rc = 0 ] || log "calibration extraction failed"
+	return $rc
+}
+
+load_modules() {
+	[ -d /sys/module/wav500 ] && return 0
+	if [ -e $MODDIR/wav500.ko ]; then
+		[ -d /sys/module/compat ] || insmod $MODDIR/compat.ko || return 1
+		[ -d /sys/module/cfg80211 ] || insmod $MODDIR/cfg80211.ko || return 1
+		insmod $MODDIR/wav500.ko
+	else
+		modprobe wav500
+	fi
+}
+
+wait_if() {
+	local i=0
+
+	while [ ! -e /sys/class/net/$1 ] && [ $i -lt 20 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -e /sys/class/net/$1 ]
+}
+
+start_radio() {
+	local sec=$1 disabled ifname band channel width ssid key off mac conf ht center
+
+	config_get_bool disabled $sec disabled 0
+	[ $disabled = 1 ] && return
+	config_get ifname $sec ifname
+	config_get band $sec band
+	config_get channel $sec channel
+	config_get width $sec width 20
+	config_get ssid $sec ssid
+	config_get key $sec key
+
+	# never start an open network by accident
+	[ ${#key} -ge 8 ] || { log "$sec: key missing or shorter than 8 characters"; return; }
+
+	ht=
+	if [ "$band" = 5g ]; then
+		case $channel in
+		36|44|149|157) ht='[HT40+]' ;;
+		40|48|153|161) ht='[HT40-]' ;;
+		*) log "$sec: channel $channel not supported (no radar handling)"; return ;;
+		esac
+		[ "$width" = 20 ] && ht=
+	fi
+
+	wait_if $ifname || { log "$sec: $ifname did not appear"; return; }
+
+	# stock MAC layout: LAN = base, 5GHz = base+1, 2.4GHz = base+3
+	[ "$band" = 5g ] && off=1 || off=3
+	mac=$(macaddr_add "$(cat /sys/class/net/$bridge/address)" $off)
+	ip link set $ifname down
+	ip link set $ifname address "$mac"
+
+	conf=$RUN/$ifname.conf
+	(
+		umask 077
+		{
+			echo "interface=$ifname"
+			echo "driver=nl80211"
+			echo "bridge=$bridge"
+			echo "country_code=$country"
+			echo "ieee80211d=1"
+			echo "ssid=$ssid"
+			echo "channel=$channel"
+			echo "ieee80211n=1"
+			echo "wmm_enabled=1"
+			echo "wpa=2"
+			echo "wpa_key_mgmt=WPA-PSK"
+			echo "rsn_pairwise=CCMP"
+			echo "wpa_passphrase=$key"
+			if [ "$band" = 5g ]; then
+				echo "hw_mode=a"
+				if [ -n "$ht" ]; then
+					echo "ht_capab=$ht[SHORT-GI-20][SHORT-GI-40]"
+				else
+					echo "ht_capab=[SHORT-GI-20]"
+				fi
+				if [ "$width" = 80 ]; then
+					[ $channel -lt 100 ] && center=42 || center=155
+					echo "ieee80211ac=1"
+					echo "vht_capab=[SHORT-GI-80]"
+					echo "vht_oper_chwidth=1"
+					echo "vht_oper_centr_freq_seg0_idx=$center"
+				fi
+			else
+				echo "hw_mode=g"
+				echo "ht_capab=[SHORT-GI-20]"
+			fi
+		} > $conf
+	)
+
+	procd_open_instance "$ifname"
+	procd_set_param command /usr/sbin/hostapd "$conf"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+start_service() {
+	local enabled country bridge tries
+
+	. /lib/functions/system.sh
+	config_load wav500
+	config_get_bool enabled global enabled 0
+	[ $enabled = 1 ] || return 0
+	config_get country global country KR
+	config_get bridge global bridge br-lan
+
+	tries=$(cat $TRIES 2>/dev/null)
+	tries=${tries:-0}
+	if [ $tries -ge 2 ]; then
+		log "last $tries starts did not survive 2 minutes, not loading (rm $TRIES to retry)"
+		return 0
+	fi
+	echo $((tries + 1)) > $TRIES
+	sync
+
+	mkdir -p $RUN
+	extract_cal || return 1
+	load_modules || return 1
+	config_foreach start_radio radio
+
+	procd_open_instance guard
+	procd_set_param command /bin/sh -c "sleep 120; echo 0 > $TRIES"
+	procd_close_instance
+}
+
+stop_service() {
+	# a clean stop or shutdown is not a failed start
+	echo 0 > $TRIES
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger wav500
+}

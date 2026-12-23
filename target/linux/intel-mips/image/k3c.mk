@@ -12,8 +12,8 @@ define Device/phicomm_k3c-a1
   DEVICE_MODEL := K3C A1
   DEVICE_DTS := phicomm_k3c_a1
   DEVICE_PACKAGES := kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware \
-	kmod-iwlwav-driver kmod-leds-gpio \
-	wav500-firmware iw_wave hostapd_wave \
+	kmod-wav500 kmod-leds-gpio \
+	wav500-k3c \
 	kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat \
 	block-mount iw pciutils usbutils uboot-envtools \
 	tcpdump
