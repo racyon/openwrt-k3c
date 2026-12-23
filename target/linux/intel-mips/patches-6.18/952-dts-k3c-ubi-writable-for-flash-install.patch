@@ -1,0 +1,18 @@
+From: Phicomm K3C A1 port
+Subject: intel-mips: make the K3C ubi partition writable
+
+The installed firmware mounts a squashfs rootfs with a writable overlay in
+UBI, so the ubi partition must be writable. (During the earlier RAM-boot
+validation this was kept read-only, in patches-install/, so auto-attach could
+never touch the stock UBI; that phase is complete and the flashed image needs
+the overlay. See INSTALL.md.)
+
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
+@@ -209,5 +209,4 @@
+ 				label = "ubi";
+ 				reg = <0x1340000 0x6c00000>;
+-				/* Remove only together with a safe install procedure. */
+-				read-only;
++				/* Writable: flash-install image only (INSTALL.md 8). */
+ 			};
