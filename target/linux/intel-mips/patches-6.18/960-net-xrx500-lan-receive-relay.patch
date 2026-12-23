@@ -1,0 +1,330 @@
+From: k3c <k3c@local>
+Subject: [PATCH] net: xrx500: optional relay of LAN receive through the routing macro
+
+For upstream hardware offload LAN frames have to pass the routing engine. Add
+a relay, off by default and self-expiring: lan_relay=N seconds.
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -716,6 +716,10 @@
+ /*
+  * Terminate the switch's receive ring on the processor.
+  */
++/* The conduit of each macro, for the relay between them. */
++static struct xrx500_cbm *xrx500_cbm_conduit[ARRAY_SIZE(xrx500_cbm_macros)];
++static bool xrx500_cbm_relaying;
++
+ static bool own_rx = true;
+ module_param(own_rx, bool, 0444);
+ MODULE_PARM_DESC(own_rx, "terminate the switch receive ring on the CPU");
+@@ -1914,6 +1918,15 @@
+ 	sppid = frame[2] >> 4;
+ 	rx->sppid[sppid]++;
+ 
++	/* While the first macro's receive ring is relayed through the second
++	 * one, frames from the front ports arrive here with their own port
++	 * number. They belong to the first macro's conduit, whose tagger knows
++	 * the ports.
++	 */
++	if (READ_ONCE(xrx500_cbm_relaying) && sppid >= 2 && sppid <= 5 &&
++	    priv == xrx500_cbm_conduit[1] && xrx500_cbm_conduit[0])
++		ndev = xrx500_cbm_conduit[0]->ndev;
++
+ 	skb = napi_alloc_skb(&rx->napi, len);
+ 	if (!skb) {
+ 		rx->stats.drop_noskb++;
+@@ -2219,6 +2232,177 @@
+ 	ltq_dma_chan_off(priv->rx_chan);
+ }
+ 
++/* Relay of the first macro's receive ring into the second macro.
++ *
++ * The routing engine sits in the second macro, so upstream frames can only be
++ * forwarded by hardware if they pass through it. With the relay on, the second
++ * transmit controller copies the first macro's receive ring into that macro, and
++ * what the routing engine does not forward comes back on the second conduit.
++ *
++ * It is off unless asked for, and asking takes a number of seconds after which
++ * it turns itself off again: a mistake here cuts off the front ports.
++ */
++
++static void xrx500_cbm_relay_hw_off(struct xrx500_cbm *priv)
++{
++	ltq_dma_chan_off(priv->rx_chan);
++	ltq_dma_chan_off(priv->rx_relay);
++	ltq_dma_chan_p2p_off(priv->rx_relay);
++	WRITE_ONCE(xrx500_cbm_relaying, false);
++}
++
++static int xrx500_cbm_rx_start(struct xrx500_cbm *priv)
++{
++	int ret;
++
++	scoped_guard(mutex, &xrx500_cbm_lock)
++		ret = xrx500_cbm_rx_ring_alloc(priv);
++	if (ret)
++		return ret;
++
++	napi_enable(&priv->rx.napi);
++	WRITE_ONCE(priv->rx.active, true);
++
++	ret = xrx500_cbm_rx_take(priv);
++	if (ret) {
++		WRITE_ONCE(priv->rx.active, false);
++		xrx500_cbm_rx_release(priv);
++		napi_disable(&priv->rx.napi);
++		scoped_guard(mutex, &xrx500_cbm_lock)
++			xrx500_cbm_rx_ring_free(priv);
++		return ret;
++	}
++
++	/* Anything the engine completed before the poll existed. */
++	napi_schedule(&priv->rx.napi);
++
++	return 0;
++}
++
++static int xrx500_cbm_relay_on(struct xrx500_cbm *priv)
++{
++	struct xrx500_cbm_rx *rx = &priv->rx;
++	unsigned int i;
++	int ret;
++
++	ASSERT_RTNL();
++
++	if (xrx500_cbm_relaying)
++		return 0;
++	if (priv->rx_relay == CBM_RX_RELAY_NONE || !netif_running(priv->ndev) ||
++	    !READ_ONCE(rx->active))
++		return -ENETDOWN;
++
++	/* Stop consuming the ring, exactly as closing the device would. */
++	WRITE_ONCE(rx->active, false);
++	xrx500_cbm_rx_release(priv);
++	napi_disable(&rx->napi);
++	ltq_dma_chan_irq_disable(priv->rx_chan);
++
++	ret = ltq_dma_chan_reset(priv->rx_chan);
++	if (ret)
++		goto err;
++	ltq_dma_chan_desc_free(priv->rx_chan);
++
++	for (i = 0; i < rx->ring_len; i++)
++		xrx500_cbm_rxd_arm(&rx->ring[i], rx->buf[i].dma, rx->boff,
++				   rx->buf_len);
++
++	ret = ltq_dma_chan_desc_cfg(priv->rx_chan, rx->ring_pa, rx->ring_len);
++	if (ret)
++		goto err;
++	ret = ltq_dma_chan_p2p(priv->rx_relay, rx->ring_pa, rx->ring_len,
++			       rx->buf_len);
++	if (ret)
++		goto err;
++
++	WRITE_ONCE(xrx500_cbm_relaying, true);
++	ret = ltq_dma_chan_on(priv->rx_relay);
++	if (!ret)
++		ret = ltq_dma_chan_on(priv->rx_chan);
++	if (ret)
++		goto err;
++
++	return 0;
++
++err:
++	xrx500_cbm_relay_hw_off(priv);
++	scoped_guard(mutex, &xrx500_cbm_lock)
++		xrx500_cbm_rx_ring_free(priv);
++	if (xrx500_cbm_rx_start(priv))
++		netdev_err(priv->ndev, "receive path not restored\n");
++	return ret;
++}
++
++static void xrx500_cbm_relay_off(struct xrx500_cbm *priv)
++{
++	ASSERT_RTNL();
++
++	if (!xrx500_cbm_relaying)
++		return;
++
++	xrx500_cbm_relay_hw_off(priv);
++	scoped_guard(mutex, &xrx500_cbm_lock)
++		xrx500_cbm_rx_ring_free(priv);
++	if (netif_running(priv->ndev) && xrx500_cbm_rx_start(priv))
++		netdev_err(priv->ndev, "receive path not restored\n");
++}
++
++static void xrx500_cbm_relay_expire(struct work_struct *work)
++{
++	rtnl_lock();
++	if (xrx500_cbm_conduit[0]) {
++		xrx500_cbm_relay_off(xrx500_cbm_conduit[0]);
++		pr_info("xrx500-cbm: relay off\n");
++	}
++	rtnl_unlock();
++}
++
++static DECLARE_DELAYED_WORK(xrx500_cbm_relay_work, xrx500_cbm_relay_expire);
++
++/* lan_relay=N turns the relay on for N seconds, 0 turns it off now. */
++static int xrx500_cbm_relay_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int secs;
++	int ret;
++
++	ret = kstrtouint(val, 0, &secs);
++	if (ret)
++		return ret;
++	if (secs > 3600)
++		return -EINVAL;
++
++	cancel_delayed_work_sync(&xrx500_cbm_relay_work);
++
++	rtnl_lock();
++	if (!xrx500_cbm_conduit[0] || !xrx500_cbm_conduit[1]) {
++		ret = -ENODEV;
++	} else if (!secs) {
++		xrx500_cbm_relay_off(xrx500_cbm_conduit[0]);
++	} else {
++		/* Armed first, so that nothing below can leave the relay on. */
++		schedule_delayed_work(&xrx500_cbm_relay_work, secs * HZ);
++		ret = xrx500_cbm_relay_on(xrx500_cbm_conduit[0]);
++		if (!ret)
++			pr_info("xrx500-cbm: relay on for %u s\n", secs);
++	}
++	rtnl_unlock();
++
++	return ret;
++}
++
++static int xrx500_cbm_relay_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(xrx500_cbm_relaying));
++}
++
++static const struct kernel_param_ops xrx500_cbm_relay_ops = {
++	.set = xrx500_cbm_relay_set,
++	.get = xrx500_cbm_relay_get,
++};
++module_param_cb(lan_relay, &xrx500_cbm_relay_ops, NULL, 0600);
++MODULE_PARM_DESC(lan_relay, "seconds to relay LAN receive through the routing macro");
++
+ /* Network device */
+ 
+ static int xrx500_cbm_open(struct net_device *ndev)
+@@ -2278,6 +2462,15 @@
+ 	WRITE_ONCE(priv->closing, true);
+ 	timer_delete_sync(&priv->restart);
+ 
++	/* A relayed ring is not being consumed here: stop the two engines
++	 * walking it and give it back.
++	 */
++	if (xrx500_cbm_relaying && priv == xrx500_cbm_conduit[0]) {
++		xrx500_cbm_relay_hw_off(priv);
++		scoped_guard(mutex, &xrx500_cbm_lock)
++			xrx500_cbm_rx_ring_free(priv);
++	}
++
+ 	if (READ_ONCE(priv->rx.active)) {
+ 		/*
+ 		 * Order matters: stop new polls being scheduled, then stop
+@@ -3236,6 +3429,8 @@
+ 	eth_hw_addr_random(ndev);
+ 	netif_carrier_off(ndev);
+ 
++	xrx500_cbm_conduit[index] = priv;
++
+ 	ret = register_netdev(ndev);
+ 	if (ret) {
+ 		dev_err(dev, "register_netdev: %d\n", ret);
+@@ -3274,7 +3469,11 @@
+ 	list_del(&priv->node);
+ 	mutex_unlock(&xrx500_cbm_lock);
+ 
++	cancel_delayed_work_sync(&xrx500_cbm_relay_work);
+ 	unregister_netdev(priv->ndev);
++	for (i = 0; i < ARRAY_SIZE(xrx500_cbm_conduit); i++)
++		if (xrx500_cbm_conduit[i] == priv)
++			xrx500_cbm_conduit[i] = NULL;
+ 
+ 	/*
+ 	 * The completion callback is held by the receive controller's driver,
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1742,6 +1742,65 @@
+  * silicon requires DMA_CS to point at the channel before per-channel register
+  * writes take effect.
+  */
++static void dma_chan_p2p_bit(struct dmax_chan *pch, unsigned int buf_len)
++{
++	struct dma_ctrl *pctrl = dma_chan_get_controller(pch);
++	unsigned long flags;
++
++	pch->p2pcpy = !!buf_len;
++	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
++	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
++	ltq_dma_w32_mask(pctrl, DMA_CCTRL_P2PCPY,
++			 buf_len ? DMA_CCTRL_P2PCPY : 0, DMA_CCTRL);
++	if (buf_len)
++		ltq_dma_w32(pctrl, buf_len, DMA_CGBL);
++	ltq_dma_w32(pctrl, 0, DMA_CIE);
++	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
++}
++
++/**
++ * ltq_dma_chan_p2p() - make a transmit channel consume a receive ring
++ * @tx_chan:   channel that sends what the receive channel stores
++ * @desc_base: the receive channel's descriptor ring
++ * @desc_num:  number of descriptors in it
++ * @buf_len:   size of each buffer of the ring
++ *
++ * Peripheral-to-peripheral copy: both engines walk the same descriptors and no
++ * processor is involved. The channel is left off; turn it on before the
++ * receive channel.
++ */
++int ltq_dma_chan_p2p(u32 tx_chan, dma_addr_t desc_base, int desc_num,
++		     unsigned int buf_len)
++{
++	struct dmax_chan *pch = dma_chan_l2p(tx_chan);
++	int ret;
++
++	if (WARN_ON(!pch || !buf_len))
++		return -EINVAL;
++
++	ret = ltq_dma_chan_reset(tx_chan);
++	if (ret)
++		return ret;
++
++	ret = ltq_dma_chan_desc_cfg(tx_chan, desc_base, desc_num);
++	if (ret)
++		return ret;
++
++	dma_chan_p2p_bit(pch, buf_len);
++
++	return 0;
++}
++
++void ltq_dma_chan_p2p_off(u32 tx_chan)
++{
++	struct dmax_chan *pch = dma_chan_l2p(tx_chan);
++
++	if (WARN_ON(!pch))
++		return;
++
++	dma_chan_p2p_bit(pch, 0);
++}
++
+ int ltq_dma_chan_desc_cfg(u32 chan, dma_addr_t desc_base, int desc_num)
+ {
+ 	unsigned long flags;
+--- a/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
++++ b/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
+@@ -291,6 +291,9 @@
+ int ltq_dma_chan_reset(u32 chan);
+ int ltq_dma_chan_desc_alloc(u32 chan, u32 desc_num);
+ int ltq_dma_chan_desc_free(u32 chan);
++int ltq_dma_chan_p2p(u32 tx_chan, dma_addr_t desc_base, int desc_num,
++		     unsigned int buf_len);
++void ltq_dma_chan_p2p_off(u32 tx_chan);
+ int ltq_dma_chan_irq_enable(u32 chan);
+ int ltq_dma_chan_irq_disable(u32 chan);
+ int ltq_dma_chan_pseudo_irq_handler_callback_cfg(u32 chan,
