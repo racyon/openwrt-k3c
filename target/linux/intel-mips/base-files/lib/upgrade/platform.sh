@@ -70,10 +70,12 @@ platform_ubi_is_foreign() {
 # The K3C keeps both firmware banks and the boot core as volumes of one UBI.
 # The generic NAND code formats that UBI when it cannot attach it, so go no
 # further unless it is attached already and holds everything expected.
-# The name in the uImage header of one of the two kernel volumes.
-platform_k3c_kernel_name() {
+# Whether the uImage header of one of the two kernel volumes names OpenWrt.
+# This also runs from the upgrade ramfs, which only has the commands stage2
+# copies there: tr and head are not among them.
+platform_k3c_is_openwrt() {
 	dd if="/dev/$(nand_find_volume $1 $2)" bs=1 skip=32 count=32 2>/dev/null |
-		tr -d '\000'
+		grep -q OpenWrt
 }
 
 platform_k3c_check() {
@@ -89,10 +91,10 @@ platform_k3c_check() {
 
 	# The kernel command line does not say which bank booted, so go by what
 	# the banks hold: this is for OpenWrt in A with the vendor firmware in B.
-	case "$(platform_k3c_kernel_name $ubidev kernelA)|$(platform_k3c_kernel_name $ubidev kernelB)" in
-	*OpenWrt*\|*OpenWrt*) ;;
-	*OpenWrt*\|*) return 0 ;;
-	esac
+	if platform_k3c_is_openwrt $ubidev kernelA &&
+	   ! platform_k3c_is_openwrt $ubidev kernelB; then
+		return 0
+	fi
 	echo "K3C: expected OpenWrt in bank A only, not touching the flash."
 	return 1
 }
