@@ -67,10 +67,42 @@ platform_ubi_is_foreign() {
 	[ "$found" = 1 ]
 }
 
+# The K3C keeps both firmware banks and the boot core as volumes of one UBI.
+# The generic NAND code formats that UBI when it cannot attach it, so go no
+# further unless it is attached already and holds everything expected.
+# The name in the uImage header of one of the two kernel volumes.
+platform_k3c_kernel_name() {
+	dd if="/dev/$(nand_find_volume $1 $2)" bs=1 skip=32 count=32 2>/dev/null |
+		tr -d '\000'
+}
+
+platform_k3c_check() {
+	local ubidev vol
+
+	ubidev="$(nand_find_ubi ubi)"
+	for vol in kernelA rootfs kernelB rootfsB bootcoreA bootcoreB; do
+		[ -n "$ubidev" ] && [ -n "$(nand_find_volume $ubidev $vol)" ] &&
+			continue
+		echo "K3C: UBI volume $vol not found, not touching the flash."
+		return 1
+	done
+
+	# The kernel command line does not say which bank booted, so go by what
+	# the banks hold: this is for OpenWrt in A with the vendor firmware in B.
+	case "$(platform_k3c_kernel_name $ubidev kernelA)|$(platform_k3c_kernel_name $ubidev kernelB)" in
+	*OpenWrt*\|*OpenWrt*) ;;
+	*OpenWrt*\|*) return 0 ;;
+	esac
+	echo "K3C: expected OpenWrt in bank A only, not touching the flash."
+	return 1
+}
+
 platform_check_image() {
 	if [ "$(board_name)" = "phicomm,k3c-a1" ]; then
-		echo "sysupgrade is not supported on this board yet."
-		return 1
+		platform_k3c_check || return 1
+		echo "K3C: the new image boots once. If it works, keep it with"
+		echo "     fw_setenv update_chk 0"
+		echo "     otherwise the next boot is the vendor firmware in bank B."
 	fi
 	nand_do_platform_check "$(board_name)" "$1"
 }
@@ -198,11 +230,19 @@ platform_do_upgrade() {
 		nand_do_upgrade_success
 		;;
 	phicomm,k3c-a1)
-		# Disabled until a safe procedure exists: the generic NAND code
-		# reformats system_sw when it cannot attach it and removes kernelA
-		# before writing, and the boot loader needs bootcore from there.
-		echo "sysupgrade is not supported on this board yet."
-		exit 1
+		# Bank A has no automatic fallback once committed. Arm a one-shot
+		# trial before the first write: the boot loader then records bank B
+		# for the following boot before it tries the new image, which also
+		# covers an interrupted write.
+		CI_KERNPART=kernelA
+		CI_ROOTPART=rootfs
+		CI_UBIPART=ubi
+		if platform_k3c_check && fw_setenv update_chk 3 &&
+		   [ "$(fw_printenv -n update_chk)" = 3 ]; then
+			nand_do_upgrade "$1"
+		fi
+		echo "K3C: could not arm the trial boot, flash not written."
+		nand_do_upgrade_failed
 		;;
 	*)
 		echo "sysupgrade is not supported on this board."

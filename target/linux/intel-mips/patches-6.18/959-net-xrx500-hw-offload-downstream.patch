@@ -1,0 +1,252 @@
+From: k3c <k3c@local>
+Subject: [PATCH] net: xrx500: make hardware flowtable offload forward downstream
+
+First run on hardware showed five things between a routing-engine hit and the
+frame reaching a LAN station: the queue-index table only named a queue for one
+of 1024 slots per endpoint, the routing macro sent forwarded frames to the
+processor, its virtual ports were disabled as unused, the LAN macro filtered
+frames with no destination map, and the flowtable MAC rewrite was parsed in a
+way that only works on little endian. Also arm the routing engine only while a
+flowtable is bound.
+
+Downstream only: LAN ingress does not traverse the routing engine yet.
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1074,14 +1074,17 @@
+ 
+ static void xrx500_cbm_qidt_set(struct xrx500_cbm *priv, u32 ep, u8 qid)
+ {
+-	u32 idx = ((ep << 4) & 0xF0) >> 2;
+-	u32 shift = (((ep << 4) & 0xF0) % 4) << 3;
+-	u32 mask = 0xFFU << shift;
+-	u32 val;
+-
+-	val = cbm_r32(priv->qidt, idx * 4);
+-	val = (val & ~mask) | ((u32)qid << shift);
+-	cbm_w32(priv->qidt, idx * 4, val);
++	u32 val = qid * 0x01010101U;
++	u32 sel, cls;
++
++	/* The index is more than the endpoint: the six bits above it carry the
++	 * flags a descriptor arrives with and the four below it its class. A
++	 * frame the routing engine forwarded does not arrive with all of them
++	 * clear, so every slot of the endpoint has to name the queue.
++	 */
++	for (sel = 0; sel < 64; sel++)
++		for (cls = 0; cls < 16; cls += 4)
++			cbm_w32(priv->qidt, (sel << 8 | ep << 4) + cls, val);
+ 	wmb(); /* the table must be live before the first enqueue */
+ }
+ 
+@@ -2486,16 +2489,32 @@
+ 
+ static void xrx500_cbm_mangle_eth(const struct flow_action_entry *act, void *eth)
+ {
+-	void *dest = eth + act->mangle.offset;
+-	const void *src = &act->mangle.val;
++	u32 val = act->mangle.val;
++	u16 half;
+ 
+ 	if (act->mangle.offset > 8)
+ 		return;
+-	if (act->mangle.mask == 0xffff) {
+-		src += 2;
+-		dest += 2;
++
++	/* The flowtable builds the two halves of the middle word as numbers
++	 * (val16 << 16 for the source address, val16 for the destination one),
++	 * not as bytes. Which half of the frame each belongs to therefore
++	 * follows from the mask, not from where it lands in memory: going by
++	 * memory position only works on little endian and leaves bytes 4 to 7
++	 * of the header zero here.
++	 */
++	switch (act->mangle.mask) {
++	case (u32)~0xffff0000:		/* h_source[0..1] */
++		half = val >> 16;
++		memcpy(eth + 6, &half, sizeof(half));
++		break;
++	case (u32)~0x0000ffff:		/* h_dest[4..5] */
++		half = val;
++		memcpy(eth + 4, &half, sizeof(half));
++		break;
++	case 0:
++		memcpy(eth + act->mangle.offset, &val, sizeof(val));
++		break;
+ 	}
+-	memcpy(dest, src, act->mangle.mask ? 2 : 4);
+ }
+ 
+ static int xrx500_cbm_dsa_port(struct net_device *dev)
+@@ -2747,6 +2766,30 @@
+ 	return err;
+ }
+ 
++static unsigned int xrx500_cbm_rt_users;
++
++static void xrx500_cbm_rt_get(void)
++{
++	int err;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	if (!xrx500_cbm_rt_users++ && xrx500_cbm_rt_ops) {
++		err = xrx500_cbm_rt_ops->enable(xrx500_cbm_rt_ctx, true);
++		if (err)
++			pr_warn("xrx500-cbm: routing engine not enabled: %d\n",
++				err);
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++}
++
++static void xrx500_cbm_rt_put(void)
++{
++	mutex_lock(&xrx500_cbm_rt_lock);
++	if (!--xrx500_cbm_rt_users && xrx500_cbm_rt_ops)
++		xrx500_cbm_rt_ops->enable(xrx500_cbm_rt_ctx, false);
++	mutex_unlock(&xrx500_cbm_rt_lock);
++}
++
+ static int xrx500_cbm_setup_tc_block(struct net_device *dev,
+ 				     struct flow_block_offload *f)
+ {
+@@ -2769,6 +2812,7 @@
+ 		flow_block_cb_incref(block_cb);
+ 		flow_block_cb_add(block_cb, f);
+ 		list_add_tail(&block_cb->driver_list, &block_cb_list);
++		xrx500_cbm_rt_get();
+ 		return 0;
+ 	case FLOW_BLOCK_UNBIND:
+ 		block_cb = flow_block_cb_lookup(f->block, cb, dev);
+@@ -2777,6 +2821,7 @@
+ 		if (!flow_block_cb_decref(block_cb)) {
+ 			flow_block_cb_remove(block_cb, f);
+ 			list_del(&block_cb->driver_list);
++			xrx500_cbm_rt_put();
+ 		}
+ 		return 0;
+ 	default:
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -264,6 +264,12 @@
+ #define GSWIP_XRX500_PMAC_EG_PORTS_CPU		1
+ #define GSWIP_XRX500_PMAC_EG_PORTS_ALL		16
+ 
++/* The front LAN ports are 2 to 5 on the first macro. The routing macro uses the
++ * same numbers as virtual ports standing for them.
++ */
++#define GSWIP_XRX500_FRONT_PORTS		GENMASK(5, 2)
++#define GSWIP_XRX500_PMAC_EG_RELAY_CHAN		5
++
+ /* Number of rows the classification engine's flow table keeps as its common
+  * region, the head of the table that is not handed out per sub-interface
+  * and where the rules this driver addresses by port number sit. The
+@@ -777,9 +783,14 @@
+  * one. It has to name the port the channel serves, and it can: the network
+  * device selects its transmit channel by switch port number, so channel and
+  * destination port are the same number on both macros.
++ *
++ * The front-port channels of the first macro use the default map for every
++ * frame. Frames the routing engine of the other macro forwarded arrive on the
++ * same channels with a header that enables no map, and are filtered without it.
+  */
+ static int gswip_xrx500_pmac_ingress(struct gswip_priv *priv)
+ {
++	const struct gswip_xrx500_model *model = gswip_xrx500_model(priv);
+ 	unsigned int chan;
+ 	int err;
+ 
+@@ -794,6 +805,9 @@
+ 			 GSWIP_XRX500_PMAC_IG_CLASS_ENA |
+ 			 GSWIP_XRX500_PMAC_IG_CLASS_DEFAULT |
+ 			 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
++		if (!model->routing && (BIT(chan) & GSWIP_XRX500_FRONT_PORTS))
++			val[4] |= GSWIP_XRX500_PMAC_IG_PMAP_ENA |
++				  GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT;
+ 
+ 		err = gswip_xrx500_pmac_write(priv,
+ 					      GSWIP_XRX500_PMAC_TABLE_INGRESS,
+@@ -825,6 +839,13 @@
+ 				u16 addr = port | tc << 4 | flow << 8;
+ 
+ 				val[2] = GSWIP_XRX500_PMAC_EG_PMAC_ENA;
++				/* A frame the routing engine forwards to one
++				 * of these ports has to reach the queue
++				 * manager's forwarding path, not the processor.
++				 */
++				if (model->routing &&
++				    (BIT(port) & GSWIP_XRX500_FRONT_PORTS))
++					val[1] = GSWIP_XRX500_PMAC_EG_RELAY_CHAN;
+ 
+ 				err = gswip_xrx500_pmac_write(priv,
+ 							      GSWIP_XRX500_PMAC_TABLE_EGRESS,
+@@ -1311,6 +1332,10 @@
+ 	.enable_all_ports = true,
+ 	.routing = true,
+ 	.hw_info = {
++		/* The routing engine forwards into these although no socket
++		 * is attached, so the core must not switch them off as unused.
++		 */
++		.keep_enabled_ports = GSWIP_XRX500_FRONT_PORTS,
+ 		.max_ports = GSWIP_XRX500_R_MAX_PORTS,
+ 		.allowed_cpu_ports = BIT(0),
+ 		.mii_cfg = { [0 ... GSWIP_MAX_PORTS - 1] = -1 },
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -973,10 +973,16 @@
+ 	return gswip_xrx500_rt_session_stats(ctx, handle, packets, hit);
+ }
+ 
++static int rt_cbm_enable(void *ctx, bool on)
++{
++	return rt_enable_set(ctx, on);
++}
++
+ static const struct gswip_xrx500_rt_ops rt_cbm_ops = {
+ 	.session_add = rt_cbm_add,
+ 	.session_del = rt_cbm_del,
+ 	.session_stats = rt_cbm_stats,
++	.enable = rt_cbm_enable,
+ };
+ 
+ struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -605,6 +605,9 @@
+ {
+ 	struct gswip_priv *priv = ds->priv;
+ 
++	if (priv->hw_info->keep_enabled_ports & BIT(port))
++		return;
++
+ 	regmap_clear_bits(priv->gswip, GSWIP_FDMA_PCTRLp(port),
+ 			  GSWIP_FDMA_PCTRL_EN);
+ 	regmap_clear_bits(priv->gswip, GSWIP_SDMA_PCTRLp(port),
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -317,6 +317,8 @@
+ struct gswip_hw_info {
+ 	int max_ports;
+ 	unsigned int allowed_cpu_ports;
++	/* Ports the hardware uses internally; port_disable leaves them on. */
++	unsigned int keep_enabled_ports;
+ 	s16 mii_cfg[GSWIP_MAX_PORTS];
+ 	s16 mii_pcdu[GSWIP_MAX_PORTS];
+ 	/* NULL selects the GSWIP-2.x layout */
+--- a/include/linux/gswip_xrx500_rt.h
++++ b/include/linux/gswip_xrx500_rt.h
+@@ -42,6 +42,7 @@
+  * @session_add: install a session, return a handle (>= 0) or a negative errno
+  * @session_del: remove a session by its handle
+  * @session_stats: read a session packet count and hit flag
++ * @enable: arm or disarm the routing engine
+  *
+  * @ctx is the module's own state, passed back on every call.
+  */
+@@ -50,6 +51,7 @@
+ 	int (*session_del)(void *ctx, unsigned int handle);
+ 	int (*session_stats)(void *ctx, unsigned int handle,
+ 			     u64 *packets, bool *hit);
++	int (*enable)(void *ctx, bool on);
+ };
+ 
+ #if IS_ENABLED(CONFIG_INTEL_XRX500_CBM_CONDUIT)
