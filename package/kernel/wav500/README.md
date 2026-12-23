@@ -15,3 +15,13 @@ Set up on the router:
     uci set wav500.radio2g.key=<8+ characters>
     uci commit wav500
     /etc/init.d/wav500 restart
+
+## Known issues (under test, not being fixed for now)
+
+- 2.4GHz latency jitter (avg 128ms, max 572ms, no loss); cause unknown
+- 5GHz uplink well below downlink (188 vs 392 Mbps, single run)
+- a few tx_dropped on both interfaces
+- station dump has no signal or bitrate
+- no DFS channels
+- after a firmware fault the router has to be rebooted
+- long-run stability not tested
