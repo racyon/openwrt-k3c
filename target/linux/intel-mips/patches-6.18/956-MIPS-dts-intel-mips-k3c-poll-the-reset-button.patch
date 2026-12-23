@@ -1,0 +1,22 @@
+Subject: MIPS: dts: intel-mips: k3c: poll the reset button and fix its polarity
+
+The reset GPIO (gpio0 line 0) has no IRQ on this SoC, so use gpio-keys-polled.
+The vendor device tree marks the line active-low (rest high, pressed low),
+confirmed on hardware; the earlier active-high flag inverted the key.
+
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
+@@ -84,10 +84,11 @@
+ 	};
+ 
+ 	keys {
+-		compatible = "gpio-keys";
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
+ 
+ 		reset {
+ 			label = "reset";
+ 			/* polarity from the vendor tree, verify on hardware */
+-			gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
++			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+ 			linux,code = <KEY_RESTART>;

@@ -1,0 +1,30 @@
+Subject: MIPS: dts: intel-mips: k3c: number the LAN ports as the case does
+
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts	2026-12-23 11:35:51.638189968 +0000
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts	2026-12-23 11:35:51.650190288 +0000
+@@ -301,21 +301,22 @@
+ 			phy-mode = "internal";
+ 			phy-handle = <&gphy_lan4>;
+ 		};
++		/* Jack numbers as printed on the case, checked by moving a cable. */
+ 		port@3 {
+ 			reg = <3>;
+-			label = "lan3";
++			label = "lan2";
+ 			phy-mode = "internal";
+ 			phy-handle = <&gphy_lan3>;
+ 		};
+ 		port@4 {
+ 			reg = <4>;
+-			label = "lan2";
++			label = "lan1";
+ 			phy-mode = "internal";
+ 			phy-handle = <&gphy_lan2>;
+ 		};
+ 		port@5 {
+ 			reg = <5>;
+-			label = "lan1";
++			label = "lan3";
+ 			phy-mode = "internal";
+ 			phy-handle = <&gphy_lan1>;
+ 		};
