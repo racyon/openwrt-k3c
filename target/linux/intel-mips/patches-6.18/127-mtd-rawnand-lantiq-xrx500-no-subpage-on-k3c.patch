@@ -1,0 +1,20 @@
+Subject: mtd: rawnand: lantiq-xrx500: disable sub-pages on the Phicomm K3C
+
+--- a/drivers/mtd/nand/raw/lantiq-xrx500-nand.c	2026-12-23 11:00:40.938087623 +0000
++++ b/drivers/mtd/nand/raw/lantiq-xrx500-nand.c	2026-12-23 11:00:40.946087830 +0000
+@@ -238,6 +238,15 @@
+ 	if (!mtd->ooblayout)
+ 		mtd_set_ooblayout(mtd, nand_get_large_page_ooblayout());
+ 
++	/*
++	 * The Phicomm K3C stock UBI keeps its VID header at 2048, the page
++	 * boundary. Software BCH would otherwise enable 512-byte sub-pages,
++	 * move the expected VID header to 512 and make the stock UBI (and
++	 * the stock fallback bank in it) unattachable.
++	 */
++	if (of_machine_is_compatible("phicomm,k3c-a1"))
++		chip->options |= NAND_NO_SUBPAGE_WRITE;
++
+ 	return 0;
+ }
+ 
