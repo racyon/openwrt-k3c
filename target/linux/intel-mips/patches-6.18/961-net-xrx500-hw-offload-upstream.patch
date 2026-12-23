@@ -1,0 +1,389 @@
+From: k3c <k3c@local>
+Subject: [PATCH] net: xrx500: hardware offload for the upload direction
+
+Relay the LAN receive ring through the routing macro while flow offload is in
+use, let that macro accept frames on the front port numbers, and arm routing
+rules for them in a forwarding domain nothing learns into.
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -719,6 +719,8 @@
+ /* The conduit of each macro, for the relay between them. */
+ static struct xrx500_cbm *xrx500_cbm_conduit[ARRAY_SIZE(xrx500_cbm_macros)];
+ static bool xrx500_cbm_relaying;
++static void xrx500_cbm_relay_kick(void);
++static void xrx500_cbm_relay_cancel(void);
+ 
+ static bool own_rx = true;
+ module_param(own_rx, bool, 0444);
+@@ -2239,10 +2241,11 @@
+  * transmit controller copies the first macro's receive ring into that macro, and
+  * what the routing engine does not forward comes back on the second conduit.
+  *
+- * It is off unless asked for, and asking takes a number of seconds after which
+- * it turns itself off again: a mistake here cuts off the front ports.
++ * It follows the routing engine: on while hardware flow offload is in use and
++ * both conduits are up, off otherwise.
+  */
+ 
++
+ static void xrx500_cbm_relay_hw_off(struct xrx500_cbm *priv)
+ {
+ 	ltq_dma_chan_off(priv->rx_chan);
+@@ -2348,61 +2351,6 @@
+ 		netdev_err(priv->ndev, "receive path not restored\n");
+ }
+ 
+-static void xrx500_cbm_relay_expire(struct work_struct *work)
+-{
+-	rtnl_lock();
+-	if (xrx500_cbm_conduit[0]) {
+-		xrx500_cbm_relay_off(xrx500_cbm_conduit[0]);
+-		pr_info("xrx500-cbm: relay off\n");
+-	}
+-	rtnl_unlock();
+-}
+-
+-static DECLARE_DELAYED_WORK(xrx500_cbm_relay_work, xrx500_cbm_relay_expire);
+-
+-/* lan_relay=N turns the relay on for N seconds, 0 turns it off now. */
+-static int xrx500_cbm_relay_set(const char *val, const struct kernel_param *kp)
+-{
+-	unsigned int secs;
+-	int ret;
+-
+-	ret = kstrtouint(val, 0, &secs);
+-	if (ret)
+-		return ret;
+-	if (secs > 3600)
+-		return -EINVAL;
+-
+-	cancel_delayed_work_sync(&xrx500_cbm_relay_work);
+-
+-	rtnl_lock();
+-	if (!xrx500_cbm_conduit[0] || !xrx500_cbm_conduit[1]) {
+-		ret = -ENODEV;
+-	} else if (!secs) {
+-		xrx500_cbm_relay_off(xrx500_cbm_conduit[0]);
+-	} else {
+-		/* Armed first, so that nothing below can leave the relay on. */
+-		schedule_delayed_work(&xrx500_cbm_relay_work, secs * HZ);
+-		ret = xrx500_cbm_relay_on(xrx500_cbm_conduit[0]);
+-		if (!ret)
+-			pr_info("xrx500-cbm: relay on for %u s\n", secs);
+-	}
+-	rtnl_unlock();
+-
+-	return ret;
+-}
+-
+-static int xrx500_cbm_relay_get(char *buf, const struct kernel_param *kp)
+-{
+-	return sysfs_emit(buf, "%d\n", READ_ONCE(xrx500_cbm_relaying));
+-}
+-
+-static const struct kernel_param_ops xrx500_cbm_relay_ops = {
+-	.set = xrx500_cbm_relay_set,
+-	.get = xrx500_cbm_relay_get,
+-};
+-module_param_cb(lan_relay, &xrx500_cbm_relay_ops, NULL, 0600);
+-MODULE_PARM_DESC(lan_relay, "seconds to relay LAN receive through the routing macro");
+-
+ /* Network device */
+ 
+ static int xrx500_cbm_open(struct net_device *ndev)
+@@ -2441,6 +2389,7 @@
+ 	 * negotiation and is up whenever the datapath is.
+ 	 */
+ 	netif_carrier_on(ndev);
++	xrx500_cbm_relay_kick();
+ 	return 0;
+ }
+ 
+@@ -2462,6 +2411,12 @@
+ 	WRITE_ONCE(priv->closing, true);
+ 	timer_delete_sync(&priv->restart);
+ 
++	/* Relayed frames come back on the second conduit, so the relay cannot
++	 * outlive it.
++	 */
++	if (priv == xrx500_cbm_conduit[1] && xrx500_cbm_conduit[0])
++		xrx500_cbm_relay_off(xrx500_cbm_conduit[0]);
++
+ 	/* A relayed ring is not being consumed here: stop the two engines
+ 	 * walking it and give it back.
+ 	 */
+@@ -2972,6 +2927,7 @@
+ 			pr_warn("xrx500-cbm: routing engine not enabled: %d\n",
+ 				err);
+ 	}
++	xrx500_cbm_relay_kick();
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+ }
+ 
+@@ -2980,9 +2936,87 @@
+ 	mutex_lock(&xrx500_cbm_rt_lock);
+ 	if (!--xrx500_cbm_rt_users && xrx500_cbm_rt_ops)
+ 		xrx500_cbm_rt_ops->enable(xrx500_cbm_rt_ctx, false);
++	xrx500_cbm_relay_kick();
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+ }
+ 
++/* Upload offload can be turned off by itself, leaving the download direction. */
++static bool upload_offload = true;
++
++/* Bring the relay in line with what is wanted now. A work item, because the
++ * flow block callbacks do not say whether they hold the RTNL lock, and delayed
++ * so that a firewall reload, which unbinds and binds again, changes nothing.
++ */
++static void xrx500_cbm_relay_sync(struct work_struct *work)
++{
++	struct xrx500_cbm *lan, *wan;
++	bool want;
++
++	rtnl_lock();
++	lan = xrx500_cbm_conduit[0];
++	wan = xrx500_cbm_conduit[1];
++	if (lan && wan) {
++		mutex_lock(&xrx500_cbm_rt_lock);
++		want = READ_ONCE(upload_offload) && xrx500_cbm_rt_users &&
++		       xrx500_cbm_rt_ops;
++		mutex_unlock(&xrx500_cbm_rt_lock);
++		want = want && netif_running(lan->ndev) &&
++		       netif_running(wan->ndev);
++
++		if (!want) {
++			if (xrx500_cbm_relaying)
++				netdev_info(lan->ndev, "receive no longer relayed\n");
++			xrx500_cbm_relay_off(lan);
++		} else if (!xrx500_cbm_relaying) {
++			if (xrx500_cbm_relay_on(lan))
++				netdev_warn(lan->ndev, "upload offload not available\n");
++			else
++				netdev_info(lan->ndev, "receive relayed through the routing macro\n");
++		}
++	}
++	rtnl_unlock();
++}
++
++static DECLARE_DELAYED_WORK(xrx500_cbm_relay_work, xrx500_cbm_relay_sync);
++
++static void xrx500_cbm_relay_kick(void)
++{
++	mod_delayed_work(system_wq, &xrx500_cbm_relay_work, HZ / 2);
++}
++
++static void xrx500_cbm_relay_cancel(void)
++{
++	cancel_delayed_work_sync(&xrx500_cbm_relay_work);
++}
++
++static int xrx500_cbm_upload_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (!ret)
++		xrx500_cbm_relay_kick();
++
++	return ret;
++}
++
++static const struct kernel_param_ops xrx500_cbm_upload_ops = {
++	.set = xrx500_cbm_upload_set,
++	.get = param_get_bool,
++};
++module_param_cb(upload_offload, &xrx500_cbm_upload_ops, &upload_offload, 0644);
++MODULE_PARM_DESC(upload_offload, "offload LAN to WAN flows in hardware too");
++
++static int xrx500_cbm_relay_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(xrx500_cbm_relaying));
++}
++
++static const struct kernel_param_ops xrx500_cbm_relay_ops = {
++	.get = xrx500_cbm_relay_get,
++};
++module_param_cb(lan_relay, &xrx500_cbm_relay_ops, NULL, 0444);
++MODULE_PARM_DESC(lan_relay, "whether LAN receive runs through the routing macro");
++
+ static int xrx500_cbm_setup_tc_block(struct net_device *dev,
+ 				     struct flow_block_offload *f)
+ {
+@@ -3469,11 +3503,13 @@
+ 	list_del(&priv->node);
+ 	mutex_unlock(&xrx500_cbm_lock);
+ 
+-	cancel_delayed_work_sync(&xrx500_cbm_relay_work);
+ 	unregister_netdev(priv->ndev);
++	rtnl_lock();
+ 	for (i = 0; i < ARRAY_SIZE(xrx500_cbm_conduit); i++)
+ 		if (xrx500_cbm_conduit[i] == priv)
+ 			xrx500_cbm_conduit[i] = NULL;
++	rtnl_unlock();
++	xrx500_cbm_relay_cancel();
+ 
+ 	/*
+ 	 * The completion callback is held by the receive controller's driver,
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -805,6 +805,12 @@
+ 			 GSWIP_XRX500_PMAC_IG_CLASS_ENA |
+ 			 GSWIP_XRX500_PMAC_IG_CLASS_DEFAULT |
+ 			 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
++		/* On the routing macro channel 0 carries the other macro's
++		 * relayed receive ring, whose frames name their port in their
++		 * header. The processor's own frames name port 0 there.
++		 */
++		if (model->routing && chan == 0)
++			val[4] &= ~GSWIP_XRX500_PMAC_IG_SPID_DEFAULT;
+ 		if (!model->routing && (BIT(chan) & GSWIP_XRX500_FRONT_PORTS))
+ 			val[4] |= GSWIP_XRX500_PMAC_IG_PMAP_ENA |
+ 				  GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT;
+@@ -970,6 +976,26 @@
+ 		}
+ 	}
+ 
++	/* The other macro's front ports are reached from this one through the
++	 * queue manager, and while that macro's receive ring is relayed here
++	 * their frames come in on the ports of the same numbers. Those ports
++	 * therefore fetch frames too, and never learn: an entry would take a
++	 * frame away from the processor.
++	 */
++	if (model->routing) {
++		unsigned int port;
++
++		for (port = 0; port < priv->hw_info->max_ports; port++) {
++			if (!(BIT(port) & GSWIP_XRX500_FRONT_PORTS))
++				continue;
++
++			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
++					GSWIP_PCE_PCTRL_3_LNDIS);
++			regmap_set_bits(priv->gswip, GSWIP_SDMA_PCTRLp(port),
++					GSWIP_SDMA_PCTRL_EN);
++		}
++	}
++
+ 	/* The reset at the start of setup() emptied the routing tables. */
+ 	gswip_xrx500_rt_reset(container_of(priv, struct gswip_xrx500, priv)->rt);
+ 
+@@ -1118,15 +1144,14 @@
+ 						    priv)->rt, fid);
+ }
+ 
+-/* A rule for frames from the external port that also looks the frame up in the
++/* A rule for frames from one port that also looks the frame up in the
+  * routing-session table.
+  */
+ static int gswip_xrx500_rt_rule_write(struct gswip_priv *priv,
+ 				      unsigned int slot,
+ 				      const struct gswip_xrx500_rt_rule *rule)
+ {
+-	return gswip_xrx500_flow_rule_write(priv, slot,
+-					    GSWIP_XRX500_R_EXT_PORT, rule->fid,
++	return gswip_xrx500_flow_rule_write(priv, slot, rule->port, rule->fid,
+ 					    rule);
+ }
+ 
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -113,6 +113,17 @@
+ #define RT_RULE_SLOT_TCP		1
+ #define RT_RULE_SLOT_UDP		2
+ 
++/* Frames from the front ports arrive here only while the other macro's receive
++ * ring is relayed into this one. Their rules take free slots above the ones
++ * named after ports, two per port, and classify into domain 0, which nothing
++ * learns into: a frame the engine does not route goes to the processor, never
++ * straight to a station learned on the external port.
++ */
++#define RT_PORT_EXT			15
++#define RT_PORT_FRONT_FIRST		2
++#define RT_PORT_FRONT_LAST		5
++#define RT_RULE_SLOT_FRONT		32
++
+ struct rt_row {
+ 	u16 key[RT_KEYS];
+ 	u16 val[RT_VALS];
+@@ -687,26 +698,51 @@
+ 	return 0;
+ }
+ 
++/* The TCP and the UDP rule of one port, in two adjacent slots. */
++static int rt_rule_pair_write(struct gswip_xrx500_rt *rt, unsigned int slot,
++			      struct gswip_xrx500_rt_rule *rule)
++{
++	int err, err2;
++
++	rule->flags = RT_FLAGS_ROW_TCP;
++	rule->ext_id = RT_EXT_ID_TCP;
++	err = rt->rule_write(rt->priv, slot, rule);
++	if (err && rule->valid)
++		return err;
++
++	rule->flags = RT_FLAGS_ROW_UDP;
++	rule->ext_id = RT_EXT_ID_UDP;
++	err2 = rt->rule_write(rt->priv, slot + 1, rule);
++
++	return err ?: err2;
++}
++
+ static int rt_rules_write(struct gswip_xrx500_rt *rt, bool valid)
+ {
+ 	struct gswip_xrx500_rt_rule rule = {
++		.port = RT_PORT_EXT,
+ 		.fid = rt->fid,
+ 		.path = rt->path,
+ 		.valid = valid,
+ 	};
+-	int err, err2;
++	unsigned int port, slot = RT_RULE_SLOT_FRONT;
++	int err, ret;
+ 
+-	rule.flags = RT_FLAGS_ROW_TCP;
+-	rule.ext_id = RT_EXT_ID_TCP;
+-	err = rt->rule_write(rt->priv, RT_RULE_SLOT_TCP, &rule);
+-	if (err && valid)
+-		return err;
++	ret = rt_rule_pair_write(rt, RT_RULE_SLOT_TCP, &rule);
++	if (ret && valid)
++		return ret;
+ 
+-	rule.flags = RT_FLAGS_ROW_UDP;
+-	rule.ext_id = RT_EXT_ID_UDP;
+-	err2 = rt->rule_write(rt->priv, RT_RULE_SLOT_UDP, &rule);
++	rule.fid = 0;
++	for (port = RT_PORT_FRONT_FIRST; port <= RT_PORT_FRONT_LAST; port++) {
++		rule.port = port;
++		err = rt_rule_pair_write(rt, slot, &rule);
++		if (err && valid)
++			return err;
++		ret = ret ?: err;
++		slot += 2;
++	}
+ 
+-	return err ?: err2;
++	return ret;
+ }
+ 
+ static int rt_disable(struct gswip_xrx500_rt *rt)
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h
+@@ -21,6 +21,7 @@
+  */
+ struct gswip_xrx500_rt_rule {
+ 	u8 flags;
++	u8 port;
+ 	u16 fid;
+ 	u8 ext_id;
+ 	u8 path;
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -1325,6 +1325,8 @@
+ 
+ 	switch (state) {
+ 	case BR_STATE_DISABLED:
++		if (priv->hw_info->keep_enabled_ports & BIT(port))
++			return;
+ 		regmap_clear_bits(priv->gswip, GSWIP_SDMA_PCTRLp(port),
+ 				  GSWIP_SDMA_PCTRL_EN);
+ 		return;
