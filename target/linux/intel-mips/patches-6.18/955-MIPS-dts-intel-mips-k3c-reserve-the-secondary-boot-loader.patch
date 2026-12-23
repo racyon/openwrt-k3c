@@ -1,0 +1,22 @@
+Subject: MIPS: dts: intel-mips: k3c: reserve the secondary CPU boot loader
+
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts	2026-12-23 11:14:13.583239703 +0000
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts	2026-12-23 11:14:13.591239911 +0000
+@@ -43,6 +43,17 @@
+ 			no-map;
+ 		};
+ 
++		/*
++		 * The boot loader stage the secondary VPEs are parked in. The
++		 * stock kernel loads at 0x20020000 and so never touches it;
++		 * without this memblock hands it out and no CPU answers the
++		 * launch doorbell.
++		 */
++		ibl@20001000 {
++			reg = <0x20001000 0x1f000>;
++			no-map;
++		};
++
+ 		ramoops@23700000 {
+ 			compatible = "ramoops";
+ 			reg = <0x23700000 0x100000>;
