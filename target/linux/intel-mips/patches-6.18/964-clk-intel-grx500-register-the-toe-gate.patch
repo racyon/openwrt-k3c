@@ -1,0 +1,18 @@
+Subject: [PATCH] clk: intel: grx500: register the TOE/copy engine gate
+
+Needed by a module that drives the UMT units inside the copy engine.
+Registration writes nothing and the gate is kept when unused.
+
+---
+--- a/drivers/clk/intel/clk-grx500.c
++++ b/drivers/clk/intel/clk-grx500.c
+@@ -152,6 +152,9 @@
+ 		   G_PCIE1_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_PCIE2, "g_pcie2", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR2,
+ 		   G_PCIE2_SHIFT, GATE_CLK_HW, 0),
++	/* Copy engine (with the UMT units), TOE and DMA3. */
++	INTEL_GATE(GCLK_TOE, "g_toe", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR1,
++		   G_TOE_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_I2C, "g_i2c", NULL, CLK_IGNORE_UNUSED, 0, 0, GATE_CLK_VT, 0),
+ 	INTEL_FIXED(CLK_VOICE, "voice", NULL, 0, GRX500_IF_CLK, 14, 2,
+ 		    CLOCK_FLAG_VAL_INIT, 8192000, 2),

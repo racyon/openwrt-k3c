@@ -1,0 +1,490 @@
+Subject: [PATCH] net: lantiq: xrx500: export central DMA and traffic manager control to modules
+
+Public header for modules that attach a WLAN card to the datapath, the
+central DMA channel interface exported with raw register access as a
+fallback, and run time queue control in the traffic manager. Nothing is
+called by built-in code. The only change without a module: ltq_free_dma()
+now forgets the channel callback.
+
+---
+--- /dev/null
++++ b/include/linux/xrx500_dc.h
+@@ -0,0 +1,243 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Interface of the built-in xRX500 datapath drivers (conduit, buffer manager,
++ * traffic manager, central DMA) towards loadable modules that attach a WLAN
++ * card to the datapath ("DirectConnect").
++ *
++ * Nothing declared here runs unless a module calls it.
++ */
++#ifndef _LINUX_XRX500_DC_H
++#define _LINUX_XRX500_DC_H
++
++#include <linux/bits.h>
++#include <linux/netdevice.h>
++#include <linux/types.h>
++
++struct flow_cls_offload;
++struct gswip_xrx500_rt_flow;
++struct napi_struct;
++struct sk_buff;
++
++#define XRX500_DC_API_VERSION		1
++
++/*
++ * Buffer manager register windows, mapped by the buffer manager driver. NULL
++ * until it has probed. Physical addresses are in the "lantiq,xrx500-cbm" node.
++ * The dequeue manager window covers dequeue ports 0..31.
++ */
++extern void __iomem *g_cbm_base;
++extern void __iomem *g_cbm_tmu_base;
++extern void __iomem *g_cbm_qidt_base;
++extern void __iomem *g_cbm_qeqcnt_base;
++extern void __iomem *g_cbm_qdqcnt_base;
++extern void __iomem *g_cbm_eqm_base;
++extern void __iomem *g_cbm_dqm_base;
++extern void __iomem *g_cbm_fsqm_base[2];
++extern void __iomem *g_cbm_dma_desc_base;
++
++/* ---- Frames from the CPU into a buffer manager queue (conduit) ---- */
++
++#define XRX500_CBM_DW1_CLASS		GENMASK(3, 0)
++#define XRX500_CBM_DW1_EP		GENMASK(11, 8)
++#define XRX500_CBM_DW1_COLOR		GENMASK(13, 12)
++#define XRX500_CBM_DW1_COLOR_GREEN	1
++
++/**
++ * struct xrx500_cbm_txd - descriptor words the caller chooses.
++ * @dw0:    destination sub-interface word, written as is.
++ * @dw1:    endpoint, class, colour and session flags, written as is. The
++ *          enqueue manager picks the queue from the queue index table with it.
++ * @dw3:    extra bits of the commit word. Bits 31..28 and the length (15..0)
++ *          belong to the enqueue helper. Bits 25..23 hold the byte offset and
++ *          are taken from here only if @offset is a multiple of eight.
++ * @offset: where the frame starts in the 2048 byte segment; 0 means 128,
++ *          smaller values are refused.
++ */
++struct xrx500_cbm_txd {
++	u32 dw0;
++	u32 dw1;
++	u32 dw3;
++	u16 offset;
++};
++
++/*
++ * Copy @skb (it may be fragmented) into a buffer manager segment and enqueue
++ * it. The skb stays the caller's. Checksums must already be complete.
++ * 0, -ENODEV (no conduit), -EINVAL (bad offset or empty), -EMSGSIZE,
++ * -ENOBUFS (pool empty). Any context but hard interrupt.
++ *
++ * @segp, if not NULL, gets the physical address of the 2 KiB segment used
++ * (valid only if 0 is returned); compare a returned pointer with it after
++ * masking to 2 KiB. It is written before the frame is handed to the hardware,
++ * but the return can reach another CPU before this function is back. The
++ * caller's ownership record must be complete before it processes returns: for
++ * example, hold the lock its return handler takes across this call and the
++ * recording of *@segp.
++ */
++int xrx500_cbm_enqueue(const struct sk_buff *skb,
++		       const struct xrx500_cbm_txd *txd, u32 *segp);
++/*
++ * Give a segment (physical address, any offset inside the first 2 KiB) back.
++ * Jumbo pool addresses are accepted too and are only masked to 2 KiB, and a
++ * wrong or repeated pointer inside a pool is not detected: it corrupts the free
++ * list for every user. Validate against what you sent before calling.
++ */
++int xrx500_cbm_buf_free(u32 pa);
++/* Free standard segments, or -ENODEV. */
++int xrx500_cbm_free_count(void);
++
++/* ---- WLAN registrants (conduit) ---- */
++
++#define XRX500_WLAN_MAX			4
++/* Switch ports whose frames a registrant may never take: LAN 2..5, WAN 15. */
++#define XRX500_WLAN_RESERVED_PORTS	(GENMASK(5, 2) | BIT(15))
++
++struct xrx500_wlan_rx_info {
++	u32 dw0;	/* receive descriptor word 0 */
++	u32 dw1;	/* receive descriptor word 1 */
++	u32 ctl;	/* receive descriptor word 3 */
++	u8 sppid;	/* source port, from the 8 byte PMAC header */
++	u8 conduit;	/* 0: GSWIP-L receive ring, 1: GSWIP-R receive ring */
++};
++
++/**
++ * struct xrx500_wlan_ops - hooks of one WLAN module. All are optional.
++ * @rx:       a received frame whose source port is in the registrant's port
++ *            mask. skb->data is the 8 byte PMAC header, followed by the
++ *            Ethernet header; skb->dev is still the conduit. Softirq, under
++ *            rcu_read_lock(). Return true to take the skb.
++ * @tc_flow:  sees every flow block command before the conduit does, once per
++ *            bound device; @dev is that device (the conduit for switch ports).
++ *            Return -ENODEV to leave it to the conduit, anything else is the
++ *            result.
++ * @flow_add: a routed IPv4 NAPT flow is about to be installed. @dsa_port is
++ *            negative if @odev is not a switch port. @flow is filled in as far
++ *            as the conduit can; a WLAN destination has to set ports, subif
++ *            and ext. Return 0 to claim it, -ENODEV if it is not yours, any
++ *            other error refuses the flow.
++ * @flow_del: a claimed flow is gone.
++ *
++ * @tc_flow, @flow_add and @flow_del run under the conduit's flow mutex. They
++ * must not call back into this interface's flow functions, and no lock they
++ * take may be held around xrx500_wlan_flow_flush() or unregistration.
++ */
++struct xrx500_wlan_ops {
++	bool (*rx)(void *ctx, struct sk_buff *skb, struct napi_struct *napi,
++		   const struct xrx500_wlan_rx_info *info);
++	int (*tc_flow)(void *ctx, struct net_device *dev,
++		       struct flow_cls_offload *cls);
++	int (*flow_add)(void *ctx, struct flow_cls_offload *cls,
++			struct net_device *odev, int dsa_port,
++			struct gswip_xrx500_rt_flow *flow);
++	void (*flow_del)(void *ctx, unsigned long cookie,
++			 const struct gswip_xrx500_rt_flow *flow);
++};
++
++/*
++ * @rx_ports is a bit mask of switch source ports for @ops->rx. A port can
++ * belong to one registrant only. Process context.
++ */
++int xrx500_wlan_register(const struct xrx500_wlan_ops *ops, void *ctx,
++			 u16 rx_ports);
++/* Also removes the flows this registrant claimed. */
++void xrx500_wlan_unregister(const struct xrx500_wlan_ops *ops, void *ctx);
++
++/* For a WLAN netdev's ndo_setup_tc: joins it to the hardware flow table. */
++int xrx500_wlan_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			 void *type_data);
++/*
++ * Remove the hardware sessions of all flows @match accepts, for a station that
++ * left or moved. @match runs under the flow mutex. Returns how many.
++ *
++ * The flow table offers a removed flow again (within about a second) while its
++ * traffic goes on. Change the station's state first, and have @flow_add refuse
++ * flows for a station that is gone.
++ */
++int xrx500_wlan_flow_flush(bool (*match)(void *arg,
++					 const struct gswip_xrx500_rt_flow *flow,
++					 int iifindex, int oifindex),
++			   void *arg);
++
++/*
++ * ---- Traffic manager ----
++ * Dequeue port number equals egress port number. A queue's scheduler block is
++ * the queue number less 16, its scheduler input that block times eight.
++ */
++void tmu_create_flat_egress_path(u16 num_ports, u16 base_epn, u16 base_sbid,
++				 u16 base_qid, u16 qid_per_sb);
++void tmu_egress_port_enable(u32 epn, bool ena);
++int xrx500_tmu_queue_enable(u32 qid, bool ena);
++int xrx500_tmu_queue_thresholds_get(u32 qid, u32 qtht[5]);
++int xrx500_tmu_queue_thresholds_set(u32 qid, const u32 qtht[5]);
++/* Entries in the queue, or a negative error. */
++int xrx500_tmu_queue_occupancy(u32 qid);
++int xrx500_tmu_sched_in_enable(u32 sbin, bool ena);
++/*
++ * For indirect table accesses through g_cbm_tmu_base that have no helper. Do
++ * not call other traffic manager functions while holding it.
++ */
++void xrx500_tmu_lock(unsigned long *flags);
++void xrx500_tmu_unlock(unsigned long flags);
++
++/*
++ * ---- Copy engine (MCPY and UMT) ----
++ * No interface here: see the "lantiq,mcpy-xrx500" device tree node. Enable its
++ * "toe" clock before touching its registers and keep it enabled while UMT or
++ * MCPY run. The same gate also clocks DMA3.
++ */
++
++/* ---- Central DMA ---- */
++
++#define XRX500_DMA1TX			1	/* GSWIP-R ingress */
++#define XRX500_DMA1RX			2	/* GSWIP-R egress */
++#define XRX500_DMA2TX			3	/* GSWIP-L ingress */
++#define XRX500_DMA2RX			4	/* GSWIP-L egress */
++#define XRX500_DMA_CHAN(cid, port, ch)	(((cid) << 24) | ((port) << 16) | (ch))
++
++int ltq_request_dma(u32 chan, const char *device_id);
++/*
++ * Also drops the channel callback. Call ltq_dma_chan_irq_disable() and then
++ * synchronize_rcu() before it, and synchronize_rcu() again before freeing
++ * anything the callback uses.
++ */
++int ltq_free_dma(u32 chan);
++int ltq_dma_chan_on(u32 chan);
++/*
++ * Its result says nothing: it returns 0, its timeout report cannot fire, and it
++ * polls without the controller lock. Before freeing a ring, confirm the channel
++ * stopped by polling ltq_dma_chan_reg_rmw(chan, 0x1c, 0, 0, &v) until bit 0
++ * (channel on) is clear, with a time limit.
++ */
++int ltq_dma_chan_off(u32 chan);
++int ltq_dma_chan_open(u32 chan);
++int ltq_dma_chan_close(u32 chan);
++int ltq_dma_chan_reset(u32 chan);
++int ltq_dma_chan_desc_alloc(u32 chan, u32 desc_num);
++int ltq_dma_chan_desc_free(u32 chan);
++int ltq_dma_chan_desc_cfg(u32 chan, dma_addr_t desc_base, int desc_num);
++dma_addr_t ltq_dma_chan_get_curr_desc_addr(u32 chan);
++int ltq_dma_chan_p2p(u32 tx_chan, dma_addr_t desc_base, int desc_num,
++		     unsigned int buf_len);
++void ltq_dma_chan_p2p_off(u32 tx_chan);
++int ltq_dma_chan_irq_enable(u32 chan);
++int ltq_dma_chan_irq_disable(u32 chan);
++int ltq_dma_chan_pseudo_irq_handler_callback_cfg(u32 chan,
++						 int (*handler)(u32 lnr,
++								void *priv,
++								int flags),
++						 void *priv);
++/*
++ * Raw access for settings without a function above. The channel or port is
++ * selected under the controller lock, then (@old & ~@clr) | @set is written;
++ * with @clr and @set both zero nothing is written. @val, if not NULL, gets the
++ * register value afterwards. ltq_dma_chan_reg_rmw() wants a requested
++ * channel's handle but does not check ownership.
++ *
++ * Do not change write-1-to-clear registers (such as DMA_CIS, 0x28) this way:
++ * the status bits read as set are written back and so cleared as well.
++ */
++int ltq_dma_chan_reg_rmw(u32 chan, u32 reg, u32 clr, u32 set, u32 *val);
++int ltq_dma_port_reg_rmw(u32 cid, u32 port, u32 reg, u32 clr, u32 set,
++			 u32 *val);
++
++#endif /* _LINUX_XRX500_DC_H */
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -37,6 +37,7 @@
+ 
+ #include "hdma.h"
+ #include "hdma_regs.h"
++#include <linux/xrx500_dc.h>
+ 
+ /*
+  * itoc — extract struct dma_ctrl from an irq_data via the per-irq chip
+@@ -1340,6 +1341,12 @@
+ 	pch->flags &= ~CHAN_IN_USE;
+ 	pch->lnr = -1;
+ 	pch->device_id = NULL;
++	/* The next owner, or nobody, may not inherit a callback into a module
++	 * that is about to go. The caller masks the channel and waits with
++	 * synchronize_rcu() before freeing: the tasklet reads the pointer twice.
++	 */
++	pch->intr_handler = NULL;
++	pch->priv = NULL;
+ 	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+@@ -2236,3 +2243,72 @@
+ 	}
+ 	return ret;
+ }
++
++/* Raw register access for modules, see linux/xrx500_dc.h. */
++static void dma_reg_rmw_locked(struct dma_ctrl *pctrl, u32 reg, u32 clr,
++			       u32 set, u32 *val)
++{
++	u32 v = ltq_dma_r32(pctrl, reg);
++
++	if (clr | set) {
++		ltq_dma_w32(pctrl, (v & ~clr) | set, reg);
++		v = ltq_dma_r32(pctrl, reg);
++	}
++	if (val)
++		*val = v;
++}
++
++int ltq_dma_chan_reg_rmw(u32 chan, u32 reg, u32 clr, u32 set, u32 *val)
++{
++	struct dmax_chan *pch = dma_chan_l2p(chan);
++	struct dma_ctrl *pctrl;
++	unsigned long flags;
++
++	if (!pch || reg > SZ_64K - 4 || !IS_ALIGNED(reg, 4))
++		return -EINVAL;
++	pctrl = dma_chan_get_controller(pch);
++
++	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
++	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
++	dma_reg_rmw_locked(pctrl, reg, clr, set, val);
++	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ltq_dma_chan_reg_rmw);
++
++int ltq_dma_port_reg_rmw(u32 cid, u32 port, u32 reg, u32 clr, u32 set,
++			 u32 *val)
++{
++	struct dma_ctrl *pctrl = dma_lookup_ctrl(cid);
++	unsigned long flags;
++
++	if (!pctrl || port >= pctrl->port_nrs || reg > SZ_64K - 4 ||
++	    !IS_ALIGNED(reg, 4))
++		return -EINVAL;
++
++	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
++	ltq_dma_w32(pctrl, port, DMA_PS);
++	dma_reg_rmw_locked(pctrl, reg, clr, set, val);
++	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ltq_dma_port_reg_rmw);
++
++EXPORT_SYMBOL_GPL(ltq_request_dma);
++EXPORT_SYMBOL_GPL(ltq_free_dma);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_on);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_off);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_open);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_close);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_reset);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_alloc);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_free);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_cfg);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_get_curr_desc_addr);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_p2p);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_p2p_off);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_irq_enable);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_irq_disable);
++EXPORT_SYMBOL_GPL(ltq_dma_chan_pseudo_irq_handler_callback_cfg);
+--- a/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
++++ b/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
+@@ -23,6 +23,7 @@
+ 
+ #include "../cqm/grx500/cbm.h"
+ #include "drv_tmu_ll.h"
++#include <linux/xrx500_dc.h>
+ 
+ atomic_t tmu_init_done = ATOMIC_INIT(0);
+ 
+@@ -758,3 +759,128 @@
+ 	}
+ }
+ EXPORT_SYMBOL(tmu_create_flat_egress_path);
++
++/*
++ * Run time control for modules, see linux/xrx500_dc.h. The egress paths the
++ * built-in code creates are not touched by anything here unless the caller
++ * names their queues.
++ */
++#define TMU_QMTC_QOR			0x00080000
++#define TMU_QMTC_QTR			0x00040000
++#define TMU_CFGCMD_CMD_SB_INPUT_OFF	0x10000000
++
++EXPORT_SYMBOL_GPL(tmu_egress_port_enable);
++
++void xrx500_tmu_lock(unsigned long *flags)
++{
++	spin_lock_irqsave(&tmu_lock, *flags);
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_lock);
++
++void xrx500_tmu_unlock(unsigned long flags)
++{
++	spin_unlock_irqrestore(&tmu_lock, flags);
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_unlock);
++
++static int tmu_queue_check(u32 qid)
++{
++	if (!atomic_read(&tmu_init_done))
++		return -ENODEV;
++	return qid < EGRESS_QUEUE_ID_MAX ? 0 : -EINVAL;
++}
++
++/* caller holds tmu_lock */
++static void tmu_qtht_get_locked(u32 qid, u32 *qtht)
++{
++	tmu_w32(TMU_QMTC_QTR | qid, TMU_QMTC_OFFSET);
++	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QTV) == 0)
++		continue;
++	qtht[0] = tmu_r32(TMU_QTHT0_OFFSET);
++	qtht[1] = tmu_r32(TMU_QTHT1_OFFSET);
++	qtht[2] = tmu_r32(TMU_QTHT2_OFFSET);
++	qtht[3] = tmu_r32(TMU_QTHT3_OFFSET);
++	qtht[4] = tmu_r32(TMU_QTHT4_OFFSET);
++}
++
++int xrx500_tmu_queue_thresholds_get(u32 qid, u32 qtht[5])
++{
++	unsigned long flags;
++	int err = tmu_queue_check(qid);
++
++	if (err)
++		return err;
++	spin_lock_irqsave(&tmu_lock, flags);
++	tmu_qtht_get_locked(qid, qtht);
++	spin_unlock_irqrestore(&tmu_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_queue_thresholds_get);
++
++int xrx500_tmu_queue_thresholds_set(u32 qid, const u32 qtht[5])
++{
++	int err = tmu_queue_check(qid);
++
++	if (err)
++		return err;
++	tmu_qtht_write(qid, qtht);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_queue_thresholds_set);
++
++int xrx500_tmu_queue_enable(u32 qid, bool ena)
++{
++	unsigned long flags;
++	u32 qtht[5];
++	int err = tmu_queue_check(qid);
++
++	if (err)
++		return err;
++	spin_lock_irqsave(&tmu_lock, flags);
++	tmu_qtht_get_locked(qid, qtht);
++	if (ena)
++		qtht[0] |= TMU_QTHT0_QE_EN;
++	else
++		qtht[0] &= ~TMU_QTHT0_QE_EN;
++	tmu_w32(qtht[0], TMU_QTHT0_OFFSET);
++	tmu_w32(qtht[1], TMU_QTHT1_OFFSET);
++	tmu_w32(qtht[2], TMU_QTHT2_OFFSET);
++	tmu_w32(qtht[3], TMU_QTHT3_OFFSET);
++	tmu_w32(qtht[4], TMU_QTHT4_OFFSET);
++	tmu_w32(TMU_QMTC_QTW | qid, TMU_QMTC_OFFSET);
++	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QTV) == 0)
++		continue;
++	spin_unlock_irqrestore(&tmu_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_queue_enable);
++
++int xrx500_tmu_queue_occupancy(u32 qid)
++{
++	unsigned long flags;
++	int ret = tmu_queue_check(qid);
++
++	if (ret)
++		return ret;
++	spin_lock_irqsave(&tmu_lock, flags);
++	tmu_w32(TMU_QMTC_QOR | qid, TMU_QMTC_OFFSET);
++	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QOV) == 0)
++		continue;
++	ret = tmu_r32(TMU_QOCT1_OFFSET) & TMU_QOCT1_QOCC_MASK;
++	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_queue_occupancy);
++
++int xrx500_tmu_sched_in_enable(u32 sbin, bool ena)
++{
++	if (!atomic_read(&tmu_init_done))
++		return -ENODEV;
++	if (sbin > TMU_CFGSBIN_SBIN_MASK)
++		return -EINVAL;
++	tmu_cfgcmd_write((ena ? TMU_CFGCMD_CMD_SB_INPUT_ON :
++				TMU_CFGCMD_CMD_SB_INPUT_OFF) |
++			 (sbin << TMU_CFGSBIN_SBIN_OFFSET));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xrx500_tmu_sched_in_enable);

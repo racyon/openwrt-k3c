@@ -1,0 +1,601 @@
+Subject: [PATCH] net: lantiq: xrx500-cbm: add the WLAN module interface
+
+CPU enqueue with caller chosen descriptor words, buffer return and free
+count, per source port receive hook, flow offload hooks and flush for WLAN
+devices, and spare words in the routing flow. Without a registrant the
+receive and offload paths behave as before.
+
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -68,6 +68,8 @@
+ 
+ #include <linux/gswip_xrx500_rt.h>
+ 
++#include <linux/rcupdate.h>
++#include <linux/xrx500_dc.h>
+ #include "dma/lantiq_dmax.h"
+ 
+ #define XRX500_CBM_DRV_NAME "xrx500-cbm"
+@@ -722,6 +724,30 @@
+ static void xrx500_cbm_relay_kick(void);
+ static void xrx500_cbm_relay_cancel(void);
+ 
++/*
++ * WLAN modules attached to the datapath, see linux/xrx500_dc.h. The slots are
++ * written under xrx500_cbm_rt_lock and read by the receive path under RCU.
++ */
++struct xrx500_wlan {
++	const struct xrx500_wlan_ops *ops;
++	void *ctx;
++	u16 rx_ports;
++};
++
++static struct xrx500_wlan __rcu *xrx500_wlan_slot[XRX500_WLAN_MAX];
++static u16 xrx500_wlan_rx_mask;	/* all registrants' ports, zero without any */
++
++/* A conduit to reach the managers through. Caller holds xrx500_cbm_tx_lock. */
++static struct xrx500_cbm *xrx500_cbm_any_conduit(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(xrx500_cbm_conduit); i++)
++		if (xrx500_cbm_conduit[i])
++			return xrx500_cbm_conduit[i];
++	return NULL;
++}
++
+ static bool own_rx = true;
+ module_param(own_rx, bool, 0444);
+ MODULE_PARM_DESC(own_rx, "terminate the switch receive ring on the CPU");
+@@ -1781,6 +1807,117 @@
+ 	return NETDEV_TX_OK;
+ }
+ 
++/* Enqueue for modules: the caller chooses the descriptor words. */
++int xrx500_cbm_enqueue(const struct sk_buff *skb,
++		       const struct xrx500_cbm_txd *txd, u32 *segp)
++{
++	u32 off = txd->offset ? txd->offset : XRX500_CBM_DMA_DATA_OFFSET;
++	u32 len = skb->len;
++	u32 seg_pa = 0, data_pa, boff, dw3, desc, pid;
++	struct xrx500_cbm *priv;
++	unsigned long flags;
++	int ret = 0;
++	u8 *buf;
++
++	if (off < XRX500_CBM_DMA_DATA_OFFSET || !len)
++		return -EINVAL;
++	if (off >= XRX500_CBM_STD_SEG_SIZE ||
++	    len > XRX500_CBM_STD_SEG_SIZE - off)
++		return -EMSGSIZE;
++
++	spin_lock_irqsave(&xrx500_cbm_tx_lock, flags);
++
++	priv = xrx500_cbm_any_conduit();
++	if (!priv) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	pid = raw_smp_processor_id();
++	if (pid >= CBM_CPU_PORT_NUM)
++		pid = 0;
++
++	buf = xrx500_cbm_seg_get(priv, pid, &seg_pa);
++	if (!buf) {
++		ret = -ENOBUFS;
++		goto out;
++	}
++
++	if (skb_copy_bits(skb, 0, buf + off, len)) {
++		xrx500_cbm_seg_put(priv, pid, seg_pa);
++		ret = -EINVAL;
++		goto out;
++	}
++	dma_cache_wback((unsigned long)(buf + off), len);
++
++	data_pa = seg_pa + off;
++	boff = data_pa & 0x7;
++	dw3 = txd->dw3 & ~(0xF0000000U | CBM_TXD_DW3_LEN_MASK);
++	if (boff)
++		dw3 &= ~(0x7U << CBM_TXD_DW3_BYTE_OFF_SHIFT);
++	dw3 |= CBM_TXD_DW3_SOP | CBM_TXD_DW3_EOP |
++	       (boff << CBM_TXD_DW3_BYTE_OFF_SHIFT) | len;
++
++	/* Before the commit word: it can be returned right after that. */
++	if (segp)
++		*segp = seg_pa & FSQM_POOL_EMPTY;
++
++	desc = eqm_cpu_off(pid, CBM_EQM_IGP_DESC0);
++	cbm_w32(priv->eqm, desc + 0x0, txd->dw0);
++	cbm_w32(priv->eqm, desc + 0x4, txd->dw1);
++	cbm_w32(priv->eqm, desc + 0x8, data_pa & ~0x7U);
++	wmb();  /* publish the descriptor body before the commit word */
++	cbm_w32(priv->eqm, desc + 0xC, dw3);
++	wmb();  /* make the commit globally visible */
++out:
++	spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_enqueue);
++
++int xrx500_cbm_buf_free(u32 pa)
++{
++	struct xrx500_cbm *priv;
++	unsigned long flags;
++	int ret = 0;
++	u32 pid;
++
++	pa &= FSQM_POOL_EMPTY;	/* the mask doubles as the segment alignment */
++
++	spin_lock_irqsave(&xrx500_cbm_tx_lock, flags);
++	priv = xrx500_cbm_any_conduit();
++	if (!priv) {
++		ret = -ENODEV;
++	} else if (!xrx500_cbm_seg_to_virt(priv, pa)) {
++		ret = -EINVAL;
++	} else {
++		pid = raw_smp_processor_id();
++		if (pid >= CBM_CPU_PORT_NUM)
++			pid = 0;
++		cbm_w32(priv->dqm, dqm_cpu_off(pid, CBM_DQM_EGP_PTR_RTN), pa);
++		wmb(); /* the return must land before the segment is reused */
++	}
++	spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_buf_free);
++
++int xrx500_cbm_free_count(void)
++{
++	struct xrx500_cbm *priv;
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&xrx500_cbm_tx_lock, flags);
++	priv = xrx500_cbm_any_conduit();
++	ret = priv ? xrx500_cbm_free_segs(priv) : -ENODEV;
++	spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_free_count);
++
+ /* Receive */
+ 
+ /*
+@@ -1842,6 +1979,35 @@
+ 		   FIELD_GET(CBM_RXD_CTL_LEN, ctl));
+ }
+ 
++/* Offer a frame to the registrant of its source port; true if it was taken. */
++static bool xrx500_wlan_rx(struct xrx500_cbm *priv, struct sk_buff *skb,
++			   u32 sppid, const struct xrx500_cbm_rxd *d)
++{
++	struct xrx500_wlan_rx_info info = {
++		.dw0 = d->dw0,
++		.dw1 = d->dw1,
++		.ctl = d->ctl,
++		.sppid = sppid,
++		.conduit = priv == xrx500_cbm_conduit[1],
++	};
++	bool taken = false;
++	int i;
++
++	rcu_read_lock();
++	for (i = 0; i < XRX500_WLAN_MAX; i++) {
++		const struct xrx500_wlan *w;
++
++		w = rcu_dereference(xrx500_wlan_slot[i]);
++		if (w && (w->rx_ports & BIT(sppid))) {
++			taken = w->ops->rx(w->ctx, skb, &priv->rx.napi, &info);
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	return taken;
++}
++
+ /*
+  * Stop consuming without disturbing anything else. The channel keeps its
+  * ring and stays on; with no descriptor rearmed it fills the ring once and
+@@ -1937,6 +2103,13 @@
+ 	}
+ 
+ 	memcpy(skb_put(skb, len), frame, len);
++
++	if (unlikely(READ_ONCE(xrx500_wlan_rx_mask) & BIT(sppid)) &&
++	    xrx500_wlan_rx(priv, skb, sppid, d)) {
++		rx->stats.delivered++;
++		return;
++	}
++
+ 	dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
+ 
+ 	/*
+@@ -2589,8 +2762,78 @@
+ 	unsigned long cookie;
+ 	int handle;
+ 	u64 last_packets;
++	int owner;		/* registrant slot that claimed it, or -1 */
++	int iifindex;
++	int oifindex;
++	struct gswip_xrx500_rt_flow flow;
+ };
+ 
++/* caller holds xrx500_cbm_rt_lock */
++static struct xrx500_wlan *xrx500_wlan_get(int i)
++{
++	return rcu_dereference_protected(xrx500_wlan_slot[i],
++					 lockdep_is_held(&xrx500_cbm_rt_lock));
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static bool xrx500_wlan_wants_flows(void)
++{
++	int i;
++
++	for (i = 0; i < XRX500_WLAN_MAX; i++)
++		if (xrx500_wlan_get(i) && xrx500_wlan_get(i)->ops->flow_add)
++			return true;
++	return false;
++}
++
++/*
++ * Ask the registrants about a flow. Returns the slot that claimed it, -ENODEV
++ * if none did, or the error that refuses it. Caller holds xrx500_cbm_rt_lock.
++ */
++static int xrx500_wlan_flow_add(struct flow_cls_offload *f,
++				struct net_device *odev, int port,
++				struct gswip_xrx500_rt_flow *flow)
++{
++	int i, err;
++
++	for (i = 0; i < XRX500_WLAN_MAX; i++) {
++		struct gswip_xrx500_rt_flow tmp = *flow;
++		struct xrx500_wlan *w = xrx500_wlan_get(i);
++
++		if (!w || !w->ops->flow_add)
++			continue;
++		err = w->ops->flow_add(w->ctx, f, odev, port, &tmp);
++		if (err == -ENODEV)
++			continue;
++		if (err)
++			return err < 0 ? err : -EINVAL;
++		*flow = tmp;
++		return i;
++	}
++	return -ENODEV;
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static void xrx500_wlan_flow_del(int owner, unsigned long cookie,
++				 const struct gswip_xrx500_rt_flow *flow)
++{
++	struct xrx500_wlan *w;
++
++	if (owner < 0)
++		return;
++	w = xrx500_wlan_get(owner);
++	if (w && w->ops->flow_del)
++		w->ops->flow_del(w->ctx, cookie, flow);
++}
++
++/* Forget a flow whose session is already dealt with. Caller holds the lock. */
++static void xrx500_cbm_flow_free(struct xrx500_cbm_flow *fl)
++{
++	xrx500_wlan_flow_del(fl->owner, fl->cookie, &fl->flow);
++	list_del(&fl->node);
++	kfree(fl);
++}
++
+ int gswip_xrx500_cbm_rt_register(const struct gswip_xrx500_rt_ops *ops, void *ctx)
+ {
+ 	int ret = 0;
+@@ -2613,10 +2856,8 @@
+ 	struct xrx500_cbm_flow *fl, *tmp;
+ 
+ 	mutex_lock(&xrx500_cbm_rt_lock);
+-	list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node) {
+-		list_del(&fl->node);
+-		kfree(fl);
+-	}
++	list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node)
++		xrx500_cbm_flow_free(fl);
+ 	xrx500_cbm_rt_ops = NULL;
+ 	xrx500_cbm_rt_ctx = NULL;
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+@@ -2696,7 +2937,8 @@
+ 	u16 new_sport = 0, new_dport = 0;
+ 	bool snat_ip = false, dnat_ip = false;
+ 	bool snat_pt = false, dnat_pt = false;
+-	int i, port, handle;
++	int i, port, handle, owner;
++	int iifindex = 0;
+ 
+ 	if (!xrx500_cbm_rt_ops)
+ 		return -EOPNOTSUPP;
+@@ -2725,6 +2967,13 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
++		struct flow_match_meta meta;
++
++		flow_rule_match_meta(rule, &meta);
++		iifindex = meta.key->ingress_ifindex;
++	}
++
+ 	flow_rule_match_ipv4_addrs(rule, &addrs);
+ 	flow_rule_match_ports(rule, &ports);
+ 	flow.saddr = ntohl(addrs.key->src);
+@@ -2789,10 +3038,11 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	port = xrx500_cbm_dsa_port(odev);
+-	if (port < 0)
++	/* A device that is not a switch port may be a WLAN registrant's. */
++	if (port < 0 && !xrx500_wlan_wants_flows())
+ 		return port;
+ 
+-	flow.ports = BIT(port);
++	flow.ports = port < 0 ? 0 : BIT(port);
+ 	flow.subif = 0;
+ 	flow.mtu = odev->mtu;
+ 	ether_addr_copy(flow.dmac, eth.h_dest);
+@@ -2819,14 +3069,33 @@
+ 	if (!entry)
+ 		return -ENOMEM;
+ 
+-	handle = xrx500_cbm_rt_ops->session_add(xrx500_cbm_rt_ctx, &flow);
++	owner = xrx500_wlan_flow_add(f, odev, port, &flow);
++	if (owner == -ENODEV) {
++		if (port < 0) {
++			kfree(entry);
++			return port;
++		}
++		owner = -1;
++	} else if (owner < 0) {
++		kfree(entry);
++		return owner;
++	}
++
++	handle = flow.ports ?
++		 xrx500_cbm_rt_ops->session_add(xrx500_cbm_rt_ctx, &flow) :
++		 -EINVAL;
+ 	if (handle < 0) {
++		xrx500_wlan_flow_del(owner, f->cookie, &flow);
+ 		kfree(entry);
+ 		return handle;
+ 	}
+ 
+ 	entry->cookie = f->cookie;
+ 	entry->handle = handle;
++	entry->owner = owner;
++	entry->iifindex = iifindex;
++	entry->oifindex = odev->ifindex;
++	entry->flow = flow;
+ 	list_add_tail(&entry->node, &xrx500_cbm_flows);
+ 
+ 	return 0;
+@@ -2845,8 +3114,7 @@
+ 	if (xrx500_cbm_rt_ops)
+ 		err = xrx500_cbm_rt_ops->session_del(xrx500_cbm_rt_ctx,
+ 						     entry->handle);
+-	list_del(&entry->node);
+-	kfree(entry);
++	xrx500_cbm_flow_free(entry);
+ 
+ 	return err;
+ }
+@@ -2885,6 +3153,24 @@
+ 	return 0;
+ }
+ 
++/* caller holds xrx500_cbm_rt_lock; -ENODEV: nobody wants the command */
++static int xrx500_wlan_tc_flow(struct net_device *dev,
++			       struct flow_cls_offload *cls)
++{
++	int i, err;
++
++	for (i = 0; i < XRX500_WLAN_MAX; i++) {
++		struct xrx500_wlan *w = xrx500_wlan_get(i);
++
++		if (!w || !w->ops->tc_flow)
++			continue;
++		err = w->ops->tc_flow(w->ctx, dev, cls);
++		if (err != -ENODEV)
++			return err;
++	}
++	return -ENODEV;
++}
++
+ static int xrx500_cbm_setup_tc_block_cb(enum tc_setup_type type,
+ 					void *type_data, void *cb_priv)
+ {
+@@ -2895,6 +3181,10 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&xrx500_cbm_rt_lock);
++	err = xrx500_wlan_tc_flow(cb_priv, cls);
++	if (err != -ENODEV)
++		goto unlock;
++
+ 	switch (cls->command) {
+ 	case FLOW_CLS_REPLACE:
+ 		err = xrx500_cbm_flow_replace(cls);
+@@ -2909,6 +3199,7 @@
+ 		err = -EOPNOTSUPP;
+ 		break;
+ 	}
++unlock:
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+ 
+ 	return err;
+@@ -3068,6 +3359,125 @@
+ 	}
+ }
+ 
++/* ---- WLAN registrants, see linux/xrx500_dc.h ---- */
++
++int xrx500_wlan_register(const struct xrx500_wlan_ops *ops, void *ctx,
++			 u16 rx_ports)
++{
++	int i, slot = -1, ret = 0;
++	struct xrx500_wlan *w;
++
++	if (!ops || (rx_ports & XRX500_WLAN_RESERVED_PORTS) ||
++	    (rx_ports && !ops->rx))
++		return -EINVAL;
++
++	w = kzalloc(sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->ops = ops;
++	w->ctx = ctx;
++	w->rx_ports = rx_ports;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	for (i = 0; i < XRX500_WLAN_MAX; i++) {
++		struct xrx500_wlan *other = xrx500_wlan_get(i);
++
++		if (!other) {
++			if (slot < 0)
++				slot = i;
++		} else if (other->ops == ops && other->ctx == ctx) {
++			ret = -EEXIST;
++		} else if (other->rx_ports & rx_ports) {
++			ret = -EBUSY;
++		}
++	}
++	if (!ret && slot < 0)
++		ret = -ENOSPC;
++	if (!ret) {
++		rcu_assign_pointer(xrx500_wlan_slot[slot], w);
++		WRITE_ONCE(xrx500_wlan_rx_mask,
++			   xrx500_wlan_rx_mask | rx_ports);
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	if (ret)
++		kfree(w);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(xrx500_wlan_register);
++
++void xrx500_wlan_unregister(const struct xrx500_wlan_ops *ops, void *ctx)
++{
++	struct xrx500_wlan *found = NULL;
++	struct xrx500_cbm_flow *fl, *tmp;
++	int i, slot = -1;
++	u16 mask = 0;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	for (i = 0; i < XRX500_WLAN_MAX; i++) {
++		struct xrx500_wlan *w = xrx500_wlan_get(i);
++
++		if (!w)
++			continue;
++		if (w->ops == ops && w->ctx == ctx) {
++			found = w;
++			slot = i;
++		} else {
++			mask |= w->rx_ports;
++		}
++	}
++	if (found) {
++		WRITE_ONCE(xrx500_wlan_rx_mask, mask);
++		list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node) {
++			if (fl->owner != slot)
++				continue;
++			if (xrx500_cbm_rt_ops)
++				xrx500_cbm_rt_ops->session_del(xrx500_cbm_rt_ctx,
++							       fl->handle);
++			xrx500_cbm_flow_free(fl);
++		}
++		RCU_INIT_POINTER(xrx500_wlan_slot[slot], NULL);
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	if (found) {
++		synchronize_rcu();
++		kfree(found);
++	}
++}
++EXPORT_SYMBOL_GPL(xrx500_wlan_unregister);
++
++int xrx500_wlan_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			 void *type_data)
++{
++	return xrx500_cbm_setup_tc(dev, type, type_data);
++}
++EXPORT_SYMBOL_GPL(xrx500_wlan_setup_tc);
++
++int xrx500_wlan_flow_flush(bool (*match)(void *arg,
++					 const struct gswip_xrx500_rt_flow *flow,
++					 int iifindex, int oifindex),
++			   void *arg)
++{
++	struct xrx500_cbm_flow *fl, *tmp;
++	int n = 0;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node) {
++		if (!match(arg, &fl->flow, fl->iifindex, fl->oifindex))
++			continue;
++		if (xrx500_cbm_rt_ops)
++			xrx500_cbm_rt_ops->session_del(xrx500_cbm_rt_ctx,
++						       fl->handle);
++		xrx500_cbm_flow_free(fl);
++		n++;
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	return n;
++}
++EXPORT_SYMBOL_GPL(xrx500_wlan_flow_flush);
++
+ static const struct net_device_ops xrx500_cbm_netdev_ops = {
+ 	.ndo_open = xrx500_cbm_open,
+ 	.ndo_stop = xrx500_cbm_stop,
+@@ -3468,6 +3878,8 @@
+ 	ret = register_netdev(ndev);
+ 	if (ret) {
+ 		dev_err(dev, "register_netdev: %d\n", ret);
++		scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock)
++			xrx500_cbm_conduit[index] = NULL;
+ 		goto err_qidt;
+ 	}
+ 
+@@ -3505,9 +3917,12 @@
+ 
+ 	unregister_netdev(priv->ndev);
+ 	rtnl_lock();
+-	for (i = 0; i < ARRAY_SIZE(xrx500_cbm_conduit); i++)
+-		if (xrx500_cbm_conduit[i] == priv)
++	for (i = 0; i < ARRAY_SIZE(xrx500_cbm_conduit); i++) {
++		if (xrx500_cbm_conduit[i] != priv)
++			continue;
++		scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock)
+ 			xrx500_cbm_conduit[i] = NULL;
++	}
+ 	rtnl_unlock();
+ 	xrx500_cbm_relay_cancel();
+ 
+--- a/include/linux/gswip_xrx500_rt.h
++++ b/include/linux/gswip_xrx500_rt.h
+@@ -35,6 +35,11 @@
+ 	u8 smac[6], dmac[6];
+ 	u8 ext_id;
+ 	bool upstream;
++	/* Appended so that older readers of the fields above still work. Set by
++	 * a WLAN registrant (linux/xrx500_dc.h) for the routing module, zero
++	 * otherwise.
++	 */
++	u32 ext[4];
+ };
+ 
+ /**
