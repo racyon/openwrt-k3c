@@ -1,0 +1,13 @@
+{
+	"admin/status/k3c": {
+		"title": "K3C 가속·온도",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "k3c/status"
+		},
+		"depends": {
+			"acl": [ "luci-app-k3c" ]
+		}
+	}
+}

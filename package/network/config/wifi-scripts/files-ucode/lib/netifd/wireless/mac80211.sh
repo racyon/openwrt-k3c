@@ -167,6 +167,16 @@ function config_add_mesh_params(config, data) {
 		config_add(config, param, data[param]);
 }
 
+/*
+ * K3C: the radios of the wav500 driver have their own handler: the driver makes
+ * its interfaces itself, and they are not deleted or added here.
+ */
+const WAV500 = '/usr/share/wav500/wireless.uc';
+
+function wav500_handler(op, phy) {
+	return system([ 'ucode', WAV500, op, ARGV[2], ARGV[3], phy ]);
+}
+
 function setup() {
 	let data = json(ARGV[3]);
 
@@ -176,6 +186,10 @@ function setup() {
 		netifd.set_retry(false);
 		return 1;
 	}
+
+	if (fs.access(WAV500) &&
+	    fs.basename(fs.readlink(`/sys/class/ieee80211/${data.phy}/device/driver`) ?? '') == 'wav500')
+		return wav500_handler('setup', data.phy);
 	data.phy_suffix = phy_suffix(data.config.radio, ":");
 	data.vif_phy_suffix = phy_suffix(data.config.radio, ".");
 	data.ifname_prefix = data.config.ifname_prefix;
@@ -327,6 +341,9 @@ function teardown() {
 		log('Bug: PHY is undefined for device');
 		return 1;
 	}
+
+	if (data.data.wav500)
+		return wav500_handler('teardown', data.data.phy);
 
 	log(`Tearing down ${data.data.phy}`);
 

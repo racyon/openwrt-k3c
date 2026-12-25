@@ -209,6 +209,13 @@ phicomm,k3c-a1)
 	# once a physical unit confirms the 3-jack layout. See ISSUES.md H1.
 	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
 
+	# The Wi-Fi settings of a first boot or after a reset: both radios on,
+	# open (no key; set one after the first login). An existing
+	# /etc/config/wireless, or the old /etc/config/wav500, is kept.
+	ucidef_set_wireless 2g k3c-2.4g none
+	ucidef_set_wireless 5g k3c-5g none
+	ucidef_set_country KR
+
 	# MAC addresses live in the U-Boot environment (ubootconfigA, ethaddr).
 	lan_mac=$(mtd_get_mac_ascii ubootconfigA ethaddr)
 	case "$lan_mac" in

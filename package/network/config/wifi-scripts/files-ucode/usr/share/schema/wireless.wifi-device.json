@@ -4,6 +4,14 @@
 	"description": "OpenWrt WiFi Device Schema",
 	"type": "object",
 	"properties": {
+		"beamforming": {
+			"description": "wav500 (K3C): single user beamforming on 5 GHz",
+			"type": "boolean"
+		},
+		"qam256": {
+			"description": "wav500 (K3C): 256-QAM on 2.4 GHz",
+			"type": "boolean"
+		},
 		"acs_chan_bias": {
 			"description": "Can be used to increase (or decrease) the likelihood of a specific channel to be selected by the ACS algorithm",
 			"type": "string"

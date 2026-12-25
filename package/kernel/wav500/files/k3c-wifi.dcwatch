@@ -1,0 +1,140 @@
+#!/bin/sh
+# The watch over a DirectConnect boot, started by /etc/init.d/k3c-wifi
+# (the probe79 watch, with the radios now set up by netifd).
+#   1. fw4 is reloaded whenever the Wi-Fi ports of br-lan change, so that routed
+#      downloads can leave the processor.
+#   2. DirectConnect that did not come up, or stopped: reboot, and the next boot
+#      loads the normal driver. The line "wav500-dc: GIVEN UP" stays in the
+#      console record in RAM, which the init reads; nothing is written to flash.
+#   3. After <prove> seconds with every configured radio up and nothing wrong
+#      the start counts as good: /etc/wav500.dcpend and .dcfails are removed,
+#      the one flash write of a good boot while DC is loaded.
+# /tmp/wav500-dc-auto (from the init): "<seconds before the reboot> <radios> <prove>"
+# /var/run/wav500/<interface>.want (from the netifd handler): this radio is to run
+GRACE=5 RADIOS=1 PROVE=0
+[ -r /tmp/wav500-dc-auto ] && read -r GRACE RADIOS PROVE < /tmp/wav500-dc-auto
+PROVE=${PROVE:-0}
+# the test switch of the init: fail on purpose, once ("watch" or "panic")
+TEST=
+[ -r ${DCTESTF:-/tmp/wav500-dc-test} ] && {
+	read -r TEST < ${DCTESTF:-/tmp/wav500-dc-test}
+	rm -f ${DCTESTF:-/tmp/wav500-dc-test}
+}
+UP_MAX=120		# seconds a radio has to be "up" in, from its start
+RUN=/var/run/wav500
+SYS=${SYS:-/sys}
+KMSG=${KMSG:-/dev/kmsg}
+
+log() {
+	logger -t dcwatch "$*"
+	echo "<4>dcwatch: $*" > $KMSG
+}
+now() { cut -d. -f1 /proc/uptime; }
+# kernel messages after which memory or the card cannot be trusted
+BAD='Oops|BUG:|Kernel bug|Data bus|GUARD|MAC_FATAL|NOT RESTORED|DID NOT STOP|fsqm\['
+# of these, the ones that say memory may be broken: no clean shutdown, it writes
+# to flash
+MEM='Oops|BUG:|Kernel bug|Data bus|GUARD|NOT RESTORED|DID NOT STOP|fsqm\['
+bad() { dmesg | grep -v dcwatch | grep -E "$BAD" | tail -n 1; }
+fall_back() {
+	echo "<4>wav500-dc: GIVEN UP: $1" > $KMSG
+	touch /tmp/wav500-dc-failed
+	log "$1"
+	if echo "$1" | grep '^kernel message' | grep -qE "$MEM"; then
+		log "rebooting hard into the normal driver in 10 s"
+		sleep 10
+		echo b > ${SYSRQ:-/proc/sysrq-trigger}
+		sleep 60
+	fi
+	log "rebooting into the normal driver in $GRACE s"
+	sleep $GRACE
+	# should the reboot not get through
+	( trap "" HUP TERM; sleep 60; echo b > /proc/sysrq-trigger ) </dev/null >/dev/null 2>&1 &
+	reboot
+	sleep 600
+	exit 0
+}
+
+seen=
+up=" "		# interfaces that have been up
+waited=" "	# "<interface>:<seconds>"
+since=$(now)
+beat=$since
+proven=
+log "watching: $RADIOS radio(s), $GRACE s before a reboot, prove $PROVE s"
+while sleep 5; do
+	cur=$(ls $SYS/class/net/br-lan/brif 2>/dev/null | grep '^wlan' | tr '\n' ' ')
+	if [ "$cur" != "$seen" ]; then
+		sleep 3
+		fw4 reload >/dev/null 2>&1
+		seen=$cur
+		log "firewall reloaded, Wi-Fi ports of br-lan: ${cur:-none}"
+	fi
+	b=$(bad)
+	[ -z "$b" ] || fall_back "kernel message: $b"
+	n=0 nup=0 pending=0
+	for f in $SYS/bus/pci/devices/*/dc_auto; do
+		[ -e "$f" ] || continue
+		n=$((n+1))
+		s=$(cat $f 2>/dev/null)
+		IF=$(ls ${f%/dc_auto}/net 2>/dev/null | head -n 1)
+		case $s in
+		*state=failed*|*state=lost*)
+			fall_back "${IF:-a radio}: $s" ;;
+		*state=up*)
+			nup=$((nup+1))
+			case $up in *" $IF "*) ;; *) up="$up$IF "; log "$IF: $s" ;; esac
+			continue ;;
+		esac
+		# not up (yet): a radio that is to run has to get there
+		[ -n "$IF" ] && [ -f $RUN/$IF.want ] || continue
+		pending=1
+		t=0 others=
+		for w in $waited; do
+			case $w in
+			"$IF":*) t=${w#*:} ;;
+			*) others="$others$w " ;;
+			esac
+		done
+		t=$((t + 5))
+		waited="$others$IF:$t "
+		[ $t -lt $UP_MAX ] || fall_back "$IF: not up after $t s: ${s:-no status}"
+	done
+	[ $n -ge $RADIOS ] || fall_back "DirectConnect status of $n radio(s), want $RADIOS"
+	# the forced failure, by the same road as a real one: once every radio is
+	# up, or after 90 s
+	if [ -n "$TEST" ] && { { [ $pending = 0 ] && [ $nup -ge 1 ]; } ||
+	   [ $(($(now) - since)) -ge 90 ]; }; then
+		case $TEST in
+		panic)
+			log "TEST: crashing the kernel now"
+			sync
+			sleep 2
+			echo c > ${SYSRQ:-/proc/sysrq-trigger}
+			sleep 60 ;;
+		*)
+			fall_back "TEST: failure forced by the test switch" ;;
+		esac
+		TEST=
+	fi
+	[ $PROVE -gt 0 ] || continue
+	t=$(now)
+	# keeps the mark in the console record, however much is logged
+	if [ $((t - beat)) -ge 1800 ]; then
+		echo "<4>wav500-dc: RUNNING" > $KMSG
+		beat=$t
+	fi
+	# no radio is to run at all (turned off since the start): not a failure
+	idle=1
+	for f in $RUN/*.want; do
+		[ -e "$f" ] && idle=
+	done
+	if [ -z "$proven" ] && [ $pending = 0 ] && { [ $nup -ge 1 ] || [ -n "$idle" ]; } &&
+	   [ $((t - since)) -ge $PROVE ]; then
+		rm -f ${DCPEND:-/etc/wav500.dcpend} ${DCFAILS:-/etc/wav500.dcfails}
+		sync
+		touch /tmp/wav500-dc-proven
+		proven=1
+		log "DirectConnect held for $PROVE s: this start counts as good"
+	fi
+done

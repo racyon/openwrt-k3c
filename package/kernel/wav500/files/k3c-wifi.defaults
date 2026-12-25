@@ -1,0 +1,180 @@
+#!/bin/sh
+# Phicomm K3C, first boot of an image:
+#  1. remove what an earlier hand install left in the overlay and would act
+#     against the image (only there after an upgrade that kept the whole
+#     overlay, or after writing the volumes by hand);
+#  2. take the Wi-Fi settings of /etc/config/wav500 over into
+#     /etc/config/wireless. Keys are copied, never printed.
+# K3C_ROOT and the K3C_* paths are for the test with a fake root.
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+
+R=${K3C_ROOT:-}
+PCI=${K3C_PCI:-/sys/bus/pci/devices}
+
+log() { logger -t k3c-wifi "first boot: $*"; }
+
+# Only files the image does not have itself are removed: removing one it has
+# would hide the image's file. The init takes the image's copies (/rom) first.
+for f in "$R"/etc/init.d/wav500 "$R"/etc/rc.d/S96wav500 \
+	 "$R"/etc/rc.d/K10wav500 "$R"/lib/modules/*/wav500.ko \
+	 "$R"/usr/lib/wav500/*.ko "$R"/usr/lib/wav500-dc/*; do
+	[ -e "$f" ] || [ -L "$f" ] || continue
+	p=${f#"$R"}
+	[ -e "$R/rom$p" ] && continue
+	rm -f "$f" && log "removed the old $p"
+done
+# a firmware file copied by hand must not stand in for the image's
+for f in "$R"/rom/lib/firmware/wav500/*; do
+	[ -f "$f" ] || continue
+	t=$R/lib/firmware/wav500/${f##*/}
+	cmp -s "$f" "$t" || { cp -f "$f" "$t" && log "restored firmware ${f##*/}"; }
+done
+# state of earlier trial installs
+rm -f "$R/etc/wav500.tries" "$R/etc/wav500.dcpend" "$R/etc/wav500.dcfails" "$R/etc/wav500.dctried"
+
+OLD=$R/etc/config/wav500
+[ -f "$OLD" ] || exit 0
+
+# the path netifd knows a radio by: its PCIe device
+pci_path() {
+	local p
+
+	p=$(readlink -f "$PCI/$1" 2>/dev/null | sed -e 's|^.*/sys/devices/||' -e 's|^platform/||')
+	case $p in
+	*"$1") echo "$p" ;;
+	*) echo "$2" ;;
+	esac
+}
+PATH5=$(pci_path 0000:01:00.0 18900000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0)
+PATH2=$(pci_path 0001:01:00.0 18400000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0)
+
+config_load wav500
+config_get_bool enabled global enabled 0
+config_get country global country KR
+config_get bridge global bridge br-lan
+# only when it was said: otherwise /etc/config/k3c stays as it is
+config_get_bool directconnect global directconnect ''
+
+# the network whose device is that bridge
+NETWORK=lan
+find_network() {
+	local dev
+
+	config_get dev "$1" device
+	[ "$dev" = "$bridge" ] && NETWORK=$1
+}
+config_load network
+config_foreach find_network interface
+
+[ -f "$R/etc/config/wireless" ] && {
+	cp "$R/etc/config/wireless" "$R/etc/wireless.pre-k3c.bak"
+	chmod 600 "$R/etc/wireless.pre-k3c.bak"
+}
+touch "$R/etc/config/wireless"
+
+# drop the sections for these two radios, generated or left over
+drop_radio() {
+	local path
+
+	config_get path "$1" path
+	case $path in
+	*0000:01:00.0|*0001:01:00.0) DROP="$DROP $1" ;;
+	esac
+}
+drop_iface() {
+	local dev d
+
+	config_get dev "$1" device
+	for d in $DROP radio0 radio1; do
+		[ "$dev" = "$d" ] && { uci -q delete "wireless.$1"; return; }
+	done
+}
+DROP=
+config_load wireless
+config_foreach drop_radio wifi-device
+config_foreach drop_iface wifi-iface
+for s in $DROP radio0 radio1 default_radio0 default_radio1; do
+	uci -q delete "wireless.$s"
+done
+
+FAIL=
+set_opt() { uci set "wireless.$1=$2" || FAIL=1; }
+
+migrate_radio() {
+	local sec=$1 band channel width ssid key disabled coding beamforming qam256
+	local idx path dev ifc htmode
+
+	config_get band "$sec" band
+	case $band in
+	5g) idx=0 path=$PATH5 ;;
+	2g) idx=1 path=$PATH2 ;;
+	*) return ;;
+	esac
+	config_get channel "$sec" channel
+	config_get width "$sec" width 20
+	config_get ssid "$sec" ssid
+	config_get key "$sec" key
+	config_get_bool disabled "$sec" disabled 0
+	config_get_bool coding "$sec" coding 1
+	# as before: off unless it was set
+	config_get_bool beamforming "$sec" beamforming 0
+	config_get_bool qam256 "$sec" qam256 1
+	dev=radio$idx
+	ifc=default_radio$idx
+
+	case $width in 40|80) ;; *) width=20 ;; esac
+	if [ $band = 5g ]; then
+		htmode=VHT$width
+		channel=${channel:-149}
+	else
+		[ $width = 80 ] && width=40
+		htmode=HT$width
+		channel=${channel:-6}
+	fi
+
+	set_opt $dev wifi-device
+	set_opt $dev.type mac80211
+	set_opt $dev.path "$path"
+	set_opt $dev.band $band
+	set_opt $dev.channel "$channel"
+	set_opt $dev.htmode $htmode
+	set_opt $dev.country "$country"
+	[ $coding = 1 ] || {
+		set_opt $dev.ldpc 0
+		set_opt $dev.tx_stbc 0
+		set_opt $dev.rx_stbc 0
+	}
+	if [ $band = 5g ]; then
+		set_opt $dev.beamforming $beamforming
+	else
+		set_opt $dev.qam256 $qam256
+	fi
+
+	set_opt $ifc wifi-iface
+	set_opt $ifc.device $dev
+	set_opt $ifc.network "$NETWORK"
+	set_opt $ifc.mode ap
+	set_opt $ifc.ssid "$ssid"
+	set_opt $ifc.encryption psk2
+	set_opt $ifc.key "$key"
+	[ $enabled = 1 ] && [ $disabled = 0 ] || set_opt $ifc.disabled 1
+	log "took over $dev ($band) from /etc/config/wav500"
+}
+config_load wav500
+config_foreach migrate_radio radio
+
+uci -q get k3c.global >/dev/null || uci set k3c.global=global
+[ -z "$directconnect" ] || uci set k3c.global.directconnect=$directconnect || FAIL=1
+[ -z "$FAIL" ] && uci commit wireless && uci commit k3c || {
+	log "taking over the Wi-Fi settings failed, /etc/config/wav500 is kept"
+	uci -q revert wireless
+	exit 1
+}
+chmod 600 "$R/etc/config/wireless"
+# one place to configure: the old file is no longer read
+mv "$OLD" "$R/etc/wav500.config.bak" && chmod 600 "$R/etc/wav500.config.bak"
+exit 0

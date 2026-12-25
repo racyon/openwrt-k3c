@@ -615,7 +615,7 @@ static const struct hwmon_chip_info wav500_hwmon_chip_info = {
 };
 
 #define WAV500_THERMAL_MAX_STATE	3
-#define WAV500_THERMAL_STEP_OFFSET	2
+#define WAV500_THERMAL_STEP_OFFSET	3	/* dB; the vendor uses 0, 3, 6, 9 */
 
 static int wav500_cdev_get_max_state(struct thermal_cooling_device *cdev,
 				     unsigned long *state)

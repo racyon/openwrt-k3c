@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=wav500
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -18,18 +18,19 @@ endef
 define Package/wav500-k3c
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Phicomm K3C Wi-Fi bring-up (wav500 + hostapd)
-  DEPENDS:=@TARGET_intel_mips +kmod-wav500 +wpad-basic-mbedtls +wireless-regdb
+  TITLE:=Phicomm K3C Wi-Fi (wav500, DirectConnect, netifd handler)
+  DEPENDS:=@TARGET_intel_mips +kmod-wav500 +wpad-mbedtls +wireless-regdb +iw +wifi-scripts
 endef
 
 define Package/wav500-k3c/description
-  Boot service, UCI configuration and vendor firmware for the K3C radios.
-  The firmware blobs in firmware/ come from the device's stock image and are
-  not redistributable with this tree; see README.md.
+  Boot service, netifd wireless handler and vendor firmware for the K3C radios,
+  and the second build of the driver with DirectConnect (the Wi-Fi hardware
+  data path). The firmware blobs in firmware/ come from the device's stock
+  image and are not redistributable with this tree; see README.md.
 endef
 
 define Package/wav500-k3c/conffiles
-/etc/config/wav500
+/etc/config/k3c
 endef
 
 NOSTDINC_FLAGS := \
@@ -41,16 +42,31 @@ NOSTDINC_FLAGS := \
 	-include backport/autoconf.h \
 	-include backport/backport.h
 
+# src/: the normal driver (also the fallback); src-dc/: the DirectConnect build,
+# the same module name, loaded by its path
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)/dc
+	$(CP) ./src-dc/. $(PKG_BUILD_DIR)/dc/
+endef
+
 define Build/Compile
 	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" modules
+	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/dc" NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" modules
 endef
 
 define Package/wav500-k3c/install
-	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/etc/sysctl.d $(1)/lib/firmware/wav500
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/etc/sysctl.d $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/lib/firmware/wav500 $(1)/usr/lib/k3c-wifi/dc $(1)/usr/share/wav500
 	$(INSTALL_DATA) ./files/wav500.sysctl $(1)/etc/sysctl.d/90-wav500.conf
-	$(INSTALL_BIN) ./files/wav500.init $(1)/etc/init.d/wav500
-	$(INSTALL_CONF) ./files/wav500.config $(1)/etc/config/wav500
+	$(INSTALL_BIN) ./files/k3c-wifi.init $(1)/etc/init.d/k3c-wifi
+	$(INSTALL_CONF) ./files/k3c.config $(1)/etc/config/k3c
+	$(INSTALL_BIN) ./files/k3c-wifi.defaults $(1)/etc/uci-defaults/90-k3c-wifi
+	$(INSTALL_BIN) ./files/k3c-wifi.dcwatch $(1)/usr/lib/k3c-wifi/dcwatch
+	$(INSTALL_BIN) ./files/k3c-wifi.dctimer $(1)/usr/lib/k3c-wifi/dctimer
+	$(INSTALL_BIN) ./files/wireless.uc $(1)/usr/share/wav500/wireless.uc
 	$(INSTALL_DATA) ./firmware/*.bin $(1)/lib/firmware/wav500/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/dc/wav500.ko $(1)/usr/lib/k3c-wifi/dc/wav500.ko
 endef
 
 $(eval $(call KernelPackage,wav500))

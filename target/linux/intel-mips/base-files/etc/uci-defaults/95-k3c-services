@@ -1,0 +1,35 @@
+#!/bin/sh
+# Phicomm K3C, first boot of a fresh install (or the first of an image that has
+# these services): no VPN daemon or IGMP proxy runs until it is turned on, NAT is offloaded to
+# hardware. Once done it is marked in /etc/config/k3c, so that an upgrade which
+# keeps the settings does not undo what was chosen since.
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+
+# The RADIUS server that comes with the full wpad is off, but its sample clients
+# file lets any address in with the secret "radius": empty exactly that file.
+# Every first boot of an image, as the file is not kept by every upgrade.
+R=${K3C_ROOT:-}/etc/radius/clients
+[ "$(cat $R 2>/dev/null)" = "0.0.0.0/0 radius" ] &&
+	echo "# <address or network> <shared secret>" > $R
+[ "$(uci -q get k3c.global.services_set)" = 1 ] && exit 0
+
+for s in swanctl ipsec openvpn igmpproxy; do
+	[ -x /etc/init.d/$s ] && /etc/init.d/$s disable
+done
+
+if uci -q get firewall.@defaults[0] >/dev/null; then
+	for o in flow_offloading flow_offloading_hw; do
+		uci -q get firewall.@defaults[0].$o >/dev/null ||
+			uci set firewall.@defaults[0].$o=1
+	done
+	uci commit firewall
+fi
+
+uci -q get k3c.global >/dev/null || uci set k3c.global=global
+uci set k3c.global.services_set=1
+uci commit k3c
+exit 0

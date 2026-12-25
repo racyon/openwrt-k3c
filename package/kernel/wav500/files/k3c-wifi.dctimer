@@ -1,0 +1,31 @@
+#!/bin/sh
+# The dead-man of a DirectConnect trial, started by /etc/init.d/k3c-wifi while
+# /etc/wav500.dctimer holds a number of seconds: after that long DirectConnect is
+# turned off and the box restarts, unless the file is gone by then.
+T=${DCTIMER:-/etc/wav500.dctimer}
+
+log() { logger -t k3c-wifi "dctimer: $*"; }
+
+secs=$(head -n 1 $T 2>/dev/null)
+case $secs in
+''|*[!0-9]*) log "$T does not hold a number of seconds"; exit 0 ;;
+esac
+[ $secs -ge 120 ] || secs=120
+log "DirectConnect off and restart in $secs s, unless $T is removed"
+sleep $secs
+[ -e $T ] || { log "cancelled"; exit 0; }
+uci set k3c.global=global
+uci set k3c.global.directconnect=0
+uci commit k3c
+rm -f $T
+sync
+# not out of an unconfirmed boot: that restart would go to the vendor firmware
+[ "$(fw_printenv -n update_chk 2>/dev/null)" = 0 ] || {
+	log "DirectConnect turned off; the boot is not confirmed, so no restart"
+	exit 0
+}
+log "time is up: restarting without DirectConnect"
+reboot
+# should the restart not get through
+sleep 90
+echo b > ${SYSRQ:-/proc/sysrq-trigger}

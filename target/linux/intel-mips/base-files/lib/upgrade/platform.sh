@@ -99,8 +99,22 @@ platform_k3c_check() {
 	return 1
 }
 
+# The DirectConnect build of the Wi-Fi driver is loaded: the cards write into
+# DRAM by themselves. No firmware is written while it runs.
+platform_k3c_dc_active() {
+	[ -e /sys/module/wav500/parameters/dc_auto ]
+}
+
 platform_check_image() {
 	if [ "$(board_name)" = "phicomm,k3c-a1" ]; then
+		if platform_k3c_dc_active; then
+			echo "K3C: DirectConnect (the Wi-Fi hardware path) is running: no"
+			echo "     firmware is written now. Restart once without it and"
+			echo "     upgrade then (LuCI: Status > K3C, or:"
+			echo "     touch /etc/wav500.dcskip; reboot)"
+			# 74: not to be forced with sysupgrade -F
+			return 74
+		fi
 		platform_k3c_check || return 1
 		echo "K3C: the new image boots once. If it works, keep it with"
 		echo "     fw_setenv update_chk 0"
@@ -239,6 +253,10 @@ platform_do_upgrade() {
 		CI_KERNPART=kernelA
 		CI_ROOTPART=rootfs
 		CI_UBIPART=ubi
+		if platform_k3c_dc_active; then
+			echo "K3C: DirectConnect is running, flash not written."
+			nand_do_upgrade_failed
+		fi
 		if platform_k3c_check && fw_setenv update_chk 3 &&
 		   [ "$(fw_printenv -n update_chk)" = 3 ]; then
 			nand_do_upgrade "$1"

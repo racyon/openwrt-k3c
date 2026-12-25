@@ -64,6 +64,14 @@ static struct ieee80211_channel wav500_5ghz_channels[] = {
 	CHAN5G(165, 5825),
 };
 
+/*
+ * Channels 52-144 need radar detection, which this driver has no tested support
+ * for: they are not offered unless asked for.
+ */
+static bool dfs_channels;
+module_param(dfs_channels, bool, 0444);
+MODULE_PARM_DESC(dfs_channels, "offer the DFS channels 52-144 (radar handling untested: N)");
+
 static struct ieee80211_rate wav500_2ghz_rates[] = {
 	{ .bitrate = 10,  .hw_value = 0 },
 	{ .bitrate = 20,  .hw_value = 1, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
@@ -367,6 +375,46 @@ bool wav500_any_ap_started(struct wav500_priv *priv)
 static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 			       const u8 *mac, u16 sid);
 
+/* The power limit of a channel: what the regulatory domain allows, lowered by
+ * the user's txpower. The reduction for heat is a separate thing (an offset
+ * below this limit, SET_TX_PWR_LIM in dB), so neither replaces the other.
+ */
+static int wav500_txpower_limit(struct wav500_priv *priv,
+				const struct ieee80211_channel *chan)
+{
+	int dbm = (chan && chan->max_power > 0) ? chan->max_power : 20;
+	int user = READ_ONCE(priv->user_txpower_dbm);
+
+	return user && user < dbm ? user : dbm;
+}
+
+static int wav500_cfg_set_tx_power(struct wiphy *wiphy,
+				   struct wireless_dev *wdev, int radio_idx,
+				   enum nl80211_tx_power_setting type, int mbm)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+	struct ieee80211_channel *chan;
+
+	/* "fixed" is taken as a limit too: the card is only ever held below */
+	if (type != NL80211_TX_POWER_AUTOMATIC && mbm < 0)
+		return -EINVAL;
+	WRITE_ONCE(priv->user_txpower_dbm,
+		   type == NL80211_TX_POWER_AUTOMATIC ? 0 : max(mbm / 100, 1));
+
+	/* a radio that is off takes it with its next channel */
+	if (!priv->fw_ready || !READ_ONCE(priv->radio_on) || !priv->op_freq)
+		return 0;
+	chan = ieee80211_get_channel(wiphy, priv->op_freq);
+	if (!chan)
+		return 0;
+	wav500_umi_set_tpc_config(priv, wav500_txpower_limit(priv, chan));
+	/* in case the new limits dropped the reduction for heat */
+	if (READ_ONCE(priv->tx_power_offset))
+		wav500_umi_set_tx_power_offset(priv,
+					       READ_ONCE(priv->tx_power_offset));
+	return 0;
+}
+
 static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 			       struct cfg80211_ap_settings *settings)
 {
@@ -462,10 +510,9 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (need_chan_set) {
 		struct ieee80211_channel *ch_obj =
 			ieee80211_get_channel(priv->wiphy, freq);
-		int pwr_dbm = (ch_obj && ch_obj->max_power > 0) ?
-			      ch_obj->max_power : 20;
 
-		wav500_umi_set_tpc_config(priv, pwr_dbm);
+		wav500_umi_set_tpc_config(priv,
+					  wav500_txpower_limit(priv, ch_obj));
 		wav500_umi_set_tpc_gen5(priv, ch);
 
 		ret = wav500_umi_set_chan(priv, freq, width, center_freq);
@@ -1614,7 +1661,7 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	width = wav500_nl_width_to_umi(chandef.width);
 	ch = (u8)ieee80211_frequency_to_channel(freq);
 
-	pwr_dbm = (chandef.chan->max_power > 0) ? chandef.chan->max_power : 20;
+	pwr_dbm = wav500_txpower_limit(priv, chandef.chan);
 	wav500_umi_set_tpc_config(priv, pwr_dbm);
 	wav500_umi_set_tpc_gen5(priv, ch);
 
@@ -1911,7 +1958,8 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 				READ_ONCE(priv->tx_power_offset));
 	}
 
-	wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);
+	wav500_umi_set_tpc_config(priv,
+				  wav500_txpower_limit(priv, chandef->chan));
 	wav500_umi_set_tpc_gen5(priv, ch);
 
 	ret = wav500_umi_set_chan(priv, freq, width, center_freq);
@@ -2242,6 +2290,7 @@ const struct cfg80211_ops wav500_cfg80211_ops = {
 	.set_wiphy_params = wav500_cfg_set_wiphy_params,
 	.connect = wav500_cfg_connect,
 	.disconnect = wav500_cfg_disconnect,
+	.set_tx_power = wav500_cfg_set_tx_power,
 	.get_tx_power = wav500_cfg_get_tx_power,
 	.get_channel = wav500_cfg_get_channel,
 	.dump_survey = wav500_cfg_dump_survey,
@@ -2269,7 +2318,8 @@ static void wav500_reg_notifier(struct wiphy *wiphy,
 			ieee80211_get_channel(wiphy, priv->op_freq);
 
 		if (ch && ch->max_power > 0)
-			wav500_umi_set_tpc_config(priv, ch->max_power);
+			wav500_umi_set_tpc_config(priv,
+						  wav500_txpower_limit(priv, ch));
 	}
 }
 
@@ -2332,6 +2382,16 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 					       GFP_KERNEL);
 		if (!sband->channels)
 			return -ENOMEM;
+		/* kept by cfg80211: flags set here end up in orig_flags */
+		if (!dfs_channels) {
+			int i;
+
+			for (i = 0; i < sband->n_channels; i++)
+				if (sband->channels[i].center_freq >= 5260 &&
+				    sband->channels[i].center_freq <= 5720)
+					sband->channels[i].flags |=
+						IEEE80211_CHAN_DISABLED;
+		}
 		if (hweight8(priv->ant_mask) < 4) {
 			sband->ht_cap.mcs.rx_mask[3] = 0;
 			sband->vht_cap.vht_mcs.rx_mcs_map = cpu_to_le16(0xffea);

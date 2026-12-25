@@ -250,6 +250,7 @@ struct wav500_priv {
 	u32 op_cf1;
 	u16 beacon_interval;
 	int cur_txpower_dbm;
+	int user_txpower_dbm;	/* "txpower" of the user, 0: none */
 	/* Channel Switch Announcement (CSA) state (ops->channel_switch). */
 	struct wiphy_delayed_work csa_work;
 	struct cfg80211_chan_def csa_chandef;

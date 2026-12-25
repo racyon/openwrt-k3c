@@ -1,0 +1,281 @@
+#!/bin/sh /etc/rc.common
+# Phicomm K3C Wi-Fi: loads the wav500 driver, the normal build or the one with
+# DirectConnect, then lets netifd set the radios up from /etc/config/wireless.
+# hostapd is started by /usr/share/wav500/wireless.uc, not from here.
+
+USE_PROCD=1
+START=96
+STOP=10
+
+# Starts that did not live for two minutes. A driver crash panics the box, so
+# after two in a row Wi-Fi stays off instead of boot-looping.
+TRIES=/etc/wav500.tries
+RUN=/var/run/wav500
+FWDIR=/lib/firmware/wav500
+LIBDIR=/usr/lib/k3c-wifi
+ROM=/rom
+
+log() { logger -t k3c-wifi "$*"; }
+
+# The image's own file, not a copy an earlier hand install left in the overlay
+# (a module built for another kernel configuration must not be loaded). For
+# development: "touch /etc/wav500.overlay" takes the overlay's files.
+rom() {
+	if [ -e "$ROM$1" ] && [ ! -e /etc/wav500.overlay ]; then
+		echo "$ROM$1"
+	else
+		echo "$1"
+	fi
+}
+
+# Per-unit calibration is in the "calibration" partition: a tar.gz holding
+# wlanconfig.gz, which holds cal_wlan0.bin (5GHz) and cal_wlan1.bin (2.4GHz).
+extract_cal() {
+	local mtd tmp rc f src
+
+	[ -s $FWDIR/cal_wlan0.bin ] && [ -s $FWDIR/cal_wlan1.bin ] && return 0
+	mtd=$(find_mtd_part calibration)
+	[ -n "$mtd" ] || { log "no calibration partition"; return 1; }
+	tmp=$(mktemp -d /tmp/wav500-cal.XXXXXX) || return 1
+	tar -xzf "$mtd" -C "$tmp" 2>/dev/null
+	zcat "$tmp/wlanconfig.gz" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null
+	mkdir -p $FWDIR
+	rc=0
+	for f in cal_wlan0.bin cal_wlan1.bin; do
+		src=$(find "$tmp" -name $f | head -n 1)
+		[ -s "$src" ] && cp "$src" $FWDIR/$f || rc=1
+	done
+	rm -rf "$tmp"
+	[ $rc = 0 ] || log "calibration extraction failed"
+	return $rc
+}
+
+# DirectConnect (both radios, hardware paths), on at every boot unless:
+# "option directconnect '0'" in /etc/config/k3c (then reboot), the image is not
+# confirmed yet (update_chk), no radio is enabled, or the boot before did not
+# hold.
+DCKO=$LIBDIR/dc/wav500.ko
+DCWATCH=$LIBDIR/dcwatch
+DCBLOB=$FWDIR/host_interface_gen5b_dc_mode0.bin
+DCPEND=/etc/wav500.dcpend	# a DC start that has not proven itself yet
+DCFAILS=/etc/wav500.dcfails	# boots given back to the normal driver in a row
+DCSKIP=/etc/wav500.dcskip	# leave DC out of one boot (before an upgrade)
+DCMAX=3				# so many failures: off until DCFAILS is removed
+# the console of the boot before (kept in RAM over a reboot, not over a power cut)
+DCPREV=/sys/fs/pstore/console-ramoops-0
+# A test of the fallback, one shot: "echo watch > /etc/wav500.dctest" (the watch
+# gives the start up, as it would after a real failure) or "echo panic > ..."
+# (the kernel is crashed), then reboot. DirectConnect has to be turned on.
+DCTEST=/etc/wav500.dctest
+# "echo <seconds> > /etc/wav500.dctimer": DirectConnect off and a restart after
+# that long, unless the file is removed (see dctimer)
+DCTIMER=/etc/wav500.dctimer
+DCPARAMS="dc_fw_2g=1 dc_fw_5g=1 dc_slot2=1 dc_auto=1 dc_msg0_umt=1 dc_allow_relay=1 dc_allow_wan=1 dc_deadman_s=0 dc_cap=1 dc_budget=4294967295"
+# why this boot has no DirectConnect, for the status page
+DCWHY=$RUN/dc-why
+
+dc_no() {
+	echo "$*" > $DCWHY
+	log "DirectConnect not loaded: $*"
+	return 1
+}
+
+# is there a radio netifd is going to set up
+iface_on() {
+	local dev dis
+
+	config_get dev "$1" device
+	[ "$dev" = "$2" ] || return 0
+	config_get_bool dis "$1" disabled 0
+	[ $dis = 1 ] || WANTED=1
+}
+
+radio_on() {
+	local dis
+
+	config_get_bool dis "$1" disabled 0
+	[ $dis = 1 ] || config_foreach iface_on wifi-iface "$1"
+}
+
+wireless_wanted() (
+	WANTED=
+	config_load wireless
+	config_foreach radio_on wifi-device
+	[ -n "$WANTED" ]
+)
+
+# what speaks against another DC start; nothing printed: nothing does
+dc_against() {
+	[ -e $DCPREV ] || mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+	# by itself: much logging can push the RUNNING line out of the record
+	grep -q 'wav500-dc: GIVEN UP' $DCPREV 2>/dev/null && { echo "the watch gave it up"; return; }
+	if grep -q 'wav500-dc: RUNNING' $DCPREV 2>/dev/null; then
+		grep -q 'Kernel panic' $DCPREV && { echo "the kernel panicked"; return; }
+		grep -q 'reboot: Restarting system' $DCPREV || { echo "it ended without a reboot"; return; }
+	fi
+	[ ! -e $DCPEND ] || echo "its start was never proven"
+}
+
+# 0: the DC module is in. 1: the normal one has to be loaded
+load_dc() {
+	local on skip why fails i ko chk test
+
+	# the test switch is cleared at once, whatever happens next
+	test=
+	if [ -e $DCTEST ]; then
+		test=$(head -n 1 $DCTEST 2>/dev/null)
+		rm -f $DCTEST
+		sync
+		# not cleared, so not armed: it must not come back every boot
+		[ ! -e $DCTEST ] || test=
+	fi
+
+	skip=0
+	if [ -e $DCSKIP ]; then
+		rm -f $DCSKIP
+		sync
+		skip=1
+	fi
+	config_load k3c
+	config_get_bool on global directconnect 1
+	[ $on = 1 ] || { dc_no "turned off"; return 1; }
+	[ $skip = 0 ] || { dc_no "left out of this boot as asked"; return 1; }
+	ko=$(rom $DCKO)
+	[ -f $ko ] && [ -f $(rom $DCWATCH) ] && [ -f $DCBLOB ] || { dc_no "files missing"; return 1; }
+	wireless_wanted || { dc_no "no radio is enabled (it starts with the next boot after one is)"; return 1; }
+	# Until the image is confirmed the next boot is the vendor firmware: a
+	# crash under DirectConnect would end the trial of the whole image.
+	chk=$(fw_printenv -n update_chk 2>/dev/null)
+	[ "$chk" = 0 ] || { dc_no "the boot is not confirmed (update_chk=${chk:-unreadable})"; return 1; }
+
+	fails=$(cat $DCFAILS 2>/dev/null)
+	why=$(dc_against)
+	if [ -n "$why" ]; then
+		fails=$((${fails:-0} + 1))
+		echo $fails > $DCFAILS
+		rm -f $DCPEND
+		# the start guard: this start is not the one that failed
+		echo 1 > $TRIES
+		sync
+		dc_no "$why ($fails in a row)"
+		return 1
+	fi
+	if [ ${fails:-0} -ge $DCMAX ]; then
+		dc_no "off after $fails failed starts (rm $DCFAILS to try again)"
+		return 1
+	fi
+	i=0
+	while [ $i -lt 30 ] && [ $(( $(cat /sys/class/net/wan/flags 2>/dev/null || echo 0) & 1 )) != 1 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	[ $i -lt 30 ] || { dc_no "the WAN interface is not up"; return 1; }
+	echo 1 > $DCPEND
+	sync
+	[ -e $DCPEND ] || { dc_no "the flash cannot be written"; return 1; }
+	echo "<4>wav500-dc: RUNNING" > /dev/kmsg
+	[ -d /sys/module/cfg80211 ] || modprobe cfg80211
+	if ! insmod $ko $DCPARAMS; then
+		rm -f $DCPEND
+		sync
+		dc_no "its module did not load"
+		return 1
+	fi
+	# for the watch: <seconds before a reboot> <radios> <seconds to prove>
+	echo "10 2 600" > /tmp/wav500-dc-auto
+	[ -z "$test" ] || echo "$test" > /tmp/wav500-dc-test
+	return 0
+}
+
+dc_timer() {
+	[ -e $DCTIMER ] || return 0
+	procd_open_instance dctimer
+	procd_set_param command /bin/sh $(rom $LIBDIR/dctimer)
+	procd_close_instance
+}
+
+load_modules() {
+	[ ! -d /sys/module/wav500 ] || return 0
+	load_dc && return 0
+	[ -d /sys/module/cfg80211 ] || modprobe cfg80211 || return 1
+	insmod $(rom /lib/modules/$(uname -r)/wav500.ko)
+}
+
+radios_present() {
+	ls /sys/bus/pci/drivers/wav500/*/net 2>/dev/null | grep -c '^wlan'
+}
+
+start_service() {
+	local tries i
+
+	. /lib/functions/system.sh
+
+	mkdir -p -m 700 $RUN
+	rm -f $RUN/ready $DCWHY
+	# first: it has to run also when Wi-Fi is left off
+	dc_timer
+
+	tries=$(cat $TRIES 2>/dev/null)
+	tries=${tries:-0}
+	if [ $tries -ge 2 ]; then
+		log "the last $tries starts did not survive 2 minutes, Wi-Fi stays off (rm $TRIES to retry)"
+		return 0
+	fi
+	echo $((tries + 1)) > $TRIES
+	sync
+
+	# a failure that is no crash does not count against the start guard
+	extract_cal && load_modules || {
+		echo 0 > $TRIES
+		sync
+		return 1
+	}
+
+	i=0
+	while [ $(radios_present) -lt 2 ] && [ $i -lt 20 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+
+	procd_open_instance guard
+	procd_set_param command /bin/sh -c "sleep 120; echo 0 > $TRIES"
+	procd_close_instance
+
+	if [ -e /tmp/wav500-dc-auto ]; then
+		procd_open_instance dcwatch
+		procd_set_param command /bin/sh $(rom $DCWATCH)
+		procd_set_param respawn 3600 10 0
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		procd_close_instance
+	fi
+
+	# from here on netifd's handler may act on the radios
+	touch $RUN/ready
+	# first boot: make the radios' sections now (the hotplug handler does the
+	# same, but may not have got to it), so "wifi up" finds them
+	/sbin/wifi config
+	/sbin/wifi up
+}
+
+stop_service() {
+	# given up: memory is in doubt, nothing is written. The next start sees the
+	# console record (and dcpend) and sets the count itself
+	[ ! -e /tmp/wav500-dc-failed ] || return 0
+	# a clean stop or shutdown is not a failed start
+	echo 0 > $TRIES
+	# nor a failed DirectConnect start, unless this is a restart
+	[ -n "$RESTARTING" ] || rm -f $DCPEND
+	sync
+}
+
+# the driver stays loaded: only the radios are set up again
+reload_service() {
+	[ -e /var/run/wav500/ready ] && /sbin/wifi up
+}
+
+restart() {
+	RESTARTING=1
+	stop "$@"
+	start "$@"
+}

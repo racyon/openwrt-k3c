@@ -1,0 +1,65 @@
+#!/bin/sh
+# K3C: the buttons of the LuCI page "Status > K3C".
+# ROM, PROC, SYS, ETC and DEV are for the test with a fake root.
+ROM=${ROM:-/rom}
+PROC=${PROC:-/proc}
+SYS=${SYS:-/sys}
+ETC=${ETC:-/etc}
+DEV=${DEV:-/dev}
+
+die() { echo "$*" >&2; exit 1; }
+
+# the device of a UBI volume, by name
+ubi_vol() {
+	local d
+
+	for d in $SYS/class/ubi/ubi*_*; do
+		[ "$(cat $d/name 2>/dev/null)" = "$1" ] && { echo $DEV/${d##*/}; return 0; }
+	done
+	return 1
+}
+
+# does the uImage header of a kernel volume name OpenWrt
+is_openwrt() {
+	dd if="$(ubi_vol $1)" bs=1 skip=32 count=32 2>/dev/null | grep -q OpenWrt
+}
+
+case "$1" in
+confirm)
+	# Keep the running image: from the next boot on it is this one (bank A)
+	# and no longer the vendor firmware.
+	grep -q " $ROM squashfs " $PROC/mounts 2>/dev/null || die "not running from flash"
+	[ ! -e $SYS/module/wav500/parameters/dc_auto ] || die "DirectConnect is loaded"
+	# as sysupgrade: OpenWrt in bank A, the vendor firmware in bank B
+	is_openwrt kernelA && ! is_openwrt kernelB || die "expected OpenWrt in bank A only"
+	chk=$(fw_printenv -n update_chk 2>/dev/null)
+	[ "$chk" != 0 ] || exit 0
+	[ "$chk" = 2 ] || die "update_chk is '$chk', not the trial state 2: not touched"
+	fw_setenv update_chk 0 || die "could not write the boot loader's environment"
+	[ "$(fw_printenv -n update_chk 2>/dev/null)" = 0 ] || die "update_chk did not read back as 0"
+	;;
+timerstop)
+	rm -f $ETC/wav500.dctimer
+	sync
+	;;
+dcskip)
+	# one boot without DirectConnect, for a firmware upgrade
+	touch /etc/wav500.dcskip
+	sync
+	( sleep 2; reboot ) >/dev/null 2>&1 &
+	;;
+dcretry)
+	# forget the failed DirectConnect starts; from the next boot on
+	rm -f /etc/wav500.dcfails /etc/wav500.dcpend
+	sync
+	;;
+wifiguard)
+	rm -f /etc/wav500.tries
+	sync
+	/etc/init.d/k3c-wifi start
+	;;
+*)
+	echo "usage: $0 confirm|timerstop|dcskip|dcretry|wifiguard" >&2
+	exit 1
+	;;
+esac

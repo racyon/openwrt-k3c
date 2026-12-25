@@ -16,7 +16,18 @@ define Device/phicomm_k3c-a1
 	wav500-k3c \
 	kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat \
 	block-mount iw pciutils usbutils uboot-envtools \
-	tcpdump
+	tcpdump igmpproxy miniupnpd-nftables luci-app-upnp \
+	sqm-scripts luci-app-sqm \
+	luci luci-app-k3c kmod-k3c-tsensor \
+	wireguard-tools kmod-wireguard luci-proto-wireguard \
+	openvpn-mbedtls luci-proto-openvpn kmod-ovpn-backports \
+	strongswan strongswan-minimal strongswan-swanctl luci-app-strongswan-swanctl \
+	strongswan-mod-kdf strongswan-mod-sha2 strongswan-mod-gcm \
+	strongswan-mod-pem strongswan-mod-pkcs1 strongswan-mod-constraints \
+	strongswan-mod-curve25519 strongswan-mod-attr strongswan-mod-md5 \
+	strongswan-mod-md4 strongswan-mod-eap-identity \
+	strongswan-mod-eap-mschapv2 \
+	kmod-crypto-gcm kmod-crypto-sha256 kmod-crypto-sha512 kmod-crypto-seqiv
   SUPPORTED_DEVICES := phicomm,k3c-a1
 
   FILESYSTEMS := squashfs ubifs

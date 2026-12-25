@@ -1,0 +1,100 @@
+#!/bin/sh
+# K3C: what the LuCI page "Status > K3C" shows, as JSON. Reads only.
+# PROC and ROM are for the test with a fake root.
+. /usr/share/libubox/jshn.sh
+
+SYS=${SYS:-/sys}
+ETC=${ETC:-/etc}
+RUN=${RUN:-/var/run/wav500}
+TMP=${TMP:-/tmp}
+PROC=${PROC:-/proc}
+ROM=${ROM:-/rom}
+
+first() { cat "$1" 2>/dev/null | head -n 1; }
+
+json_init
+# fixed: this port has no frequency scaling
+json_add_int cpu_mhz 800
+
+# the U-Boot bank switch: 0 this image is confirmed, 2 on trial (the next boot
+# is the vendor firmware). flash: not a system running from RAM
+json_add_object boot
+json_add_string update_chk "$(fw_printenv -n update_chk 2>/dev/null)"
+json_add_boolean flash "$(grep -q " $ROM squashfs " $PROC/mounts 2>/dev/null && echo 1 || echo 0)"
+json_close_object
+
+json_add_array temps
+# one request to the card gives all three of its sensors
+for f in $SYS/bus/pci/devices/*/temp_raw; do
+	[ -e "$f" ] || continue
+	d=${f%/temp_raw}
+	name=Wi-Fi
+	for h in $d/hwmon/hwmon*/name; do
+		case $(first $h) in
+		*_5g) name="Wi-Fi 5 GHz" ;;
+		*_2g) name="Wi-Fi 2.4 GHz" ;;
+		esac
+	done
+	json_add_object ""
+	json_add_string name "$name"
+	json_add_array mc
+	for t in $(first $f); do
+		json_add_int "" $((t * 1000))
+	done
+	json_close_array
+	json_close_object
+done
+for h in $SYS/class/hwmon/hwmon*; do
+	[ "$(first $h/name)" = grx350_soc ] || continue
+	for i in 1 2; do
+		t=$(first $h/temp${i}_input)
+		json_add_object ""
+		json_add_string name "SoC 센서 $i"
+		json_add_array mc
+		[ -z "$t" ] || json_add_int "" "$t"
+		json_close_array
+		json_close_object
+	done
+done
+json_close_array
+
+json_add_object dc
+loaded=0
+[ -e $SYS/module/wav500/parameters/dc_auto ] && loaded=1
+json_add_boolean driver "$([ -d $SYS/module/wav500 ] && echo 1 || echo 0)"
+json_add_boolean loaded $loaded
+json_add_boolean proven "$([ -e $TMP/wav500-dc-proven ] && echo 1 || echo 0)"
+json_add_string why "$(first $RUN/dc-why)"
+# ok, or why DirectConnect forwards nothing in hardware (VLAN, guest network)
+json_add_string net "$(first $SYS/module/wav500/parameters/dc_net)"
+json_add_int fails "$(first $ETC/wav500.dcfails || echo 0)"
+json_add_string timer "$(first $ETC/wav500.dctimer)"
+json_add_array radios
+for f in $SYS/bus/pci/devices/*/dc_auto; do
+	[ -e "$f" ] || continue
+	d=${f%/dc_auto}
+	json_add_object ""
+	json_add_string ifname "$(ls $d/net 2>/dev/null | head -n 1)"
+	json_add_string state "$(first $f)"
+	json_close_object
+done
+json_close_array
+json_close_object
+
+# Wi-Fi left off by the start guard
+tries=$(first $ETC/wav500.tries)
+json_add_boolean guard "$([ ${tries:-0} -ge 2 ] && [ ! -e $RUN/ready ] && echo 1 || echo 0)"
+
+json_add_object offload
+json_add_boolean sw "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)"
+json_add_boolean hw "$(uci -q get firewall.@defaults[0].flow_offloading_hw || echo 0)"
+json_add_boolean flowtable_hw "$(nft list flowtables 2>/dev/null | grep -q 'flags offload' && echo 1 || echo 0)"
+json_add_string lan_relay "$(first $SYS/module/xrx500_cbm/parameters/lan_relay)"
+json_add_string upload "$(first $SYS/module/xrx500_cbm/parameters/upload_offload)"
+json_close_object
+
+# a speed limiter (SQM) turned on: it only sees what goes through the processor
+json_add_boolean sqm "$(uci -q show sqm | grep -q "\.enabled='1'" && echo 1 || echo 0)"
+
+json_add_boolean crypto_engine "$([ -d $SYS/module/crypto_safexcel ] && echo 1 || echo 0)"
+json_dump
