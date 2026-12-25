@@ -360,6 +360,37 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 	spin_unlock_irqrestore(&priv->ind_lock, flags);
 }
 
+/* The firmware stops with MAC_FATAL when the temperature is asked for while the
+ * radio is being changed (seen right after CALIBRATE and the start of a scan, and
+ * right after REMOVE_VAP). So only a settled radio is asked: an AP running, no
+ * scan, channel switch or radar check, no cfg80211 request in progress, and no
+ * command that changes anything in the last temp_quiet_ms.
+ */
+static bool temp_query = true;
+module_param(temp_query, bool, 0644);
+MODULE_PARM_DESC(temp_query,
+		 "Ask the firmware for the card temperature (default on). Off: no reading and no thermal back-off.");
+static unsigned int temp_quiet_ms = 5000;
+module_param(temp_quiet_ms, uint, 0644);
+MODULE_PARM_DESC(temp_quiet_ms,
+		 "No temperature query for this long after a command that changes the radio (default 5000)");
+
+/* how long the last reading stands in while the radio cannot be asked */
+#define WAV500_TEMP_CACHE_MS	60000
+
+static bool wav500_msg_changes_radio(u16 msg_id)
+{
+	switch (msg_id) {
+	case WAV500_UMI_MAN_GET_MIB_REQ:
+	case WAV500_UMI_MAN_GET_TEMPERATURE_REQ:
+	case WAV500_UMI_MAN_GET_STATS_TBL:
+	case WAV500_UMI_MAN_GET_STATS_DATA:
+	case WAV500_UMI_MAN_POLL_CLIENT_REQ:
+		return false;
+	}
+	return true;
+}
+
 int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 			    const void *req, size_t req_len,
 			    void *rsp, size_t rsp_len, unsigned int timeout_ms)
@@ -390,6 +421,15 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		mutex_unlock(&priv->man_lock);
 		return -ENODATA;
 	}
+
+	if (msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ &&
+	    time_in_range(jiffies, priv->chg_jiffies, priv->chg_jiffies +
+			  msecs_to_jiffies(READ_ONCE(temp_quiet_ms)))) {
+		mutex_unlock(&priv->man_lock);
+		return -ENODATA;
+	}
+	if (wav500_msg_changes_radio(msg_id))
+		priv->chg_jiffies = jiffies;
 
 	slot_idx = priv->man_next_slot++ % chi->man_req_bdr_cnt;
 	slot_off = chi->man_req_bdr_off + slot_idx * WAV500_MAN_REQ_SLOT_SIZE;
@@ -444,6 +484,10 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		dev_info(&priv->pdev->dev,
 			 "UMI TIMEOUT id=0x%04x vap=%u after %ums\n",
 			 msg_id, vap_idx, timeout_ms);
+
+	/* the quiet time counts from the firmware's answer */
+	if (wav500_msg_changes_radio(msg_id))
+		priv->chg_jiffies = jiffies;
 
 	mutex_unlock(&priv->man_lock);
 	return ret;
@@ -1297,24 +1341,46 @@ int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3])
 {
 	__le32 req[4] = { 0, 0, 0, 0 };
 	__le32 rsp[4] = { 0, 0, 0, 0 };
-	int ret;
+	int ret = -ENODATA, i;
 
 	/* WAV500 FW requires radio_on (SET_RADIO_MODE=1 + CALIBRATE) before
 	 * UMI 0x042c; querying while radio is off or uncalibrated triggers MAC_FATAL.
 	 */
-	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on) ||
-	    !READ_ONCE(priv->calibrated))
+	if (!READ_ONCE(temp_query) || !READ_ONCE(priv->fw_ready) ||
+	    !READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated))
 		return -ENODATA;
 
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_TEMPERATURE_REQ,
-				      0, req, sizeof(req), rsp, sizeof(rsp),
-				      5000);
-	if (ret || !priv->fw_ready)
-		return ret ? ret : -ENODATA;
+	/* Every cfg80211 request and wiphy work item holds this mutex, so while
+	 * it is ours none of their command sequences is half done. It is not
+	 * waited for: a busy radio is not asked.
+	 */
+	if (mutex_trylock(&priv->wiphy->mtx)) {
+		if (wav500_cfg_radio_settled(priv))
+			ret = wav500_ipc_send_man_req(priv,
+					WAV500_UMI_MAN_GET_TEMPERATURE_REQ,
+					0, req, sizeof(req), rsp, sizeof(rsp),
+					5000);
+		if (!ret && !READ_ONCE(priv->fw_ready))
+			ret = -ENODATA;
+		if (!ret) {
+			for (i = 0; i < 3; i++)
+				WRITE_ONCE(priv->temp_cache[i],
+					   (s32)le32_to_cpu(rsp[i]));
+			WRITE_ONCE(priv->temp_jiffies, jiffies);
+			WRITE_ONCE(priv->temp_valid, true);
+		}
+		mutex_unlock(&priv->wiphy->mtx);
+	}
 
-	temps[0] = (s32)le32_to_cpu(rsp[0]);
-	temps[1] = (s32)le32_to_cpu(rsp[1]);
-	temps[2] = (s32)le32_to_cpu(rsp[2]);
+	/* busy or just changed: the last reading, for a while. A real error
+	 * (time-out, dead firmware) is passed on.
+	 */
+	if (ret && (ret != -ENODATA || !READ_ONCE(priv->temp_valid) ||
+		    time_after(jiffies, READ_ONCE(priv->temp_jiffies) +
+			       msecs_to_jiffies(WAV500_TEMP_CACHE_MS))))
+		return ret;
+	for (i = 0; i < 3; i++)
+		temps[i] = READ_ONCE(priv->temp_cache[i]);
 	return 0;
 }
 

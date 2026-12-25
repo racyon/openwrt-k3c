@@ -304,6 +304,13 @@ struct wav500_priv {
 	struct thermal_zone_device *tzd;
 	struct thermal_cooling_device *cdev;
 	u8 tx_power_offset;
+	/* temperature queries: when a command last changed the radio (under
+	 * man_lock), and the last reading (written under the wiphy mutex)
+	 */
+	unsigned long chg_jiffies;
+	unsigned long temp_jiffies;
+	bool temp_valid;
+	s32 temp_cache[3];
 
 	struct wav500_dp_ring tx_ring;
 	struct wav500_dp_ring rx_ring;
@@ -416,6 +423,7 @@ void wav500_coc_start(struct wav500_priv *priv);
 void wav500_coc_stop(struct wav500_priv *priv);
 int wav500_coc_set_enabled(struct wav500_priv *priv, bool enable);
 int wav500_umi_set_tx_power_offset(struct wav500_priv *priv, u8 offset);
+bool wav500_cfg_radio_settled(struct wav500_priv *priv);
 int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm);
 int wav500_umi_set_tpc_gen5(struct wav500_priv *priv, u8 target_ch);
 int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id);

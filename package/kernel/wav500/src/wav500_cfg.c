@@ -372,6 +372,16 @@ bool wav500_any_ap_started(struct wav500_priv *priv)
 	return false;
 }
 
+/* An AP is up, and no scan, channel switch or radar check is under way (these
+ * go on between two holds of the wiphy mutex). Called with that mutex held.
+ */
+bool wav500_cfg_radio_settled(struct wav500_priv *priv)
+{
+	lockdep_assert_wiphy(priv->wiphy);
+	return !priv->scanning && !priv->csa_active && !priv->cac_active &&
+	       wav500_any_ap_started(priv);
+}
+
 static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 			       const u8 *mac, u16 sid);
 

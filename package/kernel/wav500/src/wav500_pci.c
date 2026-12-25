@@ -677,6 +677,11 @@ static int wav500_tz_get_temp(struct thermal_zone_device *tz, int *temp)
 		return -EAGAIN;
 
 	ret = wav500_umi_get_temperature(priv, t);
+	/* "not now" must not count against the zone: with any other error the
+	 * thermal core backs off and after some minutes disables the zone
+	 */
+	if (ret == -ENODATA)
+		return -EAGAIN;
 	if (ret)
 		return ret;
 
@@ -750,6 +755,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	memset(priv->sta_by_sid, -1, sizeof(priv->sta_by_sid));
 	mutex_init(&priv->fw_boot_lock);
 	mutex_init(&priv->man_lock);
+	priv->chg_jiffies = jiffies;
 	init_completion(&priv->man_cfm);
 	{
 		int s;
