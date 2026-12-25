@@ -60,6 +60,19 @@ static inline u32 wav500_ring_get_hds(struct wav500_priv *priv,
 	return wav500_r32(priv, ring->get_hds_off);
 }
 
+/* The OWN bit alone does not prove that a descriptor is complete: the words
+ * after it may still be in flight, and w[4] then holds the index the host last
+ * posted in that slot. Like the vendor driver, take only as many descriptors
+ * as the firmware's ready count says are finished.
+ */
+static inline u32 wav500_ring_ready(struct wav500_priv *priv,
+				    struct wav500_dp_ring *ring, u32 limit)
+{
+	if (!ring->get_hds_off)
+		return limit;
+	return min_t(u32, limit, wav500_ring_get_hds(priv, ring));
+}
+
 static inline void wav500_ring_clear_int(struct wav500_priv *priv,
 					 struct wav500_dp_ring *ring,
 					 u32 count)
@@ -194,7 +207,7 @@ static int wav500_ring_alloc_rx_cbm(struct wav500_priv *priv,
 		if (!va)
 			goto err;
 		wav500_cbm_cache_inv((unsigned long)((u8 *)va + XRX500_CBM_ZC_RX_OFFSET),
-			      XRX500_CBM_ZC_RX_MAX_LEN);
+				     XRX500_CBM_ZC_SEG_SIZE - XRX500_CBM_ZC_RX_OFFSET);
 		ring->rx_cbm_va[i] = va;
 		ring->rx_cbm_pa[i] = pa;
 		ring->rx_cbm_gen[i] = gen;
@@ -316,23 +329,34 @@ static void wav500_populate_rd_pool(struct wav500_priv *priv,
  * thresholds at runtime via /sys/module/wav500/parameters/ without
  * recompiling; set sta_link_watchdog=0 to disable.
  */
-static bool sta_link_watchdog_enable = true;
-static uint sta_link_idle_secs = 10;	/* T: no RX for this long => dead */
+/* K3C: off by default. hostapd.conf does not set disassoc_low_ack, so the
+ * event has no effect here, and POLL_CLIENT can race station removal.
+ */
+static bool sta_link_watchdog_enable;
+static uint sta_link_idle_secs = 10;	/* T: sustained unacked TX window before suspect */
 static uint sta_link_active_secs = 10;	/* W: unicast TX within this window => served */
 static uint sta_link_cooldown_secs = 10;	/* min gap between re-notifying a station */
+static uint sta_link_min_tx_pkts = 10;	/* min unacked unicast TX packets since last RX */
+static bool sta_link_poll_verify = true;	/* confirm dead via FW POLL_CLIENT(0x0451) */
 
 module_param_named(sta_link_watchdog, sta_link_watchdog_enable, bool, 0644);
 MODULE_PARM_DESC(sta_link_watchdog,
-		 "Per-station link watchdog: send a low-ack (cfg80211_cqm_pktloss_notify) event when a station we are actively TX-ing to stops RX-ing. Default 1/on (set 0 to disable).");
+		 "Per-station link watchdog: send a low-ack (cfg80211_cqm_pktloss_notify) event when a station we are actively TX-ing to stops RX-ing and fails FW POLL_CLIENT. Default 1/on (set 0 to disable).");
 module_param_named(sta_link_idle_secs, sta_link_idle_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_idle_secs,
-		 "T: seconds without RX from a station before it is considered dead (default 10).");
+		 "T: seconds of sustained unacked unicast TX without RX before a station is suspected dead (default 10).");
 module_param_named(sta_link_active_secs, sta_link_active_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_active_secs,
 		 "W: seconds window in which recent unicast TX marks a station as actively served (default 10).");
 module_param_named(sta_link_cooldown_secs, sta_link_cooldown_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_cooldown_secs,
 		 "Minimum seconds between repeated low-ack notifications for the same station (default 10).");
+module_param_named(sta_link_min_tx_pkts, sta_link_min_tx_pkts, uint, 0644);
+MODULE_PARM_DESC(sta_link_min_tx_pkts,
+		 "Minimum unicast TX packets sent without any RX before suspecting a dead link (default 10).");
+module_param_named(sta_link_poll_verify, sta_link_poll_verify, bool, 0644);
+MODULE_PARM_DESC(sta_link_poll_verify,
+		 "Verify suspected dead stations via FW POLL_CLIENT(0x0451) before sending low-ack disassoc (default 1/on).");
 
 /* Gated diagnostics (default off). When on, every low-ack notification is
  * preceded by a dump of the dying station's state, the TX-ring/netdev snapshot,
@@ -423,8 +447,13 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 		if (smp_load_acquire(&priv->stas[i].used) &&
 		    priv->stas[i].sid == sid) {
 			struct wav500_sta_entry *s = &priv->stas[i];
+			unsigned long now = jiffies;
 
-			WRITE_ONCE(s->last_tx, jiffies);
+			WRITE_ONCE(s->last_tx, now);
+			if (!READ_ONCE(s->tx_no_rx_since))
+				WRITE_ONCE(s->tx_no_rx_since, now);
+			WRITE_ONCE(s->tx_pkts_since_rx,
+				   READ_ONCE(s->tx_pkts_since_rx) + 1);
 			u64_stats_update_begin(&s->tx_syncp);
 			s->tx_packets++;
 			u64_stats_add(&s->tx_bytes, len);
@@ -454,6 +483,8 @@ static int wav500_sta_touch_rx(struct wav500_priv *priv,
 			if (!auth && proto != htons(ETH_P_PAE))
 				return hw_vap_id;
 			WRITE_ONCE(s->last_rx, jiffies);
+			WRITE_ONCE(s->tx_no_rx_since, 0);
+			WRITE_ONCE(s->tx_pkts_since_rx, 0);
 			u64_stats_update_begin(&s->rx_syncp);
 			s->rx_packets++;
 			u64_stats_add(&s->rx_bytes, len);
@@ -509,6 +540,122 @@ static struct net_device *wav500_vif_ndev_by_vap(struct wav500_priv *priv,
 	return vif ? vif->ndev : NULL;
 }
 
+static void wav500_link_wd_work(struct work_struct *w)
+{
+	struct wav500_priv *priv = container_of(w, struct wav500_priv, link_wd_work);
+	unsigned long flags;
+	unsigned long now = jiffies;
+	int n, i;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	n = min_t(int, priv->link_wd_cand_cnt, WAV500_MAX_STAS);
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+
+	if (!n)
+		return;
+
+	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on))
+		goto done;
+
+	/*
+	 * wav500_sta_link_timer() never mutates link_wd_cand[] while
+	 * link_wd_cand_cnt > 0, and work_struct runs non-reentrantly, so we
+	 * can inspect priv->link_wd_cand[0..n-1] in place without placing a
+	 * >1 KiB array on the kernel stack.
+	 */
+	for (i = 0; i < n; i++) {
+		const typeof(priv->link_wd_cand[0]) *c = &priv->link_wd_cand[i];
+		struct net_device *ndev;
+		u16 cur_sid = 0;
+		bool still_stale = false;
+		int j;
+
+		/* Re-verify the station is still associated and has not RX'd since queued */
+		spin_lock_irqsave(&priv->sta_lock, flags);
+		for (j = 0; j < WAV500_MAX_STAS; j++) {
+			struct wav500_sta_entry *s = &priv->stas[j];
+
+			if (s->used && s->vap_id == c->vap_id &&
+			    s->sid == c->sid &&
+			    wav500_ether_addr_equal(s->mac, c->mac)) {
+				cur_sid = s->sid;
+				if (READ_ONCE(s->last_rx) == c->last_rx &&
+				    READ_ONCE(s->tx_no_rx_since) != 0)
+					still_stale = true;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&priv->sta_lock, flags);
+
+		if (!still_stale)
+			continue;
+
+		if (sta_link_poll_verify) {
+			u8 alive = 0;
+			int ret;
+
+			ret = wav500_umi_poll_client(priv, c->vap_id,
+						     cur_sid, &alive);
+			if (ret) {
+				/* FW offline/busy: never false-kick a live client */
+				continue;
+			}
+			if (alive) {
+				/* Station is alive at L2 (e.g. sleeping phone in PS) */
+				spin_lock_irqsave(&priv->sta_lock, flags);
+				for (j = 0; j < WAV500_MAX_STAS; j++) {
+					struct wav500_sta_entry *s = &priv->stas[j];
+
+					if (s->used && s->vap_id == c->vap_id &&
+					    s->sid == c->sid &&
+					    wav500_ether_addr_equal(s->mac, c->mac)) {
+						WRITE_ONCE(s->tx_no_rx_since, 0);
+						WRITE_ONCE(s->tx_pkts_since_rx, 0);
+						break;
+					}
+				}
+				spin_unlock_irqrestore(&priv->sta_lock, flags);
+				dev_dbg(&priv->pdev->dev,
+					"link watchdog: %pM sid=%u alive per FW POLL_CLIENT (skipping kick)\n",
+					c->mac, cur_sid);
+				continue;
+			}
+		}
+
+		ndev = wav500_vif_ndev_by_vap(priv, c->vap_id);
+		if (!ndev)
+			continue;
+
+		spin_lock_irqsave(&priv->sta_lock, flags);
+		for (j = 0; j < WAV500_MAX_STAS; j++) {
+			struct wav500_sta_entry *s = &priv->stas[j];
+
+			if (s->used && s->vap_id == c->vap_id &&
+			    s->sid == c->sid &&
+			    wav500_ether_addr_equal(s->mac, c->mac)) {
+				s->last_notify = jiffies;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&priv->sta_lock, flags);
+
+		pr_info_ratelimited("wav500 link watchdog: %pM vap=%u sid=%u unacked-TX(%u pkts, >%us) -> low-ack notify\n",
+				    c->mac, c->vap_id, cur_sid,
+				    c->tx_pkts_since_rx, sta_link_idle_secs);
+		if (sta_link_debug)
+			wav500_sta_link_debug_dump(priv, c->mac, cur_sid,
+						   c->vap_id, c->last_tx,
+						   c->last_rx, c->last_notify,
+						   ndev, now);
+		cfg80211_cqm_pktloss_notify(ndev, c->mac, 0, GFP_KERNEL);
+	}
+
+done:
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	priv->link_wd_cand_cnt = 0;
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+}
+
 static void wav500_sta_link_timer(struct timer_list *t)
 {
 	struct wav500_priv *priv = container_of(t, struct wav500_priv,
@@ -518,69 +665,62 @@ static void wav500_sta_link_timer(struct timer_list *t)
 	unsigned long idle_t = msecs_to_jiffies((u64)sta_link_idle_secs * MSEC_PER_SEC);
 	unsigned long active_w = msecs_to_jiffies((u64)sta_link_active_secs * MSEC_PER_SEC);
 	unsigned long cooldown = msecs_to_jiffies((u64)sta_link_cooldown_secs * MSEC_PER_SEC);
-	struct {
-		u8 mac[ETH_ALEN];
-		u8 vap_id;
-		u16 sid;
-		unsigned long last_tx, last_rx, last_notify;
-	} cand[WAV500_MAX_STAS];
-	int n = 0;
+	u32 min_tx = max_t(u32, sta_link_min_tx_pkts, 1);
+	bool kick_work = false;
 	int i;
 
-	if (sta_link_watchdog_enable) {
+	if (sta_link_watchdog_enable && READ_ONCE(priv->fw_ready) &&
+	    READ_ONCE(priv->radio_on)) {
 		spin_lock_irqsave(&priv->sta_lock, flags);
-		for (i = 0; i < WAV500_MAX_STAS; i++) {
-			struct wav500_sta_entry *s = &priv->stas[i];
+		if (priv->link_wd_cand_cnt == 0) {
+			for (i = 0; i < WAV500_MAX_STAS; i++) {
+				struct wav500_sta_entry *s = &priv->stas[i];
+				unsigned long tx_start = READ_ONCE(s->tx_no_rx_since);
+				u32 tx_pkts = READ_ONCE(s->tx_pkts_since_rx);
+				unsigned long last_tx = READ_ONCE(s->last_tx);
+				unsigned long last_rx = READ_ONCE(s->last_rx);
 
-			if (!s->used)
-				continue;
-			/* active: we sent unicast to it within the last W */
-			if (!time_after(s->last_tx + active_w, now))
-				continue;
-			/* idle: we have heard nothing from it for more than T */
-			if (!time_after(now, s->last_rx + idle_t))
-				continue;
-			/* cooldown: don't re-notify the same station too often */
-			if (s->last_notify &&
-			    !time_after(now, s->last_notify + cooldown))
-				continue;
-			if (n < WAV500_MAX_STAS) {
-				memcpy(cand[n].mac, s->mac, ETH_ALEN);
-				cand[n].vap_id = s->vap_id;
-				cand[n].sid = s->sid;
-				cand[n].last_tx = s->last_tx;
-				cand[n].last_rx = s->last_rx;
-				cand[n].last_notify = s->last_notify;
-				n++;
+				if (!s->used || !READ_ONCE(s->authorized))
+					continue;
+				/* Require sustained unacked TX burst: at least
+				 * min_tx packets spanning >= T seconds AFTER TX
+				 * started (so a single packet to a sleeping phone
+				 * after idle never triggers an instant kick).
+				 */
+				if (!tx_start || tx_pkts < min_tx)
+					continue;
+				if (!time_after(now, tx_start + idle_t))
+					continue;
+				/* active: we sent unicast to it within the last W */
+				if (!time_after(last_tx + active_w, now))
+					continue;
+				/* idle: we have heard nothing from it for more than T */
+				if (!time_after(now, last_rx + idle_t))
+					continue;
+				/* cooldown: don't re-notify the same station too often */
+				if (s->last_notify &&
+				    !time_after(now, s->last_notify + cooldown))
+					continue;
+				if (priv->link_wd_cand_cnt < WAV500_MAX_STAS) {
+					int n = priv->link_wd_cand_cnt++;
+
+					memcpy(priv->link_wd_cand[n].mac, s->mac, ETH_ALEN);
+					priv->link_wd_cand[n].vap_id = s->vap_id;
+					priv->link_wd_cand[n].sid = s->sid;
+					priv->link_wd_cand[n].last_tx = last_tx;
+					priv->link_wd_cand[n].last_rx = last_rx;
+					priv->link_wd_cand[n].last_notify = s->last_notify;
+					priv->link_wd_cand[n].tx_no_rx_since = tx_start;
+					priv->link_wd_cand[n].tx_pkts_since_rx = tx_pkts;
+					kick_work = true;
+				}
 			}
-			s->last_notify = now;
 		}
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
 	}
 
-	/* Notify outside sta_lock: cfg80211_cqm_pktloss_notify allocates, and
-	 * the timer callback runs in softirq (atomic) context -> GFP_ATOMIC.
-	 */
-	for (i = 0; i < n; i++) {
-		struct net_device *ndev = wav500_vif_ndev_by_vap(priv,
-								 cand[i].vap_id);
-
-		if (!ndev)
-			continue;
-		pr_info_ratelimited("wav500 link watchdog: %pM vap=%u active-TX but no RX >%us -> low-ack notify\n",
-				    cand[i].mac, cand[i].vap_id,
-				    sta_link_idle_secs);
-		if (sta_link_debug) {
-			wav500_sta_link_debug_dump(priv, cand[i].mac, cand[i].sid,
-						   cand[i].vap_id, cand[i].last_tx,
-						   cand[i].last_rx, cand[i].last_notify,
-						   ndev, now);
-			priv->poll_sid = cand[i].sid;
-			priv->poll_vap = cand[i].vap_id;
-			schedule_work(&priv->poll_work);
-		}
-		cfg80211_cqm_pktloss_notify(ndev, cand[i].mac, 0, GFP_ATOMIC);
-	}
+	if (kick_work && priv->link_wd_work_on)
+		schedule_work(&priv->link_wd_work);
 
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
 }
@@ -694,6 +834,9 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 
 	INIT_WORK(&priv->poll_work, wav500_poll_client_work);
 	priv->poll_work_on = true;
+	INIT_WORK(&priv->link_wd_work, wav500_link_wd_work);
+	priv->link_wd_cand_cnt = 0;
+	priv->link_wd_work_on = true;
 	timer_setup(&priv->sta_link_timer, wav500_sta_link_timer, 0);
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
 	priv->sta_link_timer_on = true;
@@ -704,16 +847,25 @@ err_free:
 	return ret;
 }
 
-void wav500_dma_cleanup_rings(struct wav500_priv *priv)
+void wav500_dma_stop_watchdog(struct wav500_priv *priv)
 {
 	if (priv->sta_link_timer_on) {
 		timer_delete_sync(&priv->sta_link_timer);
 		priv->sta_link_timer_on = false;
 	}
+	if (priv->link_wd_work_on) {
+		cancel_work_sync(&priv->link_wd_work);
+		priv->link_wd_work_on = false;
+	}
 	if (priv->poll_work_on) {
 		cancel_work_sync(&priv->poll_work);
 		priv->poll_work_on = false;
 	}
+}
+
+void wav500_dma_cleanup_rings(struct wav500_priv *priv)
+{
+	wav500_dma_stop_watchdog(priv);
 	priv->dp_irq_enabled = false;
 	priv->dp_inited = false;
 	{
@@ -811,6 +963,8 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			priv->stas[i].connected_jiffies = jiffies;
 			WRITE_ONCE(priv->stas[i].last_rx, jiffies);
 			WRITE_ONCE(priv->stas[i].last_tx, jiffies);
+			WRITE_ONCE(priv->stas[i].tx_no_rx_since, 0);
+			WRITE_ONCE(priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
 			if (sid < WAV500_MAX_SID)
@@ -832,6 +986,8 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	priv->stas[free_idx].connected_jiffies = jiffies;
 	WRITE_ONCE(priv->stas[free_idx].last_rx, jiffies);
 	WRITE_ONCE(priv->stas[free_idx].last_tx, jiffies);
+	WRITE_ONCE(priv->stas[free_idx].tx_no_rx_since, 0);
+	WRITE_ONCE(priv->stas[free_idx].tx_pkts_since_rx, 0);
 	priv->stas[free_idx].last_notify = 0;
 	u64_stats_update_begin(&priv->stas[free_idx].rx_syncp);
 	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);
@@ -1168,7 +1324,7 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 		netif_rx(skb);
 }
 
-static void wav500_drain_bss_rx(struct wav500_priv *priv)
+static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->bss_rx_ring;
 	struct wav500_vif *vif = priv->primary_vif;
@@ -1354,9 +1510,10 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 		wav500_ring_doorbell_n(priv, ring, consumed);
 		wav500_ring_clear_int(priv, ring, consumed);
 	}
+	return consumed;
 }
 
-static void wav500_drain_bss_tx(struct wav500_priv *priv)
+static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->bss_tx_ring;
 	u32 pending = wav500_ring_get_hds(priv, ring);
@@ -1403,6 +1560,7 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 
 	if (consumed)
 		wav500_ring_clear_int(priv, ring, consumed);
+	return consumed;
 }
 
 static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
@@ -1410,7 +1568,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	struct wav500_dp_ring *ring = &priv->rx_ring;
 	struct device *dev = &priv->pdev->dev;
 	u32 consumed = 0, returned = 0;
-	u32 limit = min_t(u32, budget, ring->count);
+	u32 limit = wav500_ring_ready(priv, ring, min_t(u32, budget, ring->count));
 
 	if (!ring->rx_cbm)
 		returned += wav500_reclaim_deferred_rx(priv);
@@ -1462,7 +1620,8 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 				if (new_va) {
 					wav500_cbm_cache_inv((unsigned long)((u8 *)new_va +
 						      XRX500_CBM_ZC_RX_OFFSET),
-						      XRX500_CBM_ZC_RX_MAX_LEN);
+						      XRX500_CBM_ZC_SEG_SIZE -
+						      XRX500_CBM_ZC_RX_OFFSET);
 					int zc_ret = wav500_deliver_eth_cbm_zc(
 						priv, hw_vap_id, hw_sid,
 						old_va, old_pa, old_gen,
@@ -1499,6 +1658,12 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			struct page *page = ring->rx_pages[idx];
 			u32 def_cap = min_t(u32, WAV500_RX_DEF_MAX,
 					    max_t(u32, ring->buf_count / 2, 1));
+
+			if (unlikely((le32_to_cpu(rhd.w[2]) & ~7U) !=
+				     ((u32)ring->rx_dmas[idx] & ~7U)))
+				dev_warn_ratelimited(dev,
+						     "RX descriptor mismatch: idx=%u addr=%08x\n",
+						     idx, le32_to_cpu(rhd.w[2]));
 
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < def_cap &&
@@ -1548,7 +1713,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	return (int)consumed;
 }
 
-static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
+static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 {
 	struct wav500_dp_ring *ring = &priv->tx_ring;
 	struct device *dev = &priv->pdev->dev;
@@ -1556,6 +1721,7 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	dma_addr_t done_dmas[64];
 	u16 done_lens[64];
 	u32 total_consumed = 0;
+	u32 ready;
 	u32 wake_thresh;
 	unsigned long flags;
 	bool done = false;
@@ -1564,12 +1730,13 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	 * unmap and napi_consume_skb() outside the lock so TX submitters on
 	 * other CPUs are never blocked behind DMA unmap / skb free.
 	 */
-	while (!done && total_consumed < ring->count) {
+	ready = wav500_ring_ready(priv, ring, ring->count);
+	while (!done && total_consumed < ready) {
 		u32 batch = 0, i;
 
 		spin_lock_irqsave(&priv->tx_lock, flags);
 		while (batch < ARRAY_SIZE(done_skbs) &&
-		       total_consumed + batch < ring->count) {
+		       total_consumed + batch < ready) {
 			struct wav500_hd *hd = &ring->hds[ring->read_idx];
 			u32 w3, idx;
 
@@ -1615,6 +1782,10 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 		}
 		if (!batch)
 			break;
+		/* take what finished while these were reclaimed */
+		if (total_consumed >= ready && total_consumed < ring->count)
+			ready += wav500_ring_ready(priv, ring,
+						   ring->count - total_consumed);
 	}
 
 	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt)
@@ -1634,12 +1805,75 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 				netif_wake_queue(vif->ndev);
 		}
 	}
+	return total_consumed;
+}
+
+/* Returns false if no ring has anything pending, so another poll cannot help.
+ * Only the NAPI owner may call this.
+ */
+static bool wav500_clear_stuck_dp_irqs(struct wav500_priv *priv)
+{
+	struct wav500_dp_ring *tx = &priv->tx_ring;
+	struct wav500_dp_ring *rx = &priv->rx_ring;
+	struct wav500_dp_ring *brx = &priv->bss_rx_ring;
+	u32 tx_gh = 0, rx_gh = 0, brx_gh = 0, btx_gh;
+	u32 cleared = 0;	/* 1 = tx, 2 = rx, 4 = bss_rx */
+	unsigned long flags;
+
+	/*
+	 * WAV500's hardware ring interrupt counters (get_hds) can occasionally
+	 * drift above the number of descriptors with OWN_BIT set. If left
+	 * unacknowledged, WAV500_IRQ_STATUS stays high and the recheck after
+	 * unmasking would reschedule NAPI endlessly at 100% CPU in ksoftirqd.
+	 * Clear any stuck counter whose head HD has OWN_BIT == 0.
+	 *
+	 * The drains take no more descriptors than get_hds reports, so a count
+	 * acknowledged for a descriptor that is still to come would leave the
+	 * ring one behind for good. Hence only an unfinished head qualifies,
+	 * and nothing else may be consuming the ring meanwhile.
+	 */
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	tx_gh = wav500_ring_get_hds(priv, tx);
+	if (tx_gh && tx->hds &&
+	    !(le32_to_cpu(READ_ONCE(tx->hds[tx->read_idx].w[3])) & WAV500_HD_OWN_BIT)) {
+		wav500_ring_clear_int(priv, tx, tx_gh);
+		cleared |= 1;
+	}
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+
+	rx_gh = wav500_ring_get_hds(priv, rx);
+	if (rx_gh && rx->hds &&
+	    !(le32_to_cpu(READ_ONCE(rx->hds[rx->read_idx].w[3])) & WAV500_HD_OWN_BIT)) {
+		wav500_ring_clear_int(priv, rx, rx_gh);
+		cleared |= 2;
+	}
+
+	spin_lock_bh(&priv->dp_lock);
+	brx_gh = wav500_ring_get_hds(priv, brx);
+	if (brx_gh && brx->hds &&
+	    !(le32_to_cpu(READ_ONCE(brx->hds[brx->read_idx].w[3])) & WAV500_HD_OWN_BIT)) {
+		wav500_ring_clear_int(priv, brx, brx_gh);
+		cleared |= 4;
+	}
+	spin_unlock_bh(&priv->dp_lock);
+
+	/* consumed by count alone, so never stuck; pending means real work */
+	btx_gh = wav500_ring_get_hds(priv, &priv->bss_tx_ring);
+
+	dev_warn_ratelimited(&priv->pdev->dev,
+			     "stuck DP IRQ: stat=0x%x get_hds: tx=%u rx=%u bss_rx=%u bss_tx=%u cleared=0x%x\n",
+			     wav500_r32(priv, WAV500_IRQ_STATUS), tx_gh, rx_gh,
+			     brx_gh, btx_gh, cleared);
+	return tx_gh || rx_gh || brx_gh || btx_gh;
 }
 
 int wav500_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct wav500_priv *priv = container_of(napi, struct wav500_priv, napi);
+	u32 bss_rx_work, bss_tx_work, tx_work;
+	bool give_up = false;
 	int rx_work = 0;
+	u32 total_work;
 
 	if (!priv->dp_inited) {
 		napi_complete_done(napi, 0);
@@ -1647,25 +1881,47 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	spin_lock_bh(&priv->dp_lock);
-	wav500_drain_bss_rx(priv);
-	wav500_drain_bss_tx(priv);
+	bss_rx_work = wav500_drain_bss_rx(priv);
+	bss_tx_work = wav500_drain_bss_tx(priv);
 	spin_unlock_bh(&priv->dp_lock);
 
-	wav500_drain_data_tx(priv, budget);
+	tx_work = wav500_drain_data_tx(priv, budget);
 	rx_work = wav500_drain_data_rx(priv, budget);
+	total_work = bss_rx_work + bss_tx_work + tx_work + (u32)rx_work;
+
+	/* Third empty poll in a row with the status still set: look for a
+	 * drifted counter. Done before napi_complete_done(), after which
+	 * another CPU may already be polling the rings.
+	 */
+	if (total_work) {
+		priv->napi_empty_polls = 0;
+	} else if (priv->napi_empty_polls >= 2) {
+		give_up = !wav500_clear_stuck_dp_irqs(priv);
+		priv->napi_empty_polls = 0;
+	}
 
 	if (rx_work < budget && napi_complete_done(napi, rx_work)) {
 		if (priv->dp_irq_enabled) {
+			u32 stat;
+
 			wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
 			/*
 			 * Re-check status after unmasking: under edge-triggered
 			 * MSI, packets arriving before unmask will not trigger
 			 * a new MSI TLP if the status bit was already high.
+			 * Bound consecutive empty reschedules so a stuck ring
+			 * counter can never livelock ksoftirqd at 100% CPU.
 			 */
-			if ((wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f) &&
-			    napi_schedule_prep(napi)) {
-				wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
-				__napi_schedule(napi);
+			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+			if (!stat) {
+				priv->napi_empty_polls = 0;
+			} else if (!give_up) {
+				if (!total_work)
+					priv->napi_empty_polls++;
+				if (napi_schedule_prep(napi)) {
+					wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
+					__napi_schedule(napi);
+				}
 			}
 		}
 	}

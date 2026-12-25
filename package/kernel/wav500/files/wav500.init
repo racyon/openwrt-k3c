@@ -3,7 +3,7 @@
 
 USE_PROCD=1
 START=96
-STOP=9
+STOP=10
 
 # Starts that did not live for two minutes. A driver crash panics the box, so
 # after two in a row Wi-Fi stays off instead of boot-looping.
@@ -60,6 +60,7 @@ wait_if() {
 
 start_radio() {
 	local sec=$1 disabled ifname band channel width ssid key off mac conf ht center
+	local coding hcap vcap beamforming bf
 
 	config_get_bool disabled $sec disabled 0
 	[ $disabled = 1 ] && return
@@ -69,6 +70,8 @@ start_radio() {
 	config_get width $sec width 20
 	config_get ssid $sec ssid
 	config_get key $sec key
+	config_get_bool coding $sec coding 1
+	config_get_bool beamforming $sec beamforming 0
 
 	# never start an open network by accident
 	[ ${#key} -ge 8 ] || { log "$sec: key missing or shorter than 8 characters"; return; }
@@ -83,7 +86,26 @@ start_radio() {
 		[ "$width" = 20 ] && ht=
 	fi
 
+	# LDPC and STBC help a weak link; stock advertises them. coding '0' turns them off.
+	hcap= vcap=
+	if [ $coding = 1 ]; then
+		hcap='[LDPC][TX-STBC][RX-STBC1]'
+		vcap='[RXLDPC][TX-STBC-2BY1][RX-STBC-1]'
+	fi
+
 	wait_if $ifname || { log "$sec: $ifname did not appear"; return; }
+
+	# Single user beamforming (5 GHz), beamforming '1' turns it on. Three
+	# chains, so three sounding dimensions. A driver that does not offer it
+	# would make hostapd fail, so ask first.
+	bf=
+	if [ $beamforming = 1 ] && [ "$band" = 5g ]; then
+		if iw phy "$(cat /sys/class/net/$ifname/phy80211/name)" info | grep -q 'SU Beamformer'; then
+			bf='[SU-BEAMFORMER][SU-BEAMFORMEE][SOUNDING-DIMENSION-3][BF-ANTENNA-4]'
+		else
+			log "$sec: the driver does not offer beamforming, left off"
+		fi
+	fi
 
 	# stock MAC layout: LAN = base, 5GHz = base+1, 2.4GHz = base+3
 	[ "$band" = 5g ] && off=1 || off=3
@@ -111,20 +133,23 @@ start_radio() {
 			if [ "$band" = 5g ]; then
 				echo "hw_mode=a"
 				if [ -n "$ht" ]; then
-					echo "ht_capab=$ht[SHORT-GI-20][SHORT-GI-40]"
+					echo "ht_capab=$ht[SHORT-GI-20][SHORT-GI-40]$hcap"
 				else
-					echo "ht_capab=[SHORT-GI-20]"
+					echo "ht_capab=[SHORT-GI-20]$hcap"
 				fi
+				# 802.11ac at every width; only 80 MHz needs a centre channel
+				echo "ieee80211ac=1"
+				echo "vht_capab=[SHORT-GI-80][MAX-A-MPDU-LEN-EXP7]$vcap$bf"
 				if [ "$width" = 80 ]; then
 					[ $channel -lt 100 ] && center=42 || center=155
-					echo "ieee80211ac=1"
-					echo "vht_capab=[SHORT-GI-80]"
 					echo "vht_oper_chwidth=1"
 					echo "vht_oper_centr_freq_seg0_idx=$center"
+				else
+					echo "vht_oper_chwidth=0"
 				fi
 			else
 				echo "hw_mode=g"
-				echo "ht_capab=[SHORT-GI-20]"
+				echo "ht_capab=[SHORT-GI-20]$hcap"
 			fi
 		} > $conf
 	)
@@ -169,6 +194,7 @@ start_service() {
 stop_service() {
 	# a clean stop or shutdown is not a failed start
 	echo 0 > $TRIES
+	sync
 }
 
 reload_service() {

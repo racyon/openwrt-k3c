@@ -1,0 +1,43 @@
+From: k3c <k3c@local>
+Subject: [PATCH] k3c: Linux 6.18 wifi bring-up fixes
+
+ 1) cfg80211 nl80211 + mtlkroot genl families: set .resv_start_op so
+    genl_validate_ops() (genetlink.c:587) does not reject the per-op
+    GENL_DONT_VALIDATE_* flags on kernel 6.18.
+ 2) drop a contradictory MTLK_ASSERT(NULL == fw_info) in the pcieg5
+    fw-dump-info path that always BUG()s under CPTCFG_IWLWAV_DEBUG.
+
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -14400,6 +14400,10 @@
+ 	.n_ops = ARRAY_SIZE(nl80211_ops),
+ 	.mcgrps = nl80211_mcgrps,
+ 	.n_mcgrps = ARRAY_SIZE(nl80211_mcgrps),
++	/* k3c: 6.18 genl_validate_ops() WARNs on ops that carry per-op
++	 * .validate flags at or after resv_start_op (default 0). Mark every
++	 * command as legacy so the DONT_VALIDATE flags stay honored. */
++	.resv_start_op = NL80211_CMD_MAX + 1,
+ };
+ 
+ /* notification functions */
+--- a/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
++++ b/drivers/net/wireless/intel/iwlwav/tools/mtlkroot/linux/nlmsgs.c
+@@ -86,6 +86,8 @@
+         .n_mcgrps = ARRAY_SIZE(mtlk_mcgrps),
+         .ops = wave_genl_ops,
+         .n_ops = ARRAY_SIZE(wave_genl_ops),
++        /* k3c: see nl80211.c - keep ops legacy for 6.18 genl validation */
++        .resv_start_op = MTLK_GENL_CMD_MAX + 1,
+ };
+ 
+ int mtlk_nl_bt_acs_send_brd_msg(void *data, int length)
+--- a/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_ccr_pcieg5.c
++++ b/drivers/net/wireless/intel/iwlwav/wireless/driver/mtlk_ccr_pcieg5.c
+@@ -420,7 +420,6 @@
+ 
+   MTLK_UNREFERENCED_PARAM(ccr_mem);
+   MTLK_ASSERT(NULL != fw_info);
+-  MTLK_ASSERT(NULL == fw_info);
+ 
+   alloc_size = sizeof(g5_proc_fw_dump_files);
+   *fw_info = mtlk_osal_mem_alloc(alloc_size, LQLA_MEM_TAG_FW_RECOVERY);

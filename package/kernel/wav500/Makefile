@@ -46,7 +46,8 @@ define Build/Compile
 endef
 
 define Package/wav500-k3c/install
-	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/lib/firmware/wav500
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/etc/sysctl.d $(1)/lib/firmware/wav500
+	$(INSTALL_DATA) ./files/wav500.sysctl $(1)/etc/sysctl.d/90-wav500.conf
 	$(INSTALL_BIN) ./files/wav500.init $(1)/etc/init.d/wav500
 	$(INSTALL_CONF) ./files/wav500.config $(1)/etc/config/wav500
 	$(INSTALL_DATA) ./firmware/*.bin $(1)/lib/firmware/wav500/

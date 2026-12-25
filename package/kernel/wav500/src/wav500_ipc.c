@@ -269,6 +269,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->fw_ready = false;
 				priv->radio_on = false;
 				WRITE_ONCE(priv->test_ap_active, false);
+				priv->hdk_configured = false;
 				priv->calibrated = false;
 				priv->radar_enabled = false;
 				priv->cac_active = false;
@@ -281,6 +282,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 
 						if (vif) {
 							vif->vap_added = false;
+							vif->vap_activated = false;
 							vif->ap_started = false;
 							if (vif->ndev)
 								netif_carrier_off(vif->ndev);
@@ -370,10 +372,11 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		mutex_unlock(&priv->man_lock);
 		return -ENODEV;
 	}
-	if ((msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ ||
-	     msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
-	     msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
-	    !READ_ONCE(priv->radio_on)) {
+	if ((msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ &&
+	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated))) ||
+	    ((msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
+	      msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
+	     !READ_ONCE(priv->radio_on))) {
 		mutex_unlock(&priv->man_lock);
 		return -ENODATA;
 	}
@@ -930,6 +933,7 @@ int wav500_umi_hdk_config(struct wav500_priv *priv, u8 ch_mode,
 	dev_info(dev, "UMI HDK_CONFIG (0x0450, mode=%u band=%u off=0x%x on=0x%x cal_dma=%pad) cfm: status=%02x %02x\n",
 		 ch_mode, req[14], offline_mask, online_mask,
 		 &priv->cal_dma, rsp[0], rsp[1]);
+	priv->hdk_configured = true;
 	return 0;
 }
 
@@ -954,29 +958,48 @@ int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable)
 }
 
 /*
- * Firmware counterpart of ADD_VAP. Without it, VAP_DB_DEL followed by a new
- * VAP_DB_ADD ends in MAC_FATAL (hostapd restart).
+ * Firmware counterpart of ADD_VAP (UMI ACTIVATE). Without STOP_VAP_TRAFFIC and
+ * REMOVE_VAP, VAP_DB_DEL followed by a new VAP_DB_ADD ends in MAC_FATAL
+ * (hostapd restart, wifi down/up).
+ *
+ * This is the only sender of the two messages. vif->vap_activated gates it, so
+ * however many callers there are, each activation gets one STOP and one REMOVE.
  */
-static void wav500_umi_remove_vap(struct wav500_priv *priv, u8 vap_id)
+void wav500_umi_deactivate_vap(struct wav500_priv *priv, u8 vap_id)
 {
-	static const u16 msgs[] = {
-		WAV500_UMI_MAN_STOP_VAP_TRAFFIC_REQ,
-		WAV500_UMI_MAN_REMOVE_VAP_REQ,
+	static const struct {
+		u16 id;
+		const char *name;
+	} msgs[] = {
+		{ WAV500_UMI_MAN_STOP_VAP_TRAFFIC_REQ, "STOP_VAP_TRAFFIC" },
+		{ WAV500_UMI_MAN_REMOVE_VAP_REQ, "REMOVE_VAP" },
 	};
+	struct wav500_vif *vif =
+		(vap_id < WAV500_MAX_VAPS) ? priv->vifs[vap_id] : NULL;
 	struct device *dev = &priv->pdev->dev;
 	int i, ret;
 
+	if (!vif || !vif->vap_activated)
+		return;
+	vif->vap_activated = false;
+
+	/* A failed STOP does not skip REMOVE; dead firmware skips both. */
 	for (i = 0; i < ARRAY_SIZE(msgs); i++) {
 		u8 req[4] = { 0, 0, vap_id, 0 };	/* u16 status, u8 vap */
 		u8 rsp[4] = { };
 
-		ret = wav500_ipc_send_man_req(priv, msgs[i], vap_id,
+		if (!READ_ONCE(priv->fw_ready))
+			return;
+		ret = wav500_ipc_send_man_req(priv, msgs[i].id, vap_id,
 					      req, sizeof(req),
 					      rsp, sizeof(rsp), 5000);
-		dev_info(dev, "UMI 0x%04x(vap=%u): ret=%d status=0x%02x%02x\n",
-			 msgs[i], vap_id, ret, rsp[1], rsp[0]);
-		if (ret)
-			return;
+		if (ret) {
+			dev_err(dev, "UMI %s(vap=%u) failed: %d\n",
+				msgs[i].name, vap_id, ret);
+			continue;
+		}
+		dev_info(dev, "UMI %s(vap=%u) cfm: status=0x%04x\n",
+			 msgs[i].name, vap_id, get_unaligned_le16(rsp));
 		msleep(50);	/* let queued frames confirm */
 	}
 }
@@ -989,11 +1012,9 @@ int wav500_umi_vap_db_op(struct wav500_priv *priv, u8 vap_id, bool add)
 	u16 st;
 	int ret;
 
-	if (!add && vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id] &&
-	    priv->vifs[vap_id]->vap_active) {
-		wav500_umi_remove_vap(priv, vap_id);
-		priv->vifs[vap_id]->vap_active = false;
-	}
+	/* never delete the entry of a VAP that is still activated */
+	if (!add)
+		wav500_umi_deactivate_vap(priv, vap_id);
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_VAP_DB_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
@@ -1006,11 +1027,22 @@ int wav500_umi_vap_db_op(struct wav500_priv *priv, u8 vap_id, bool add)
 	st = rsp[2] | ((u16)rsp[3] << 8);
 	dev_info(dev, "UMI VAP_DB_%s(vap=%u) cfm: status=0x%04x\n",
 		 add ? "ADD" : "DEL", vap_id, st);
-	if (st == 0 && vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id]) {
+	if (st == 0 && vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
 		priv->vifs[vap_id]->vap_added = add;
-		priv->vifs[vap_id]->vap_active = false;
-	}
 	return st ? -EIO : 0;
+}
+
+void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
+{
+	struct wav500_vif *vif =
+		(vap_id < WAV500_MAX_VAPS) ? priv->vifs[vap_id] : NULL;
+
+	wav500_umi_deactivate_vap(priv, vap_id);
+	if (!vif)
+		return;
+	if (vif->vap_added && priv->fw_ready)
+		wav500_umi_vap_db_op(priv, vap_id, false);
+	vif->vap_added = false;
 }
 
 int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width)
@@ -1124,13 +1156,29 @@ int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 		return ret;
 	}
 
-	if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
-		priv->vifs[vap_id]->vap_active = true;
-
 	st = rsp[6] | ((u16)rsp[7] << 8);
 	dev_info(dev, "UMI ACTIVATE_AP(vap=%u bssid=%pM rates=%zu) cfm: bcn_int=%u\n",
 		 vap_id, bssid, rlen, st);
+	if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
+		priv->vifs[vap_id]->vap_activated = true;
 	return 0;
+}
+
+/*
+ * Beamforming mode of the radio. Only sent when the AP offers to beamform
+ * (hostapd's vht_capab); without it the firmware is left as it boots. A failure
+ * is logged and the AP starts without it.
+ */
+void wav500_umi_set_bf_auto(struct wav500_priv *priv, u8 vap_id)
+{
+	u8 req[4] = { WAV500_UMI_BF_MODE_AUTO };
+	u8 rsp[4] = { };
+	int ret;
+
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_BF_MODE_REQ, vap_id,
+				      req, sizeof(req), rsp, sizeof(rsp), 5000);
+	dev_info(&priv->pdev->dev, "UMI BF_MODE auto: ret=%d status=%u\n",
+		 ret, rsp[1]);
 }
 
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
@@ -1234,9 +1282,10 @@ int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3])
 	int ret;
 
 	/* WAV500 FW requires radio_on (SET_RADIO_MODE=1 + CALIBRATE) before
-	 * UMI 0x042c; querying while radio is off triggers MAC_FATAL.
+	 * UMI 0x042c; querying while radio is off or uncalibrated triggers MAC_FATAL.
 	 */
-	if (!priv->fw_ready || !priv->radio_on)
+	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on) ||
+	    !READ_ONCE(priv->calibrated))
 		return -ENODATA;
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_TEMPERATURE_REQ,
@@ -1478,7 +1527,9 @@ static void wav500_check_inbound_dma(struct wav500_priv *priv)
 int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 {
 	struct device *dev = &priv->pdev->dev;
-	/* 0x22 bytes: [0..1] reserved/vap, then 4 x 8B AC records (BE, BK, VI, VO) */
+	/* UMI_SET_WMM_PARAMETERS: vap id, status, then per AC (BE, BK, VI, VO)
+	 * le16 cwmin, le16 cwmax, le16 txop, u8 aifsn, u8 acm
+	 */
 	static const u8 ac_cwmin[4] = { 4, 4, 3, 2 };
 	static const u8 ac_cwmax[4] = { 6, 10, 4, 3 };
 	static const u8 ac_aifs[4]  = { 3, 7, 1, 1 };
@@ -1487,14 +1538,14 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 	u8 rsp[0x22] = { };
 	int i, ret;
 
+	req[0] = vap_id;
 	for (i = 0; i < 4; i++) {
 		u8 *p = &req[2 + i * 8];
 
-		put_unaligned_le16(ac_txop[i], &p[0]);
+		put_unaligned_le16((1U << ac_cwmin[i]) - 1, &p[0]);
 		put_unaligned_le16((1U << ac_cwmax[i]) - 1, &p[2]);
-		p[4] = (1U << ac_cwmin[i]) - 1;
-		p[5] = ac_aifs[i];
-		p[6] = 0;
+		put_unaligned_le16(ac_txop[i], &p[4]);
+		p[6] = ac_aifs[i];
 		p[7] = 0;
 	}
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_WMM_REQ, vap_id,
@@ -1605,17 +1656,49 @@ static void wav500_check_beacon_stats(struct wav500_priv *priv)
 
 int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 {
+	struct device *dev = &priv->pdev->dev;
 	const char *ssid = priv->is_5ghz ? "OpenWrt-BlueCave-5G" : "OpenWrt-BlueCave-2G";
 	size_t slen = strlen(ssid);
 	u32 freq = priv->is_5ghz ? 5180 : 2437;
 	u8 ch = priv->is_5ghz ? 36 : 6;
 	u8 bcn[128] = { };
 	size_t pos = 0;
-	int ret;
+	bool added_vap = false;
+	bool activated_vap = false;
+	bool turned_radio_on = false;
+	int v, ret;
 
 	if (!priv->fw_ready)
 		return -ENODEV;
 
+	/*
+	 * test_ap is a cold bring-up helper that runs HDK_CONFIG + RADIO_MODE +
+	 * CALIBRATE. Re-entering it once the firmware has already been
+	 * pre-activated/calibrated or while any AP/scan/CAC/CSA is active
+	 * trips MAC_FATAL (CALIBRATE failed: -5) and permanently wedges the
+	 * radio until reboot.
+	 */
+	if (priv->pre_activated || priv->hdk_configured || priv->calibrated ||
+	    priv->radio_on || priv->scanning || priv->cac_active ||
+	    priv->csa_active || wav500_any_ap_started(priv)) {
+		dev_warn(dev,
+			 "test_ap: refusing re-entry (pre=%d hdk=%d cal=%d radio=%d scan=%d cac=%d csa=%d)\n",
+			 priv->pre_activated, priv->hdk_configured,
+			 priv->calibrated, priv->radio_on, priv->scanning,
+			 priv->cac_active, priv->csa_active);
+		return -EBUSY;
+	}
+	for (v = 0; v < WAV500_MAX_VAPS; v++) {
+		if (priv->vifs[v] &&
+		    (priv->vifs[v]->vap_added || priv->vifs[v]->vap_activated)) {
+			dev_warn(dev, "test_ap: refusing while vap%d is already active\n", v);
+			return -EBUSY;
+		}
+	}
+	if (!priv->vifs[0])
+		return -ENODEV;
+
+	wav500_coc_stop(priv);
 	wav500_check_inbound_dma(priv);
 
 	ret = wav500_umi_pre_activate(priv);
@@ -1631,25 +1714,20 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	if (ret)
 		return ret;
 
-	if (!priv->vifs[0] || !priv->vifs[0]->vap_added) {
-		ret = wav500_umi_vap_db_op(priv, 0, true);
-		if (ret)
-			return ret;
-		ret = wav500_umi_activate_ap(priv, 0, priv->mac_addr,
-					     ssid, slen, 100);
-		if (ret) {
-			if (priv->fw_ready)
-				wav500_umi_vap_db_op(priv, 0, false);
-			if (priv->vifs[0])
-				priv->vifs[0]->vap_added = false;
-			return ret;
-		}
-	}
+	ret = wav500_umi_vap_db_op(priv, 0, true);
+	if (ret)
+		return ret;
+	added_vap = true;
+	ret = wav500_umi_activate_ap(priv, 0, priv->mac_addr, ssid, slen, 100);
+	if (ret)
+		goto err_rollback;
+	activated_vap = true;
 
 	if (mode != 2) {
 		ret = wav500_umi_set_radio_mode(priv, true);
 		if (ret)
-			return ret;
+			goto err_rollback;
+		turned_radio_on = true;
 		msleep(200);
 	}
 
@@ -1659,15 +1737,15 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 
 		ret = wav500_umi_calibrate(priv, ch, 0);
 		if (ret)
-			return ret;
+			goto err_rollback;
+		WRITE_ONCE(priv->calibrated, true);
 		rmb();
 		cb = priv->cal_buf;
 		if (cb) {
 			for (j = 0; j < priv->cal_alloc_len / 4; j++)
 				if (cb[j])
 					nz++;
-			dev_info(&priv->pdev->dev,
-				 "cal_buf: nonzero_words=%zu/%zu\n",
+			dev_info(dev, "cal_buf: nonzero_words=%zu/%zu\n",
 				 nz, priv->cal_alloc_len / 4);
 		}
 	}
@@ -1683,12 +1761,17 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 
 	ret = wav500_umi_set_chan(priv, freq, 0, freq);
 	if (ret)
-		return ret;
+		goto err_rollback;
+
+	priv->op_freq = freq;
+	priv->op_width = 0;
+	priv->op_cf1 = freq;
 
 	if (mode == 2) {
 		ret = wav500_umi_set_radio_mode(priv, true);
 		if (ret)
-			return ret;
+			goto err_rollback;
+		turned_radio_on = true;
 		WRITE_ONCE(priv->radio_on, true);
 		wav500_umi_set_antennas(priv, priv->ant_mask, priv->ant_mask);
 	}
@@ -1755,15 +1838,32 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		ret = wav500_umi_set_beacon(priv, 0, bcn, pos, tail, tpos);
 	}
 	if (ret)
-		return ret;
+		goto err_rollback;
 
 	wav500_umi_set_wmm_default(priv, 0);
 
 	ret = wav500_umi_set_bss(priv, 0);
-	if (!ret) {
-		WRITE_ONCE(priv->test_ap_active, true);
-		wav500_dma_enable_irqs(priv);
-		wav500_check_beacon_stats(priv);
+	if (ret)
+		goto err_rollback;
+
+	WRITE_ONCE(priv->test_ap_active, true);
+	wav500_dma_enable_irqs(priv);
+	wav500_check_beacon_stats(priv);
+	return 0;
+
+err_rollback:
+	if (activated_vap)
+		wav500_umi_deactivate_vap(priv, 0);
+	if (added_vap) {
+		if (priv->fw_ready)
+			wav500_umi_vap_db_op(priv, 0, false);
+		if (priv->vifs[0])
+			priv->vifs[0]->vap_added = false;
+	}
+	if (turned_radio_on) {
+		WRITE_ONCE(priv->radio_on, false);
+		if (priv->fw_ready)
+			wav500_umi_set_radio_mode(priv, false);
 	}
 	return ret;
 }
