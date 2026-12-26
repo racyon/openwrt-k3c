@@ -33,6 +33,15 @@ for f in "$R"/rom/lib/firmware/wav500/*; do
 	t=$R/lib/firmware/wav500/${f##*/}
 	cmp -s "$f" "$t" || { cp -f "$f" "$t" && log "restored firmware ${f##*/}"; }
 done
+# "take the overlay's drivers" (a hand install) belonged to the image before:
+# after an upgrade the image's own are loaded. A copy left in place is
+# overwritten, not removed: removing it would hide the image's file.
+rm -f "$R/etc/wav500.overlay"
+for f in "$R"/rom/lib/modules/*/wav500.ko "$R"/rom/usr/lib/k3c-wifi/dc/wav500.ko; do
+	[ -f "$f" ] || continue
+	t=$R/${f#"$R/rom/"}
+	cmp -s "$f" "$t" || { cp -f "$f" "$t" && log "restored the image's ${t#"$R"}"; }
+done
 # state of earlier trial installs
 rm -f "$R/etc/wav500.tries" "$R/etc/wav500.dcpend" "$R/etc/wav500.dcfails" "$R/etc/wav500.dctried"
 

@@ -1,0 +1,1616 @@
+From: K3C port
+Subject: [PATCH] crypto: inside-secure: work on big-endian hosts and without OF data
+
+Descriptor bit fields follow the host bit order; words that carry byte
+strings (keys, IVs, hash state) are stored as little-endian numbers; the
+ring DMA swaps bytes inside each data word on big-endian; a platform
+device registered from code gets EIP97 match data. On big-endian only the
+AES (ECB, CBC, CTR, GCM, authenc) and SHA-1/SHA-2 algorithms are
+registered.
+
+DMA buffers no longer share cache lines with live data on non-coherent
+CPUs; big-endian defaults to non-cacheable AXI attributes like the GRX350
+vendor driver; small descriptor FIFOs and a stuck DSE are handled.
+
+Engines without 64-bit addressing (HIA_OPTIONS bit 31 clear, the EIP97 of
+the GRX350) get 32-bit descriptors and a 32-bit DMA mask, with the result
+ring and HIA master control settings of the vendor driver. Their data
+transfer sizes follow the engine's buffers (the GRX350 takes 256 byte
+input bursts, not 512). A loaded context is never reused there: the GRX350
+went on with old keys and hash states after the record had changed.
+
+The same engine flags a buffer overflow for empty outputs and for output
+lengths that are not a multiple of four. Those requests, and AEAD requests
+without payload or tag, go to a software fallback. authenc gets priority
+4000 there, so the software instance of its fallback does not win. The
+ad32_round_out parameter is a temporary test of whether odd lengths work
+with a larger output space.
+
+With several requests in flight, hash requests that go on from a saved
+state overwrite each other's state in the one context record per key,
+as the GRX350 reads it from memory per request. Each request therefore
+brings its own record; ad32_shared_hash_ctx restores the shared one.
+
+The result descriptor that takes the last output byte is now the one
+marked as last, also when the scatterlist goes on behind it.
+
+Tested on a GRX350 (Phicomm K3C): smoke and forged-tag requests, the 26
+self-tests and concurrent requests pass with max_rings=1. No VPN tunnel
+has been run over it.
+---
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -11,6 +11,7 @@
+ #include <linux/dmapool.h>
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_irq.h>
+@@ -28,6 +29,42 @@
+ module_param(max_rings, uint, 0644);
+ MODULE_PARM_DESC(max_rings, "Maximum number of rings to use.");
+ 
++static int data_swap = -1;
++module_param(data_swap, int, 0444);
++MODULE_PARM_DESC(data_swap, "Ring DMA DataSwap field, 0-15 (-1: by host byte order)");
++
++static u32 safexcel_data_swap(void)
++{
++	if (data_swap >= 0)
++		return EIP197_HIA_xDR_CFG_DATA_SWAP(data_swap);
++
++	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		return EIP197_HIA_xDR_CFG_DATA_SWAP(EIP197_DATA_SWAP_BYTES);
++
++	return 0;
++}
++
++/*
++ * AXI cache attributes. The GRX350 vendor driver leaves all of them at 0;
++ * the values used on other SoCs allow early write responses there.
++ */
++static bool bus_cacheable = !IS_ENABLED(CONFIG_CPU_BIG_ENDIAN);
++module_param(bus_cacheable, bool, 0444);
++MODULE_PARM_DESC(bus_cacheable, "Use cacheable AXI attributes for DMA");
++
++static u32 safexcel_axi(u32 attr)
++{
++	return bus_cacheable ? attr : 0;
++}
++
++static bool ad32_round_out;
++module_param(ad32_round_out, bool, 0444);
++MODULE_PARM_DESC(ad32_round_out, "32-bit descriptors, test: odd output lengths to the engine, output space rounded up to a word");
++
++static bool ad32_shared_hash_ctx;
++module_param(ad32_shared_hash_ctx, bool, 0444);
++MODULE_PARM_DESC(ad32_shared_hash_ctx, "32-bit descriptors, test: one context record per hash key as upstream, wrong digests with several requests in flight");
++
+ static void eip197_trc_cache_setupvirt(struct safexcel_crypto_priv *priv)
+ {
+ 	int i;
+@@ -479,6 +516,15 @@
+ 	return ret;
+ }
+ 
++/* Descriptor format bit of the ring DESC_SIZE registers */
++static u32 safexcel_desc_mode(struct safexcel_crypto_priv *priv)
++{
++	if (priv->flags & SAFEXCEL_HW_AD32)
++		return 0;
++
++	return EIP197_xDR_DESC_MODE_64BIT;
++}
++
+ static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
+ {
+ 	u32 cd_size_rnd, val;
+@@ -495,8 +541,9 @@
+ 				     (priv->config.pes * EIP197_FETCH_DEPTH));
+ 	} else {
+ 		/* for the EIP97, just fetch all that fits minus 1 */
+-		cd_fetch_cnt = ((1 << priv->hwconfig.hwcfsize) /
+-				cd_size_rnd) - 1;
++		cd_fetch_cnt = (1 << priv->hwconfig.hwcfsize) / cd_size_rnd;
++		if (cd_fetch_cnt > 1)
++			cd_fetch_cnt--;
+ 	}
+ 	/*
+ 	 * Since we're using command desc's way larger than formally specified,
+@@ -514,7 +561,7 @@
+ 		writel(upper_32_bits(priv->ring[i].cdr.base_dma),
+ 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_RING_BASE_ADDR_HI);
+ 
+-		writel(EIP197_xDR_DESC_MODE_64BIT | EIP197_CDR_DESC_MODE_ADCP |
++		writel(safexcel_desc_mode(priv) | EIP197_CDR_DESC_MODE_ADCP |
+ 		       (priv->config.cd_offset << 14) | priv->config.cd_size,
+ 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DESC_SIZE);
+ 		writel(((cd_fetch_cnt *
+@@ -523,8 +570,9 @@
+ 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_CFG);
+ 
+ 		/* Configure DMA tx control */
+-		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
+-		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
++		val = EIP197_HIA_xDR_CFG_WR_CACHE(safexcel_axi(WR_CACHE_3BITS));
++		val |= EIP197_HIA_xDR_CFG_RD_CACHE(safexcel_axi(RD_CACHE_3BITS));
++		val |= safexcel_data_swap();
+ 		writel(val, EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
+ 
+ 		/* clear any pending interrupt */
+@@ -541,7 +589,7 @@
+ 	int i, rd_fetch_cnt;
+ 
+ 	/* determine number of RD's we can fetch into the FIFO as one block */
+-	rd_size_rnd = (EIP197_RD64_FETCH_SIZE +
++	rd_size_rnd = (priv->config.rd_prep_size +
+ 		       (BIT(priv->hwconfig.hwdataw) - 1)) >>
+ 		      priv->hwconfig.hwdataw;
+ 	if (priv->flags & SAFEXCEL_HW_EIP197) {
+@@ -551,8 +599,13 @@
+ 				     (priv->config.pes * EIP197_FETCH_DEPTH));
+ 	} else {
+ 		/* for the EIP97, just fetch all that fits minus 1 */
+-		rd_fetch_cnt = ((1 << priv->hwconfig.hwrfsize) /
+-				rd_size_rnd) - 1;
++		rd_fetch_cnt = (1 << priv->hwconfig.hwrfsize) / rd_size_rnd;
++		if (rd_fetch_cnt > 1)
++			rd_fetch_cnt--;
++	}
++	if (!rd_fetch_cnt) {
++		dev_err(priv->dev, "Unable to fit even 1 result desc!\n");
++		return -ENODEV;
+ 	}
+ 
+ 	for (i = 0; i < priv->config.rings; i++) {
+@@ -562,8 +615,8 @@
+ 		writel(upper_32_bits(priv->ring[i].rdr.base_dma),
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_RING_BASE_ADDR_HI);
+ 
+-		writel(EIP197_xDR_DESC_MODE_64BIT | (priv->config.rd_offset << 14) |
+-		       priv->config.rd_size,
++		writel(safexcel_desc_mode(priv) |
++		       (priv->config.rd_offset << 14) | priv->config.rd_size,
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DESC_SIZE);
+ 
+ 		writel(((rd_fetch_cnt *
+@@ -572,9 +625,15 @@
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_CFG);
+ 
+ 		/* Configure DMA tx control */
+-		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
+-		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
+-		val |= EIP197_HIA_xDR_WR_RES_BUF | EIP197_HIA_xDR_WR_CTRL_BUF;
++		val = EIP197_HIA_xDR_CFG_WR_CACHE(safexcel_axi(WR_CACHE_3BITS));
++		val |= EIP197_HIA_xDR_CFG_RD_CACHE(safexcel_axi(RD_CACHE_3BITS));
++		val |= EIP197_HIA_xDR_WR_CTRL_BUF;
++		/* the vendor driver does not buffer result token writes */
++		if (priv->flags & SAFEXCEL_HW_AD32)
++			val |= EIP197_HIA_xDR_WR_OWN_BUF;
++		else
++			val |= EIP197_HIA_xDR_WR_RES_BUF;
++		val |= safexcel_data_swap();
+ 		writel(val,
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
+ 
+@@ -594,7 +653,7 @@
+ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
+ {
+ 	u32 val;
+-	int i, ret, pe, opbuflo, opbufhi;
++	int i, ret, pe, opbuflo, opbufhi, ipbuflo, ipbufhi;
+ 
+ 	dev_dbg(priv->dev, "HW init: using %d pipe(s) and %d ring(s)\n",
+ 		priv->config.pes, priv->config.rings);
+@@ -609,9 +668,17 @@
+ 		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
+ 	}
+ 
++	if (priv->flags & SAFEXCEL_HW_AD32) {
++		/* as the vendor driver sets it */
++		val = readl(EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
++		val &= ~EIP202_MST_CTRL_BURST_MASK;
++		val |= EIP202_MST_CTRL_VENDOR_BITS;
++		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
++	}
++
+ 	/* Configure wr/rd cache values */
+-	writel(EIP197_MST_CTRL_RD_CACHE(RD_CACHE_4BITS) |
+-	       EIP197_MST_CTRL_WD_CACHE(WR_CACHE_4BITS),
++	writel(EIP197_MST_CTRL_RD_CACHE(safexcel_axi(RD_CACHE_4BITS)) |
++	       EIP197_MST_CTRL_WD_CACHE(safexcel_axi(WR_CACHE_4BITS)),
+ 	       EIP197_HIA_GEN_CFG(priv) + EIP197_MST_CTRL);
+ 
+ 	/* Interrupts reset */
+@@ -635,22 +702,33 @@
+ 			writel(EIP197_HIA_RA_PE_CTRL_RESET,
+ 			       EIP197_HIA_AIC(priv) + EIP197_HIA_RA_PE_CTRL(pe));
+ 
+-		/* DMA transfer size to use */
++		/*
++		 * DMA transfer size to use. The GRX350 has a 256 byte input
++		 * data buffer: bursts of 512 bytes do not fit into it, so take
++		 * the sizes from the engine there, as its vendor driver does.
++		 */
++		if (priv->flags & SAFEXCEL_HW_AD32) {
++			ipbuflo = priv->hwconfig.hwibuf - 1;
++			ipbufhi = priv->hwconfig.hwibuf;
++		} else {
++			ipbuflo = 6;
++			ipbufhi = 9;
++		}
+ 		val = EIP197_HIA_DFE_CFG_DIS_DEBUG;
+-		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(6) |
+-		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(9);
++		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(ipbuflo) |
++		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(ipbufhi);
+ 		val |= EIP197_HIA_DxE_CFG_MIN_CTRL_SIZE(6) |
+ 		       EIP197_HIA_DxE_CFG_MAX_CTRL_SIZE(7);
+-		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(RD_CACHE_3BITS);
+-		val |= EIP197_HIA_DxE_CFG_CTRL_CACHE_CTRL(RD_CACHE_3BITS);
++		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(safexcel_axi(RD_CACHE_3BITS));
++		val |= EIP197_HIA_DxE_CFG_CTRL_CACHE_CTRL(safexcel_axi(RD_CACHE_3BITS));
+ 		writel(val, EIP197_HIA_DFE(priv) + EIP197_HIA_DFE_CFG(pe));
+ 
+ 		/* Leave the DFE threads reset state */
+ 		writel(0, EIP197_HIA_DFE_THR(priv) + EIP197_HIA_DFE_THR_CTRL(pe));
+ 
+ 		/* Configure the processing engine thresholds */
+-		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
+-		       EIP197_PE_IN_xBUF_THRES_MAX(9),
++		writel(EIP197_PE_IN_xBUF_THRES_MIN(ipbuflo) |
++		       EIP197_PE_IN_xBUF_THRES_MAX(ipbufhi),
+ 		       EIP197_PE(priv) + EIP197_PE_IN_DBUF_THRES(pe));
+ 		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
+ 		       EIP197_PE_IN_xBUF_THRES_MAX(7),
+@@ -669,12 +747,20 @@
+ 		       EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_CTRL(pe));
+ 
+ 		/* Wait for all DSE threads to complete */
+-		while ((readl(EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_STAT(pe)) &
+-			GENMASK(15, 12)) != GENMASK(15, 12))
+-			;
++		ret = readl_poll_timeout_atomic(EIP197_HIA_DSE_THR(priv) +
++						EIP197_HIA_DSE_THR_STAT(pe), val,
++						(val & GENMASK(15, 12)) ==
++						GENMASK(15, 12), 1, 10000);
++		if (ret) {
++			dev_err(priv->dev, "DSE threads stuck (%08x)\n", val);
++			return ret;
++		}
+ 
+ 		/* DMA transfer size to use */
+-		if (priv->hwconfig.hwnumpes > 4) {
++		if (priv->flags & SAFEXCEL_HW_AD32) {
++			opbuflo = priv->hwconfig.hwobuf - 1;
++			opbufhi = priv->hwconfig.hwobuf;
++		} else if (priv->hwconfig.hwnumpes > 4) {
+ 			opbuflo = 9;
+ 			opbufhi = 10;
+ 		} else {
+@@ -684,7 +770,7 @@
+ 		val = EIP197_HIA_DSE_CFG_DIS_DEBUG;
+ 		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(opbuflo) |
+ 		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(opbufhi);
+-		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(WR_CACHE_3BITS);
++		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(safexcel_axi(WR_CACHE_3BITS));
+ 		val |= EIP197_HIA_DSE_CFG_ALWAYS_BUFFERABLE;
+ 		/* FIXME: instability issues can occur for EIP97 but disabling
+ 		 * it impacts performance.
+@@ -886,6 +972,8 @@
+ 
+ 	spin_unlock_bh(&priv->ring[ring].lock);
+ 
++	safexcel_ring_commit_cdesc(&priv->ring[ring].cdr);
++
+ 	/* let the RDR know we have pending descriptors */
+ 	writel((rdesc * priv->config.rd_offset),
+ 	       EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_PREP_COUNT);
+@@ -908,10 +996,14 @@
+ 		return 0;
+ 
+ 	if (rdesc->descriptor_overflow)
+-		dev_err(priv->dev, "Descriptor overflow detected");
++		dev_err_ratelimited(priv->dev,
++				    "Descriptor overflow detected (error code %x)\n",
++				    result_data->error_code);
+ 
+ 	if (rdesc->buffer_overflow)
+-		dev_err(priv->dev, "Buffer overflow detected");
++		dev_err_ratelimited(priv->dev,
++				    "Buffer overflow detected (error code %x)\n",
++				    result_data->error_code);
+ 
+ 	if (result_data->error_code & 0x4066) {
+ 		/* Fatal error (bits 1,2,5,6 & 14) */
+@@ -1259,6 +1351,58 @@
+ 	&safexcel_alg_rfc4309_ccm,
+ };
+ 
++/*
++ * Modes whose byte order handling has been adapted and is covered by the
++ * self-tests. On big-endian hosts everything else stays with software.
++ */
++static struct safexcel_alg_template * const safexcel_algs_be[] = {
++	&safexcel_alg_ecb_aes,
++	&safexcel_alg_cbc_aes,
++	&safexcel_alg_ctr_aes,
++	&safexcel_alg_sha1,
++	&safexcel_alg_sha224,
++	&safexcel_alg_sha256,
++	&safexcel_alg_sha384,
++	&safexcel_alg_sha512,
++	&safexcel_alg_hmac_sha1,
++	&safexcel_alg_hmac_sha224,
++	&safexcel_alg_hmac_sha256,
++	&safexcel_alg_hmac_sha384,
++	&safexcel_alg_hmac_sha512,
++	&safexcel_alg_authenc_hmac_sha1_cbc_aes,
++	&safexcel_alg_authenc_hmac_sha224_cbc_aes,
++	&safexcel_alg_authenc_hmac_sha256_cbc_aes,
++	&safexcel_alg_authenc_hmac_sha384_cbc_aes,
++	&safexcel_alg_authenc_hmac_sha512_cbc_aes,
++	&safexcel_alg_authenc_hmac_sha1_ctr_aes,
++	&safexcel_alg_authenc_hmac_sha224_ctr_aes,
++	&safexcel_alg_authenc_hmac_sha256_ctr_aes,
++	&safexcel_alg_authenc_hmac_sha384_ctr_aes,
++	&safexcel_alg_authenc_hmac_sha512_ctr_aes,
++	&safexcel_alg_gcm,
++	&safexcel_alg_rfc4106_gcm,
++	&safexcel_alg_rfc4543_gcm,
++};
++
++static bool safexcel_alg_usable(struct safexcel_crypto_priv *priv,
++				const struct safexcel_alg_template *tmpl)
++{
++	int i;
++
++	/* Do we have all required base algorithms available? */
++	if ((tmpl->algo_mask & priv->hwconfig.algo_flags) != tmpl->algo_mask)
++		return false;
++
++	if (!IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		return true;
++
++	for (i = 0; i < ARRAY_SIZE(safexcel_algs_be); i++)
++		if (safexcel_algs_be[i] == tmpl)
++			return true;
++
++	return false;
++}
++
+ static int safexcel_register_algorithms(struct safexcel_crypto_priv *priv)
+ {
+ 	int i, j, ret = 0;
+@@ -1266,12 +1410,13 @@
+ 	for (i = 0; i < ARRAY_SIZE(safexcel_algs); i++) {
+ 		safexcel_algs[i]->priv = priv;
+ 
+-		/* Do we have all required base algorithms available? */
+-		if ((safexcel_algs[i]->algo_mask & priv->hwconfig.algo_flags) !=
+-		    safexcel_algs[i]->algo_mask)
++		if (!safexcel_alg_usable(priv, safexcel_algs[i]))
+ 			/* No, so don't register this ciphersuite */
+ 			continue;
+ 
++		if (priv->flags & SAFEXCEL_HW_AD32)
++			safexcel_ad32_wrap(safexcel_algs[i]);
++
+ 		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
+ 			ret = crypto_register_skcipher(&safexcel_algs[i]->alg.skcipher);
+ 		else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD)
+@@ -1287,9 +1432,7 @@
+ 
+ fail:
+ 	for (j = 0; j < i; j++) {
+-		/* Do we have all required base algorithms available? */
+-		if ((safexcel_algs[j]->algo_mask & priv->hwconfig.algo_flags) !=
+-		    safexcel_algs[j]->algo_mask)
++		if (!safexcel_alg_usable(priv, safexcel_algs[j]))
+ 			/* No, so don't unregister this ciphersuite */
+ 			continue;
+ 
+@@ -1309,9 +1452,7 @@
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(safexcel_algs); i++) {
+-		/* Do we have all required base algorithms available? */
+-		if ((safexcel_algs[i]->algo_mask & priv->hwconfig.algo_flags) !=
+-		    safexcel_algs[i]->algo_mask)
++		if (!safexcel_alg_usable(priv, safexcel_algs[i]))
+ 			/* No, so don't unregister this ciphersuite */
+ 			continue;
+ 
+@@ -1334,15 +1475,30 @@
+ 	priv->config.rings = min_t(u32, priv->config.rings,
+ 					priv->hwconfig.hwnumraic);
+ 
+-	priv->config.cd_size = EIP197_CD64_FETCH_SIZE;
+-	priv->config.cd_offset = (priv->config.cd_size + mask) & ~mask;
+ 	priv->config.cdsh_offset = (EIP197_MAX_TOKENS + mask) & ~mask;
+ 
+-	/* res token is behind the descr, but ofs must be rounded to buswdth */
+-	priv->config.res_offset = (EIP197_RD64_FETCH_SIZE + mask) & ~mask;
+-	/* now the size of the descr is this 1st part plus the result struct */
+-	priv->config.rd_size    = priv->config.res_offset +
+-				  EIP197_RD64_RESULT_SIZE;
++	if (priv->flags & SAFEXCEL_HW_AD32) {
++		priv->config.cd_size = EIP197_CD32_FETCH_SIZE;
++		priv->config.cd_offset = (EIP197_CD32_OFFSET + mask) & ~mask;
++		priv->config.rd_prep_size = EIP197_RD32_FETCH_SIZE;
++		priv->config.res_offset = (EIP197_RD32_FETCH_SIZE + mask) &
++					  ~mask;
++		priv->config.rd_size = priv->config.res_offset +
++				       EIP197_RD32_SIZE -
++				       EIP197_RD32_FETCH_SIZE;
++		priv->config.round_out = ad32_round_out;
++		priv->config.req_hash_ctx = !ad32_shared_hash_ctx;
++	} else {
++		priv->config.cd_size = EIP197_CD64_FETCH_SIZE;
++		priv->config.cd_offset = (priv->config.cd_size + mask) & ~mask;
++		priv->config.rd_prep_size = EIP197_RD64_FETCH_SIZE;
++		/* res token is behind the descr, but ofs must be rounded to buswdth */
++		priv->config.res_offset = (EIP197_RD64_FETCH_SIZE + mask) &
++					  ~mask;
++		/* now the size of the descr is this 1st part plus the result struct */
++		priv->config.rd_size = priv->config.res_offset +
++				       EIP197_RD64_RESULT_SIZE;
++	}
+ 	priv->config.rd_offset = (priv->config.rd_size + mask) & ~mask;
+ 
+ 	/* convert dwords to bytes */
+@@ -1561,6 +1717,18 @@
+ 		priv->hwconfig.hwnumpes	= 1; /* by definition */
+ 		priv->hwconfig.hwnumrings = (hiaopt >> EIP197_N_RINGS_OFFSET) &
+ 					    EIP197_N_RINGS_MASK;
++		if (!(hiaopt & EIP197_HIA_OPT_HAS_64BIT_ADDR)) {
++			u32 dma_max = EIP202_OPT_DMA_LEN(hiaopt) - 1;
++
++			priv->flags |= SAFEXCEL_HW_AD32;
++			/* what the PE data buffers can take in one transfer */
++			priv->hwconfig.hwibuf = min_t(u32, dma_max,
++						      EIP97_OPT_IN_DBUF(hwopt) +
++						      priv->hwconfig.hwdataw + 2);
++			priv->hwconfig.hwobuf = min_t(u32, dma_max,
++						      EIP97_OPT_OUT_DBUF(hwopt) +
++						      priv->hwconfig.hwdataw + 2);
++		}
+ 	}
+ 
+ 	/* Scan for ring AIC's */
+@@ -1593,6 +1761,17 @@
+ 
+ 	safexcel_configure(priv);
+ 
++	if (priv->flags & SAFEXCEL_HW_AD32) {
++		ret = dma_set_mask_and_coherent(priv->dev, DMA_BIT_MASK(32));
++		if (ret)
++			return ret;
++		dev_info(priv->dev,
++			 "no 64-bit addressing: 32-bit descriptors (transfers in 2^%u out 2^%u)%s\n",
++			 priv->hwconfig.hwibuf, priv->hwconfig.hwobuf,
++			 priv->config.round_out ?
++			 ", odd lengths to the engine (test)" : "");
++	}
++
+ 	if (IS_ENABLED(CONFIG_PCI) && priv->data->version == EIP197_DEVBRD) {
+ 		/*
+ 		 * Request MSI vectors for global + 1 per ring -
+@@ -1733,6 +1912,11 @@
+ 
+ /* for Device Tree platform driver */
+ 
++/* Used when the platform device was registered from code, without OF data */
++static const struct safexcel_priv_data safexcel_nodt_data = {
++	.version = EIP97IES_MRVL,
++};
++
+ static int safexcel_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1745,6 +1929,8 @@
+ 
+ 	priv->dev = dev;
+ 	priv->data = (struct safexcel_priv_data *)of_device_get_match_data(dev);
++	if (!priv->data)
++		priv->data = (struct safexcel_priv_data *)&safexcel_nodt_data;
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -16,6 +16,8 @@
+ #include <crypto/sha3.h>
+ #include <crypto/skcipher.h>
+ #include <linux/types.h>
++#include <linux/unaligned.h>
++#include <asm/byteorder.h>
+ 
+ #define EIP197_HIA_VERSION_BE			0xca35
+ #define EIP197_HIA_VERSION_LE			0x35ca
+@@ -35,6 +37,20 @@
+ 
+ /* EIP197 HIA OPTIONS ENCODING */
+ #define EIP197_HIA_OPT_HAS_PE_ARB		BIT(29)
++#define EIP197_HIA_OPT_HAS_64BIT_ADDR		BIT(31)
++/* log2 of the largest DMA transfer in bytes */
++#define EIP202_OPT_DMA_LEN(n)			(((n) >> 20) & 0x1f)
++
++/* EIP97 OPTIONS: PE data buffers, log2 of their size in 32-bit words */
++#define EIP97_OPT_IN_DBUF(n)			(((n) >> 8) & 0xf)
++#define EIP97_OPT_OUT_DBUF(n)			(((n) >> 16) & 0xf)
++
++/*
++ * HIA master control of an EIP97, as the GRX350 vendor driver changes it:
++ * bus burst size and bits that its source ties to "HIA timeout errors".
++ */
++#define EIP202_MST_CTRL_BURST_MASK		GENMASK(7, 4)
++#define EIP202_MST_CTRL_VENDOR_BITS		(0x3c000000 | (4 << 4))
+ 
+ /* EIP206 OPTIONS ENCODING */
+ #define EIP206_OPT_ICE_TYPE(n)			((n>>8)&3)
+@@ -223,6 +239,9 @@
+ #define EIP197_HIA_xDR_WR_RES_BUF		BIT(22)
+ #define EIP197_HIA_xDR_WR_CTRL_BUF		BIT(23)
+ #define EIP197_HIA_xDR_WR_OWN_BUF		BIT(24)
++/* EIP202 DataSwap: reorder the bytes of each 32-bit word of packet data */
++#define EIP197_HIA_xDR_CFG_DATA_SWAP(n)		(((n) & 0xf) << 8)
++#define EIP197_DATA_SWAP_BYTES			1
+ #define EIP197_HIA_xDR_CFG_WR_CACHE(n)		(((n) & 0x7) << 25)
+ #define EIP197_HIA_xDR_CFG_RD_CACHE(n)		(((n) & 0x7) << 29)
+ 
+@@ -380,6 +399,23 @@
+ 	__le32 data[40];
+ } __packed;
+ 
++/*
++ * Context records and in-descriptor token words are read by the engine as
++ * 32-bit numbers, not as a byte stream. Store every word as the number a
++ * little-endian CPU would load from these bytes, so that the engine gets the
++ * same value on any host. On little-endian this is a plain copy.
++ */
++static inline void safexcel_le32_copy(void *dst, const void *src,
++				      unsigned int len)
++{
++	const u8 *s = src;
++	u32 *d = dst;
++	unsigned int i;
++
++	for (i = 0; i < len / sizeof(u32); i++)
++		d[i] = get_unaligned_le32(s + i * sizeof(u32));
++}
++
+ /* control0 */
+ #define CONTEXT_CONTROL_TYPE_NULL_OUT		0x0
+ #define CONTEXT_CONTROL_TYPE_NULL_IN		0x1
+@@ -494,6 +530,23 @@
+ 
+ /* Result data */
+ struct result_data_desc {
++#ifdef __BIG_ENDIAN_BITFIELD
++	u32 error_code:15;
++	u32 packet_length:17;
++
++	u32 length:1;
++	u32 next_header:1;
++	u32 checksum:1;
++	u32 generic_bytes:1;
++	u32 hash_length:6;
++	u32 hash_bytes:1;
++	u32 rsvd0:16;
++	u32 e15:1;
++	u32 bypass_length:4;
++
++	u16 rsvd1;
++	u16 application_id;
++#else
+ 	u32 packet_length:17;
+ 	u32 error_code:15;
+ 
+@@ -509,6 +562,7 @@
+ 
+ 	u16 application_id;
+ 	u16 rsvd1;
++#endif
+ 
+ 	u32 rsvd2[5];
+ } __packed;
+@@ -516,6 +570,15 @@
+ 
+ /* Basic Result Descriptor format */
+ struct safexcel_result_desc {
++#ifdef __BIG_ENDIAN_BITFIELD
++	u32 result_size:8;
++	u32 first_seg:1;
++	u32 last_seg:1;
++	u32 buffer_overflow:1;
++	u32 descriptor_overflow:1;
++	u32 rsvd0:3;
++	u32 particle_size:17;
++#else
+ 	u32 particle_size:17;
+ 	u8 rsvd0:3;
+ 	u8 descriptor_overflow:1;
+@@ -523,6 +586,7 @@
+ 	u8 last_seg:1;
+ 	u8 first_seg:1;
+ 	u16 result_size:8;
++#endif
+ 
+ 	u32 rsvd1;
+ 
+@@ -540,10 +604,17 @@
+ 					 sizeof(u32))
+ 
+ struct safexcel_token {
++#ifdef __BIG_ENDIAN_BITFIELD
++	u32 opcode:4;
++	u32 instructions:9;
++	u32 stat:2;
++	u32 packet_length:17;
++#else
+ 	u32 packet_length:17;
+ 	u8 stat:2;
+ 	u16 instructions:9;
+ 	u8 opcode:4;
++#endif
+ } __packed;
+ 
+ #define EIP197_TOKEN_HASH_RESULT_VERIFY		BIT(16)
+@@ -583,12 +654,21 @@
+ 
+ /* Processing Engine Control Data  */
+ struct safexcel_control_data_desc {
++#ifdef __BIG_ENDIAN_BITFIELD
++	u32 type:2;
++	u32 options:13;
++	u32 packet_length:17;
++
++	u16 rsvd;
++	u16 application_id;
++#else
+ 	u32 packet_length:17;
+ 	u16 options:13;
+ 	u8 type:2;
+ 
+ 	u16 application_id;
+ 	u16 rsvd;
++#endif
+ 
+ 	u32 context_lo;
+ 	u32 context_hi;
+@@ -613,11 +693,19 @@
+ 
+ /* Basic Command Descriptor format */
+ struct safexcel_command_desc {
++#ifdef __BIG_ENDIAN_BITFIELD
++	u32 additional_cdata_size:8;
++	u32 first_seg:1;
++	u32 last_seg:1;
++	u32 rsvd0:5;
++	u32 particle_size:17;
++#else
+ 	u32 particle_size:17;
+ 	u8 rsvd0:5;
+ 	u8 last_seg:1;
+ 	u8 first_seg:1;
+ 	u8 additional_cdata_size:8;
++#endif
+ 
+ 	u32 rsvd1;
+ 
+@@ -634,6 +722,21 @@
+ 					sizeof(u32))
+ 
+ /*
++ * Descriptors of an engine without 64-bit addressing (the EIP97 of the GRX350),
++ * sizes in 32-bit words:
++ *   command: control, data, extra token pointer, token header, application id,
++ *            context pointer, control0, control1, four token words
++ *   result:  control, data, result token
++ * The driver builds command descriptors in struct safexcel_command_desc and
++ * safexcel_ring_commit_cdesc() writes them to the ring in the order above.
++ * The result ring values are those of the vendor driver.
++ */
++#define EIP197_CD32_FETCH_SIZE		(EIP197_CD64_FETCH_SIZE - 4)
++#define EIP197_CD32_OFFSET		16
++#define EIP197_RD32_FETCH_SIZE		2
++#define EIP197_RD32_SIZE		8
++
++/*
+  * Internal structures & functions
+  */
+ 
+@@ -664,6 +767,14 @@
+ 	/* descriptor element offset */
+ 	unsigned int offset;
+ 	unsigned int shoffset;
++
++	/*
++	 * Command ring without 64-bit addressing: descriptors are filled in
++	 * build[] and copied to the ring, from commit up to write, before the
++	 * engine is told about them. NULL with 64-bit addressing.
++	 */
++	struct safexcel_command_desc *build;
++	void *commit;
+ };
+ 
+ enum safexcel_alg_type {
+@@ -683,6 +794,12 @@
+ 	u32 rd_size;
+ 	u32 rd_offset;
+ 	u32 res_offset;
++	/* size of a prepared result descriptor, as the engine fetches it */
++	u32 rd_prep_size;
++	/* test switch ad32_round_out, only set without 64-bit addressing */
++	bool round_out;
++	/* every hash request brings its own context record */
++	bool req_hash_ctx;
+ };
+ 
+ struct safexcel_work_data {
+@@ -795,6 +912,7 @@
+ 	EIP197_ICE		= BIT(3),
+ 	EIP197_SIMPLE_TRC	= BIT(4),
+ 	EIP197_OCE		= BIT(5),
++	SAFEXCEL_HW_AD32	= BIT(6),	/* no 64-bit addressing */
+ };
+ 
+ struct safexcel_hwconfig {
+@@ -812,6 +930,9 @@
+ 	int hwnumpes;
+ 	int hwnumrings;
+ 	int hwnumraic;
++	/* without 64-bit addressing: PE data buffer sizes, log2 of bytes */
++	u32 hwibuf;
++	u32 hwobuf;
+ };
+ 
+ struct safexcel_crypto_priv {
+@@ -882,8 +1003,15 @@
+ 		struct aead_alg aead;
+ 		struct ahash_alg ahash;
+ 	} alg;
++	/* without 64-bit addressing: the operations behind the size checks */
++	union {
++		struct skcipher_alg skcipher;
++		struct aead_alg aead;
++	} ad32;
+ };
+ 
++void safexcel_ad32_wrap(struct safexcel_alg_template *tmpl);
++
+ void safexcel_dequeue(struct safexcel_crypto_priv *priv, int ring);
+ int safexcel_rdesc_check_errors(struct safexcel_crypto_priv *priv,
+ 				void *rdp);
+@@ -899,6 +1027,7 @@
+ 			      struct safexcel_desc_ring *ring);
+ void safexcel_ring_rollback_wptr(struct safexcel_crypto_priv *priv,
+ 				 struct safexcel_desc_ring *ring);
++void safexcel_ring_commit_cdesc(struct safexcel_desc_ring *cdr);
+ struct safexcel_command_desc *safexcel_add_cdesc(struct safexcel_crypto_priv *priv,
+ 						 int ring_id,
+ 						 bool first, bool last,
+--- a/drivers/crypto/inside-secure/safexcel_cipher.c
++++ b/drivers/crypto/inside-secure/safexcel_cipher.c
+@@ -65,6 +65,7 @@
+ 	u32 state_sz;
+ 
+ 	struct crypto_aead *fback;
++	struct crypto_skcipher *fback_sk;
+ };
+ 
+ struct safexcel_cipher_req {
+@@ -81,25 +82,24 @@
+ 	if (ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CTR_LOAD) {
+ 		cdesc->control_data.options |= EIP197_OPTION_4_TOKEN_IV_CMD;
+ 		/* 32 bit nonce */
+-		cdesc->control_data.token[0] = ctx->nonce;
++		cdesc->control_data.token[0] = get_unaligned_le32(&ctx->nonce);
+ 		/* 64 bit IV part */
+-		memcpy(&cdesc->control_data.token[1], iv, 8);
++		safexcel_le32_copy(&cdesc->control_data.token[1], iv, 8);
+ 		/* 32 bit counter, start at 0 or 1 (big endian!) */
+-		cdesc->control_data.token[3] =
+-			(__force u32)cpu_to_be32(ctx->ctrinit);
++		cdesc->control_data.token[3] = swab32(ctx->ctrinit);
+ 		return 4;
+ 	}
+ 	if (ctx->alg == SAFEXCEL_CHACHA20) {
+ 		cdesc->control_data.options |= EIP197_OPTION_4_TOKEN_IV_CMD;
+ 		/* 96 bit nonce part */
+-		memcpy(&cdesc->control_data.token[0], &iv[4], 12);
++		safexcel_le32_copy(&cdesc->control_data.token[0], &iv[4], 12);
+ 		/* 32 bit counter */
+-		cdesc->control_data.token[3] = *(u32 *)iv;
++		cdesc->control_data.token[3] = get_unaligned_le32(iv);
+ 		return 4;
+ 	}
+ 
+ 	cdesc->control_data.options |= ctx->ivmask;
+-	memcpy(cdesc->control_data.token, iv, ctx->blocksz);
++	safexcel_le32_copy(cdesc->control_data.token, iv, ctx->blocksz);
+ 	return ctx->blocksz / sizeof(u32);
+ }
+ 
+@@ -138,24 +138,22 @@
+ 	if (ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CTR_LOAD ||
+ 	    ctx->aead & EIP197_AEAD_TYPE_IPSEC_ESP) { /* _ESP and _ESP_GMAC */
+ 		/* 32 bit nonce */
+-		cdesc->control_data.token[0] = ctx->nonce;
++		cdesc->control_data.token[0] = get_unaligned_le32(&ctx->nonce);
+ 		/* 64 bit IV part */
+-		memcpy(&cdesc->control_data.token[1], iv, 8);
++		safexcel_le32_copy(&cdesc->control_data.token[1], iv, 8);
+ 		/* 32 bit counter, start at 0 or 1 (big endian!) */
+-		cdesc->control_data.token[3] =
+-			(__force u32)cpu_to_be32(ctx->ctrinit);
++		cdesc->control_data.token[3] = swab32(ctx->ctrinit);
+ 		return;
+ 	}
+ 	if (ctx->xcm == EIP197_XCM_MODE_GCM || ctx->alg == SAFEXCEL_CHACHA20) {
+ 		/* 96 bit IV part */
+-		memcpy(&cdesc->control_data.token[0], iv, 12);
++		safexcel_le32_copy(&cdesc->control_data.token[0], iv, 12);
+ 		/* 32 bit counter, start at 0 or 1 (big endian!) */
+-		cdesc->control_data.token[3] =
+-			(__force u32)cpu_to_be32(ctx->ctrinit);
++		cdesc->control_data.token[3] = swab32(ctx->ctrinit);
+ 		return;
+ 	}
+ 	/* CBC */
+-	memcpy(cdesc->control_data.token, iv, ctx->blocksz);
++	safexcel_le32_copy(cdesc->control_data.token, iv, ctx->blocksz);
+ }
+ 
+ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
+@@ -454,7 +452,7 @@
+ 	if (priv->flags & EIP197_TRC_CACHE && ctx->base.ctxr_dma) {
+ 		for (i = 0; i < keys.enckeylen / sizeof(u32); i++) {
+ 			if (le32_to_cpu(ctx->key[i]) !=
+-			    ((u32 *)keys.enckey)[i]) {
++			    get_unaligned_le32(keys.enckey + i * sizeof(u32))) {
+ 				ctx->base.needs_inv = true;
+ 				break;
+ 			}
+@@ -495,7 +493,8 @@
+ 
+ 	/* Now copy the keys into the context */
+ 	for (i = 0; i < keys.enckeylen / sizeof(u32); i++)
+-		ctx->key[i] = cpu_to_le32(((u32 *)keys.enckey)[i]);
++		ctx->key[i] = cpu_to_le32(get_unaligned_le32(keys.enckey +
++							     i * sizeof(u32)));
+ 	ctx->key_len = keys.enckeylen;
+ 
+ 	memzero_explicit(&keys, sizeof(keys));
+@@ -654,7 +653,7 @@
+ 				     DMA_TO_DEVICE);
+ 		if (sreq->nr_dst > 0)
+ 			dma_unmap_sg(priv->dev, dst, sreq->nr_dst,
+-				     DMA_FROM_DEVICE);
++				     DMA_BIDIRECTIONAL);
+ 	}
+ 
+ 	/*
+@@ -696,6 +695,7 @@
+ 	int n_cdesc = 0, n_rdesc = 0;
+ 	int queued, i, ret = 0;
+ 	bool first = true;
++	u32 pad = 0;
+ 
+ 	sreq->nr_src = sg_nents_for_len(src, totlen_src);
+ 
+@@ -709,12 +709,14 @@
+ 		else
+ 			totlen_dst += digestsize;
+ 
+-		memcpy(ctx->base.ctxr->data + ctx->key_len / sizeof(u32),
+-		       &ctx->base.ipad, ctx->state_sz);
++		safexcel_le32_copy(ctx->base.ctxr->data +
++				   ctx->key_len / sizeof(u32),
++				   &ctx->base.ipad, ctx->state_sz);
+ 		if (!ctx->xcm)
+-			memcpy(ctx->base.ctxr->data + (ctx->key_len +
+-			       ctx->state_sz) / sizeof(u32), &ctx->base.opad,
+-			       ctx->state_sz);
++			safexcel_le32_copy(ctx->base.ctxr->data +
++					   (ctx->key_len + ctx->state_sz) /
++					   sizeof(u32), &ctx->base.opad,
++					   ctx->state_sz);
+ 	} else if ((ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CBC) &&
+ 		   (sreq->direction == SAFEXCEL_DECRYPT)) {
+ 		/*
+@@ -768,13 +770,13 @@
+ 		}
+ 
+ 		if (sreq->nr_dst > 0 &&
+-		    !dma_map_sg(priv->dev, dst, sreq->nr_dst, DMA_FROM_DEVICE)) {
++		    !dma_map_sg(priv->dev, dst, sreq->nr_dst, DMA_BIDIRECTIONAL)) {
+ 			ret = -EIO;
+ 			goto unmap;
+ 		}
+ 	}
+ 
+-	memcpy(ctx->base.ctxr->data, ctx->key, ctx->key_len);
++	safexcel_le32_copy(ctx->base.ctxr->data, ctx->key, ctx->key_len);
+ 
+ 	if (!totlen) {
+ 		/*
+@@ -832,10 +834,14 @@
+ 		safexcel_skcipher_token(ctx, iv, first_cdesc, atoken,
+ 					cryptlen);
+ 
++	/* test switch ad32_round_out: extra space after the last output byte */
++	if (priv->config.round_out)
++		pad = ALIGN(totlen_dst - assoclen, 4) - (totlen_dst - assoclen);
++
+ 	/* result descriptors */
+ 	for_each_sg(dst, sg, sreq->nr_dst, i) {
+-		bool last = (i == sreq->nr_dst - 1);
+ 		u32 len = sg_dma_len(sg);
++		bool last;
+ 
+ 		/* only allow the part of the buffer we know we need */
+ 		if (len > totlen_dst)
+@@ -843,6 +849,13 @@
+ 		if (unlikely(!len))
+ 			break;
+ 		totlen_dst -= len;
++		/*
++		 * The descriptor that takes the last output byte ends the packet,
++		 * even with more of the list behind it (the tag, in place).
++		 */
++		last = !totlen_dst;
++		if (last)
++			len += pad;
+ 
+ 		/* skip over AAD space in buffer - not written */
+ 		if (assoclen) {
+@@ -912,7 +925,7 @@
+ 				     DMA_TO_DEVICE);
+ 		if (sreq->nr_dst > 0)
+ 			dma_unmap_sg(priv->dev, dst, sreq->nr_dst,
+-				     DMA_FROM_DEVICE);
++				     DMA_BIDIRECTIONAL);
+ 	}
+ 
+ 	return ret;
+@@ -2686,7 +2699,8 @@
+ 
+ 	if (priv->flags & EIP197_TRC_CACHE && ctx->base.ctxr_dma) {
+ 		for (i = 0; i < AES_BLOCK_SIZE / sizeof(u32); i++) {
+-			if (be32_to_cpu(ctx->base.ipad.be[i]) != hashkey[i]) {
++			if (be32_to_cpu(ctx->base.ipad.be[i]) !=
++			    get_unaligned_le32(&hashkey[i])) {
+ 				ctx->base.needs_inv = true;
+ 				break;
+ 			}
+@@ -2694,7 +2708,8 @@
+ 	}
+ 
+ 	for (i = 0; i < AES_BLOCK_SIZE / sizeof(u32); i++)
+-		ctx->base.ipad.be[i] = cpu_to_be32(hashkey[i]);
++		ctx->base.ipad.be[i] =
++			cpu_to_be32(get_unaligned_le32(&hashkey[i]));
+ 
+ 	memzero_explicit(hashkey, AES_BLOCK_SIZE);
+ 	memzero_explicit(&aes, sizeof(aes));
+@@ -3559,6 +3574,9 @@
+ 	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
+ 	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	if (len < CTR_RFC3686_NONCE_SIZE)
++		return -EINVAL;
++
+ 	/* last 4 bytes of key are the nonce! */
+ 	ctx->nonce = *(u32 *)(key + len - CTR_RFC3686_NONCE_SIZE);
+ 
+@@ -3758,3 +3776,284 @@
+ 		},
+ 	},
+ };
++
++/*
++ * Engines without 64-bit addressing (GRX350)
++ *
++ * This engine reports a buffer overflow when there is no output to store, and,
++ * as far as the self-tests showed, when the output length is not a multiple of
++ * four. Such requests go to software. The templates stay as they are for other
++ * engines: the operations below are put in front of theirs at registration.
++ */
++
++/*
++ * The software fallback of an authenc(...) is an instance with a priority of
++ * cipher * 10 + hash, which would otherwise win over the engine.
++ */
++#define SAFEXCEL_AD32_AUTHENC_PRIORITY	4000
++
++static bool safexcel_ad32_sw_size(struct safexcel_crypto_priv *priv,
++				  unsigned int outlen)
++{
++	return !outlen || (!IS_ALIGNED(outlen, 4) && !priv->config.round_out);
++}
++
++static struct safexcel_alg_template *
++safexcel_ad32_skcipher_tmpl(struct crypto_tfm *tfm)
++{
++	return container_of(tfm->__crt_alg, struct safexcel_alg_template,
++			    alg.skcipher.base);
++}
++
++static int safexcel_ad32_skcipher_init(struct crypto_tfm *tfm)
++{
++	struct safexcel_alg_template *tmpl = safexcel_ad32_skcipher_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret;
++
++	ret = tmpl->ad32.skcipher.base.cra_init(tfm);
++	if (ret || !(tfm->__crt_alg->cra_flags & CRYPTO_ALG_NEED_FALLBACK))
++		return ret;
++
++	ctx->fback_sk = crypto_alloc_skcipher(crypto_tfm_alg_name(tfm), 0,
++					      CRYPTO_ALG_ASYNC |
++					      CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(ctx->fback_sk))
++		return PTR_ERR(ctx->fback_sk);
++
++	crypto_skcipher_set_reqsize(__crypto_skcipher_cast(tfm),
++				    max(sizeof(struct safexcel_cipher_req),
++					sizeof(struct skcipher_request) +
++					crypto_skcipher_reqsize(ctx->fback_sk)));
++	return 0;
++}
++
++static void safexcel_ad32_skcipher_exit(struct crypto_tfm *tfm)
++{
++	struct safexcel_alg_template *tmpl = safexcel_ad32_skcipher_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	crypto_free_skcipher(ctx->fback_sk);
++	tmpl->ad32.skcipher.base.cra_exit(tfm);
++}
++
++static int safexcel_ad32_skcipher_setkey(struct crypto_skcipher *ctfm,
++					 const u8 *key, unsigned int len)
++{
++	struct crypto_tfm *tfm = crypto_skcipher_tfm(ctfm);
++	struct safexcel_alg_template *tmpl = safexcel_ad32_skcipher_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret;
++
++	ret = tmpl->ad32.skcipher.setkey(ctfm, key, len);
++	if (ret || !ctx->fback_sk)
++		return ret;
++
++	crypto_skcipher_clear_flags(ctx->fback_sk, CRYPTO_TFM_REQ_MASK);
++	crypto_skcipher_set_flags(ctx->fback_sk,
++				  crypto_skcipher_get_flags(ctfm) &
++				  CRYPTO_TFM_REQ_MASK);
++	return crypto_skcipher_setkey(ctx->fback_sk, key, len);
++}
++
++static int safexcel_ad32_skcipher_crypt(struct skcipher_request *req,
++					enum safexcel_cipher_direction dir)
++{
++	struct crypto_skcipher *skcipher = crypto_skcipher_reqtfm(req);
++	struct safexcel_alg_template *tmpl =
++		safexcel_ad32_skcipher_tmpl(crypto_skcipher_tfm(skcipher));
++	struct safexcel_cipher_ctx *ctx = crypto_skcipher_ctx(skcipher);
++
++	/* nothing to do, and the engine cannot report an empty output */
++	if (!req->cryptlen)
++		return 0;
++
++	/* ECB and CBC take whole blocks only, CTR has a block size of 1 */
++	if (!IS_ALIGNED(req->cryptlen, crypto_skcipher_blocksize(skcipher)))
++		return -EINVAL;
++
++	if (ctx->fback_sk &&
++	    safexcel_ad32_sw_size(ctx->base.priv, req->cryptlen)) {
++		struct skcipher_request *subreq = skcipher_request_ctx(req);
++
++		skcipher_request_set_tfm(subreq, ctx->fback_sk);
++		skcipher_request_set_callback(subreq, req->base.flags,
++					      req->base.complete,
++					      req->base.data);
++		skcipher_request_set_crypt(subreq, req->src, req->dst,
++					   req->cryptlen, req->iv);
++
++		return dir == SAFEXCEL_ENCRYPT ?
++			crypto_skcipher_encrypt(subreq) :
++			crypto_skcipher_decrypt(subreq);
++	}
++
++	return dir == SAFEXCEL_ENCRYPT ? tmpl->ad32.skcipher.encrypt(req) :
++					 tmpl->ad32.skcipher.decrypt(req);
++}
++
++static int safexcel_ad32_encrypt(struct skcipher_request *req)
++{
++	return safexcel_ad32_skcipher_crypt(req, SAFEXCEL_ENCRYPT);
++}
++
++static int safexcel_ad32_decrypt(struct skcipher_request *req)
++{
++	return safexcel_ad32_skcipher_crypt(req, SAFEXCEL_DECRYPT);
++}
++
++static struct safexcel_alg_template *
++safexcel_ad32_aead_tmpl(struct crypto_tfm *tfm)
++{
++	return container_of(tfm->__crt_alg, struct safexcel_alg_template,
++			    alg.aead.base);
++}
++
++static int safexcel_ad32_aead_init(struct crypto_tfm *tfm)
++{
++	struct safexcel_alg_template *tmpl = safexcel_ad32_aead_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret;
++
++	ret = tmpl->ad32.aead.base.cra_init(tfm);
++	if (ret)
++		return ret;
++
++	ctx->fback = crypto_alloc_aead(crypto_tfm_alg_name(tfm), 0,
++				       CRYPTO_ALG_ASYNC |
++				       CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(ctx->fback))
++		return PTR_ERR(ctx->fback);
++
++	crypto_aead_set_reqsize(__crypto_aead_cast(tfm),
++				max(sizeof(struct safexcel_cipher_req),
++				    sizeof(struct aead_request) +
++				    crypto_aead_reqsize(ctx->fback)));
++	return 0;
++}
++
++static void safexcel_ad32_aead_exit(struct crypto_tfm *tfm)
++{
++	struct safexcel_alg_template *tmpl = safexcel_ad32_aead_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	crypto_free_aead(ctx->fback);
++	tmpl->ad32.aead.base.cra_exit(tfm);
++}
++
++static int safexcel_ad32_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
++				     unsigned int len)
++{
++	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
++	struct safexcel_alg_template *tmpl = safexcel_ad32_aead_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret;
++
++	ret = tmpl->ad32.aead.setkey(ctfm, key, len);
++	if (ret)
++		return ret;
++
++	crypto_aead_clear_flags(ctx->fback, CRYPTO_TFM_REQ_MASK);
++	crypto_aead_set_flags(ctx->fback, crypto_aead_get_flags(ctfm) &
++					  CRYPTO_TFM_REQ_MASK);
++	return crypto_aead_setkey(ctx->fback, key, len);
++}
++
++static int safexcel_ad32_aead_setauthsize(struct crypto_aead *ctfm,
++					  unsigned int authsize)
++{
++	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
++	struct safexcel_alg_template *tmpl = safexcel_ad32_aead_tmpl(tfm);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++	int ret;
++
++	if (tmpl->ad32.aead.setauthsize) {
++		ret = tmpl->ad32.aead.setauthsize(ctfm, authsize);
++		if (ret)
++			return ret;
++	}
++
++	return crypto_aead_setauthsize(ctx->fback, authsize);
++}
++
++static int safexcel_ad32_aead_crypt(struct aead_request *req,
++				    enum safexcel_cipher_direction dir)
++{
++	struct crypto_aead *aead = crypto_aead_reqtfm(req);
++	struct safexcel_alg_template *tmpl =
++		safexcel_ad32_aead_tmpl(crypto_aead_tfm(aead));
++	struct safexcel_cipher_ctx *ctx = crypto_aead_ctx(aead);
++	unsigned int authsize = crypto_aead_authsize(aead);
++	unsigned int datalen = req->cryptlen, outlen;
++
++	/* the core has checked that a tag to decrypt is there */
++	if (dir == SAFEXCEL_DECRYPT) {
++		datalen -= authsize;
++		outlen = datalen;
++	} else {
++		outlen = datalen + authsize;
++	}
++
++	if (!IS_ALIGNED(datalen, crypto_aead_blocksize(aead)))
++		return -EINVAL;
++
++	/*
++	 * No payload (that covers every empty output) or no tag: not worth an
++	 * engine request, and not all of these cases work there.
++	 */
++	if (!datalen || !authsize ||
++	    safexcel_ad32_sw_size(ctx->base.priv, outlen))
++		return safexcel_aead_fallback_crypt(req, dir);
++
++	return dir == SAFEXCEL_ENCRYPT ? tmpl->ad32.aead.encrypt(req) :
++					 tmpl->ad32.aead.decrypt(req);
++}
++
++static int safexcel_ad32_aead_encrypt(struct aead_request *req)
++{
++	/* rfc4106 and rfc4543: a bad AAD length is rejected by the fallback */
++	return safexcel_ad32_aead_crypt(req, SAFEXCEL_ENCRYPT);
++}
++
++static int safexcel_ad32_aead_decrypt(struct aead_request *req)
++{
++	return safexcel_ad32_aead_crypt(req, SAFEXCEL_DECRYPT);
++}
++
++void safexcel_ad32_wrap(struct safexcel_alg_template *tmpl)
++{
++	if (tmpl->type == SAFEXCEL_ALG_TYPE_SKCIPHER) {
++		struct skcipher_alg *alg = &tmpl->alg.skcipher;
++
++		/* done at an earlier registration, or has its own fallback */
++		if (alg->base.cra_init == safexcel_ad32_skcipher_init ||
++		    alg->base.cra_flags & CRYPTO_ALG_NEED_FALLBACK)
++			return;
++
++		tmpl->ad32.skcipher = *alg;
++		alg->base.cra_init = safexcel_ad32_skcipher_init;
++		alg->base.cra_exit = safexcel_ad32_skcipher_exit;
++		alg->setkey = safexcel_ad32_skcipher_setkey;
++		alg->encrypt = safexcel_ad32_encrypt;
++		alg->decrypt = safexcel_ad32_decrypt;
++		/* only CTR takes lengths that the engine does not */
++		if (!strncmp(alg->base.cra_name, "rfc3686(", 8))
++			alg->base.cra_flags |= CRYPTO_ALG_NEED_FALLBACK;
++	} else if (tmpl->type == SAFEXCEL_ALG_TYPE_AEAD) {
++		struct aead_alg *alg = &tmpl->alg.aead;
++
++		if (alg->base.cra_flags & CRYPTO_ALG_NEED_FALLBACK)
++			return;
++
++		tmpl->ad32.aead = *alg;
++		alg->base.cra_init = safexcel_ad32_aead_init;
++		alg->base.cra_exit = safexcel_ad32_aead_exit;
++		alg->setkey = safexcel_ad32_aead_setkey;
++		alg->setauthsize = safexcel_ad32_aead_setauthsize;
++		alg->encrypt = safexcel_ad32_aead_encrypt;
++		alg->decrypt = safexcel_ad32_aead_decrypt;
++		alg->base.cra_flags |= CRYPTO_ALG_NEED_FALLBACK;
++		if (!strncmp(alg->base.cra_name, "authenc(", 8))
++			alg->base.cra_priority = SAFEXCEL_AD32_AUTHENC_PRIORITY;
++	}
++}
+--- a/drivers/crypto/inside-secure/safexcel_hash.c
++++ b/drivers/crypto/inside-secure/safexcel_hash.c
+@@ -54,10 +54,11 @@
+ 	u8 state_sz;    /* expected state size, only set once */
+ 	u8 block_sz;    /* block size, only set once */
+ 	u8 digest_sz;   /* output digest size, only set once */
++	/* DMA target: must not share a cache line with any other member */
+ 	__le32 state[SHA3_512_BLOCK_SIZE /
+-		     sizeof(__le32)] __aligned(sizeof(__le32));
++		     sizeof(__le32)] __aligned(CRYPTO_DMA_ALIGN);
+ 
+-	u64 len;
++	u64 len __aligned(CRYPTO_DMA_ALIGN);
+ 	u64 processed;
+ 
+ 	u8 cache[HASH_CACHE_SIZE] __aligned(sizeof(u32));
+@@ -65,6 +66,15 @@
+ 	unsigned int cache_sz;
+ 
+ 	u8 cache_next[HASH_CACHE_SIZE] __aligned(sizeof(u32));
++
++	/*
++	 * Without 64-bit addressing the engine reads the context record from
++	 * memory when it gets to the request, so a request must not share it
++	 * with the next one: with a saved hash state the contents differ. The
++	 * record lies behind this structure, which stays small enough for the
++	 * stack request of the invalidation path.
++	 */
++	dma_addr_t ctxr_dma;	/* set while that record is mapped */
+ };
+ 
+ static inline u64 safexcel_queued_len(struct safexcel_ahash_req *req)
+@@ -107,6 +117,7 @@
+ 
+ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
+ 				     struct safexcel_ahash_req *req,
++				     struct safexcel_context_record *ctxr,
+ 				     struct safexcel_command_desc *cdesc)
+ {
+ 	struct safexcel_crypto_priv *priv = ctx->base.priv;
+@@ -122,9 +133,10 @@
+ 	 */
+ 	if (unlikely(req->digest == CONTEXT_CONTROL_DIGEST_XCM)) {
+ 		if (req->xcbcmac)
+-			memcpy(ctx->base.ctxr->data, &ctx->base.ipad, ctx->key_sz);
++			memcpy(ctxr->data, &ctx->base.ipad, ctx->key_sz);
+ 		else
+-			memcpy(ctx->base.ctxr->data, req->state, req->state_sz);
++			safexcel_le32_copy(ctxr->data, req->state,
++					   req->state_sz);
+ 
+ 		if (!req->finish && req->xcbcmac)
+ 			cdesc->control_data.control0 |=
+@@ -159,7 +171,7 @@
+ 	}
+ 
+ 	/* Hash continuation or HMAC, setup (inner) digest from state */
+-	memcpy(ctx->base.ctxr->data, req->state, req->state_sz);
++	safexcel_le32_copy(ctxr->data, req->state, req->state_sz);
+ 
+ 	if (req->finish) {
+ 		/* Compute digest count for hash/HMAC finish operations */
+@@ -195,16 +207,18 @@
+ 					CONTEXT_CONTROL_NO_FINISH_HASH;
+ 			cdesc->control_data.control1 |=
+ 				CONTEXT_CONTROL_DIGEST_CNT;
+-			ctx->base.ctxr->data[req->state_sz >> 2] =
+-				cpu_to_le32(count);
++			/* A number, not bytes: stored in host order */
++			ctxr->data[req->state_sz >> 2] =
++				(__force __le32)lower_32_bits(count);
+ 			req->digest = CONTEXT_CONTROL_DIGEST_PRECOMPUTED;
+ 
+ 			/* Clear zero-length HMAC flag for next operation! */
+ 			req->hmac_zlen = false;
+ 		} else { /* HMAC */
+ 			/* Need outer digest for HMAC finalization */
+-			memcpy(ctx->base.ctxr->data + (req->state_sz >> 2),
+-			       &ctx->base.opad, req->state_sz);
++			safexcel_le32_copy(ctxr->data +
++					   (req->state_sz >> 2),
++					   &ctx->base.opad, req->state_sz);
+ 
+ 			/* Single pass HMAC - no digest count */
+ 			cdesc->control_data.control0 |=
+@@ -268,6 +282,13 @@
+ 		sreq->cache_sz = 0;
+ 	}
+ 
++	if (sreq->ctxr_dma) {
++		dma_unmap_single(priv->dev, sreq->ctxr_dma,
++				 sizeof(struct safexcel_context_record),
++				 DMA_TO_DEVICE);
++		sreq->ctxr_dma = 0;
++	}
++
+ 	if (sreq->finish) {
+ 		if (sreq->hmac &&
+ 		    (sreq->digest != CONTEXT_CONTROL_DIGEST_HMAC)) {
+@@ -317,6 +338,8 @@
+ 	struct safexcel_token *dmmy;
+ 	int i, extra = 0, n_cdesc = 0, ret = 0, cache_len, skip = 0;
+ 	u64 queued, len;
++	struct safexcel_context_record *ctxr = ctx->base.ctxr;
++	dma_addr_t ctxr_dma = ctx->base.ctxr_dma;
+ 
+ 	queued = safexcel_queued_len(req);
+ 	if (queued <= HASH_CACHE_SIZE)
+@@ -390,19 +413,32 @@
+ 		crypto_xor(req->cache, (const u8 *)req->state, AES_BLOCK_SIZE);
+ 	}
+ 
++	if (priv->config.req_hash_ctx) {
++		ctxr = (void *)(req + 1);
++		memset(ctxr, 0, sizeof(*ctxr));
++		ctxr_dma = dma_map_single(priv->dev, ctxr, sizeof(*ctxr),
++					  DMA_TO_DEVICE);
++		if (dma_mapping_error(priv->dev, ctxr_dma))
++			return -EINVAL;
++		req->ctxr_dma = ctxr_dma;
++	}
++
+ 	len = queued;
+ 	/* Add a command descriptor for the cached data, if any */
+ 	if (cache_len) {
+ 		req->cache_dma = dma_map_single(priv->dev, req->cache,
+ 						cache_len, DMA_TO_DEVICE);
+-		if (dma_mapping_error(priv->dev, req->cache_dma))
+-			return -EINVAL;
++		if (dma_mapping_error(priv->dev, req->cache_dma)) {
++			req->cache_dma = 0;
++			ret = -EINVAL;
++			goto unmap_cache;
++		}
+ 
+ 		req->cache_sz = cache_len;
+ 		first_cdesc = safexcel_add_cdesc(priv, ring, 1,
+ 						 (cache_len == len),
+ 						 req->cache_dma, cache_len,
+-						 len, ctx->base.ctxr_dma,
++						 len, ctxr_dma,
+ 						 &dmmy);
+ 		if (IS_ERR(first_cdesc)) {
+ 			ret = PTR_ERR(first_cdesc);
+@@ -442,7 +478,7 @@
+ 		cdesc = safexcel_add_cdesc(priv, ring, !n_cdesc,
+ 					   !(queued - sglen),
+ 					   sg_dma_address(sg) + skip, sglen,
+-					   len, ctx->base.ctxr_dma, &dmmy);
++					   len, ctxr_dma, &dmmy);
+ 		if (IS_ERR(cdesc)) {
+ 			ret = PTR_ERR(cdesc);
+ 			goto unmap_sg;
+@@ -460,7 +496,10 @@
+ 
+ send_command:
+ 	/* Setup the context options */
+-	safexcel_context_control(ctx, req, first_cdesc);
++	safexcel_context_control(ctx, req, ctxr, first_cdesc);
++	if (req->ctxr_dma)
++		dma_sync_single_for_device(priv->dev, req->ctxr_dma,
++					   sizeof(*ctxr), DMA_TO_DEVICE);
+ 
+ 	/* Add the token */
+ 	safexcel_hash_token(first_cdesc, len, req->digest_sz, ctx->cbcmac);
+@@ -508,6 +547,11 @@
+ 		req->cache_dma = 0;
+ 		req->cache_sz = 0;
+ 	}
++	if (req->ctxr_dma) {
++		dma_unmap_single(priv->dev, req->ctxr_dma, sizeof(*ctxr),
++				 DMA_TO_DEVICE);
++		req->ctxr_dma = 0;
++	}
+ 
+ 	return ret;
+ }
+@@ -926,7 +970,8 @@
+ 	ctx->fb_do_setkey = false;
+ 
+ 	crypto_ahash_set_reqsize_dma(__crypto_ahash_cast(tfm),
+-				     sizeof(struct safexcel_ahash_req));
++				     sizeof(struct safexcel_ahash_req) +
++				     sizeof(struct safexcel_context_record));
+ 	return 0;
+ }
+ 
+--- a/drivers/crypto/inside-secure/safexcel_ring.c
++++ b/drivers/crypto/inside-secure/safexcel_ring.c
+@@ -41,6 +41,15 @@
+ 	cdr->shbase_end = cdr->shbase + cdr->shoffset *
+ 					(EIP197_DEFAULT_RING_SIZE - 1);
+ 
++	cdr->commit = cdr->base;
++	cdr->build = NULL;
++	if (priv->flags & SAFEXCEL_HW_AD32) {
++		cdr->build = devm_kcalloc(priv->dev, EIP197_DEFAULT_RING_SIZE,
++					  sizeof(*cdr->build), GFP_KERNEL);
++		if (!cdr->build)
++			return -ENOMEM;
++	}
++
+ 	/*
+ 	 * Populate command descriptors with physical pointers to shadow descs.
+ 	 * Note that we only need to do this once if we don't overwrite them.
+@@ -48,8 +57,13 @@
+ 	cdesc = cdr->base;
+ 	atok = cdr->shbase_dma;
+ 	for (i = 0; i < EIP197_DEFAULT_RING_SIZE; i++) {
+-		cdesc->atok_lo = lower_32_bits(atok);
+-		cdesc->atok_hi = upper_32_bits(atok);
++		if (priv->flags & SAFEXCEL_HW_AD32) {
++			/* word 2 of a descriptor without 64-bit addresses */
++			((u32 *)cdesc)[2] = lower_32_bits(atok);
++		} else {
++			cdesc->atok_lo = lower_32_bits(atok);
++			cdesc->atok_hi = upper_32_bits(atok);
++		}
+ 		cdesc = (void *)cdesc + cdr->offset;
+ 		atok += cdr->shoffset;
+ 	}
+@@ -96,9 +110,57 @@
+ 		ring->shwrite += ring->shoffset;
+ 	}
+ 
++	if (ring->build)
++		return &ring->build[(ptr - ring->base) / ring->offset];
++
+ 	return ptr;
+ }
+ 
++/*
++ * Write the command descriptors built since the last call to a ring without
++ * 64-bit addressing. They have no upper address halves, no reserved word and
++ * a one word context pointer. No-op with 64-bit addressing.
++ */
++void safexcel_ring_commit_cdesc(struct safexcel_desc_ring *cdr)
++{
++	BUILD_BUG_ON(EIP197_CD64_FETCH_SIZE != 16);
++	BUILD_BUG_ON(offsetof(struct safexcel_command_desc, data_lo) !=
++		     2 * sizeof(u32));
++	BUILD_BUG_ON(offsetof(struct safexcel_command_desc, control_data) !=
++		     6 * sizeof(u32));
++	BUILD_BUG_ON(offsetof(struct safexcel_command_desc,
++			      control_data.application_id) / sizeof(u32) != 7);
++	BUILD_BUG_ON(offsetof(struct safexcel_command_desc,
++			      control_data.context_lo) != 8 * sizeof(u32));
++	BUILD_BUG_ON(offsetof(struct safexcel_command_desc,
++			      control_data.control0) != 10 * sizeof(u32));
++
++	if (!cdr->build)
++		return;
++
++	while (cdr->commit != cdr->write) {
++		unsigned int idx = (cdr->commit - cdr->base) / cdr->offset;
++		const u32 *from = (const void *)&cdr->build[idx];
++		u32 *to = cdr->commit;
++		int i;
++
++		to[0] = from[0];	/* control */
++		to[1] = from[2];	/* data address */
++		/* to[2]: extra token pointer, set when the ring was made */
++		to[3] = from[6];	/* token header */
++		to[4] = from[7];	/* application id */
++		to[5] = from[8];	/* context pointer */
++		/* control0, control1 and the token words */
++		for (i = 6; i < EIP197_CD32_FETCH_SIZE; i++)
++			to[i] = from[i + 4];
++
++		if (cdr->commit == cdr->base_end)
++			cdr->commit = cdr->base;
++		else
++			cdr->commit += cdr->offset;
++	}
++}
++
+ static void *safexcel_ring_next_rwptr(struct safexcel_crypto_priv *priv,
+ 				     struct safexcel_desc_ring *ring,
+ 				     struct result_data_desc **rtoken)
+@@ -209,9 +271,14 @@
+ 		 */
+ 		cdesc->control_data.packet_length = full_data_len ?: 1;
+ 		cdesc->control_data.options = EIP197_OPTION_MAGIC_VALUE |
+-					      EIP197_OPTION_64BIT_CTX |
+-					      EIP197_OPTION_CTX_CTRL_IN_CMD |
+-					      EIP197_OPTION_RC_AUTO;
++					      EIP197_OPTION_CTX_CTRL_IN_CMD;
++		/*
++		 * Never let the GRX350 reuse a context it has loaded: it went on
++		 * with the old keys and hash states after the record had changed.
++		 */
++		if (!(priv->flags & SAFEXCEL_HW_AD32))
++			cdesc->control_data.options |= EIP197_OPTION_64BIT_CTX |
++						       EIP197_OPTION_RC_AUTO;
+ 		cdesc->control_data.type = EIP197_TYPE_BCLA;
+ 		cdesc->control_data.context_lo = lower_32_bits(context) |
+ 						 EIP197_CONTEXT_SMALL;
+@@ -240,10 +307,20 @@
+ 	rdesc->buffer_overflow = 1;     /* assume error */
+ 	rdesc->last_seg = last;
+ 	rdesc->first_seg = first;
+-	rdesc->result_size = EIP197_RD64_RESULT_SIZE;
+-	rdesc->rsvd1 = 0;
+-	rdesc->data_lo = lower_32_bits(data);
+-	rdesc->data_hi = upper_32_bits(data);
++	if (priv->flags & SAFEXCEL_HW_AD32) {
++		/*
++		 * Without 64-bit addresses the data address is word 1 and the
++		 * result token starts at word 2, where data_lo would be. As the
++		 * vendor driver, expect no result words.
++		 */
++		rdesc->result_size = 0;
++		rdesc->rsvd1 = lower_32_bits(data);
++	} else {
++		rdesc->result_size = EIP197_RD64_RESULT_SIZE;
++		rdesc->rsvd1 = 0;
++		rdesc->data_lo = lower_32_bits(data);
++		rdesc->data_hi = upper_32_bits(data);
++	}
+ 
+ 	/* Clear length in result token */
+ 	rtoken->packet_length = 0;

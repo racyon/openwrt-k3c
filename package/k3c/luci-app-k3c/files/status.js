@@ -32,7 +32,7 @@ function action(what, ask) {
 			else if (what == 'dcskip')
 				ui.addNotification(null, E('p', {}, '재부팅합니다. 2~3분 뒤 다시 접속해 펌웨어를 올리세요.'));
 			else if (what == 'confirm')
-				ui.addNotification(null, E('p', {}, '확정했습니다. 다음 부팅도 이 펌웨어입니다. DirectConnect는 다음 부팅부터 올라갈 수 있습니다.'));
+				ui.addNotification(null, E('p', {}, '확정했습니다. 다음 부팅도 이 펌웨어입니다. DirectConnect와 암호 엔진은 다음 부팅부터 올라갈 수 있습니다.'));
 			else
 				ui.addNotification(null, E('p', {}, '했습니다.'));
 		});
@@ -67,6 +67,24 @@ function dcText(dc) {
 		return 'Wi-Fi 드라이버가 올라와 있지 않음';
 	return '일반 드라이버' + (dc.why ? ': ' + whyText(dc.why) : '');
 }
+
+function cryptoText(st) {
+	if (st.crypto_engine)
+		return '사용 중 (IPsec, OpenVPN DCO 가속)';
+	var why = st.crypto_why || '';
+	if (why == 'turned off')
+		why = '설정에서 꺼 둠';
+	else if (/^the boot is not confirmed/.test(why))
+		why = '부팅 확정 전이라 끔. 확정한 뒤 재부팅하면 올라갑니다 (' + why + ')';
+	return '사용 안 함 (소프트웨어 암호)' + (why ? ': ' + why : '');
+}
+
+var endText = {
+	'kernel panic': '커널 패닉',
+	'watchdog': 'watchdog 재부팅',
+	'DirectConnect gave up': 'DirectConnect가 고장을 감지해 재부팅',
+	'it ended without a reboot': '정상 재부팅 없이 끝남 (멈춤 뒤 watchdog 등)'
+};
 
 var dcState = { off: '꺼짐', wait: '올리는 중', up: '동작 중', failed: '실패', lost: '멈춤' };
 
@@ -133,7 +151,14 @@ function renderStatus(st) {
 	rows.push(row('NAT 오프로드',
 		!o.sw ? '꺼짐' : (o.hw && o.flowtable_hw ? '하드웨어' : '소프트웨어')));
 	rows.push(row('LAN 수신 우회(relay) / 올리기 오프로드', (o.lan_relay || '-') + ' / ' + (o.upload || '-')));
-	rows.push(row('암호 엔진(EIP97)', st.crypto_engine ? '모듈 올라옴' : '사용 안 함 (소프트웨어 암호)'));
+	rows.push(row('암호 엔진(EIP97)', cryptoText(st)));
+	if (st.crypto_fails)
+		rows.push(row('암호 엔진 적재 실패 횟수', String(st.crypto_fails) + ' (2이면 자동으로 꺼 둠)'));
+	if (st.prev_boot)
+		rows.push(row('지난번 종료', '비정상: ' + (endText[st.prev_boot] || st.prev_boot) +
+			' (기록 /etc/k3c-log/crash-1.log.gz)'));
+	else if (st.crash_logs)
+		rows.push(row('비정상 종료 기록', st.crash_logs + '개 (/etc/k3c-log/)'));
 
 	if (st.dc.timer)
 		rows.push(row('DirectConnect 시험 타이머',
@@ -171,6 +196,9 @@ function renderStatus(st) {
 	if (st.dc.fails)
 		buttons.push(E('button', { 'class': 'btn cbi-button-neutral', 'click': ui.createHandlerFn(this, action('dcretry')) },
 			'DirectConnect 실패 기록 지우기'));
+	if (st.crypto_fails)
+		buttons.push(E('button', { 'class': 'btn cbi-button-neutral', 'click': ui.createHandlerFn(this, action('cryptoretry')) },
+			'암호 엔진 실패 기록 지우기'));
 	if (buttons.length)
 		out.push(E('div', { 'class': 'cbi-section' }, buttons));
 	return out;
@@ -197,6 +225,13 @@ return view.extend({
 		o = s.option(form.Flag, 'directconnect', 'DirectConnect 켜기',
 			'바꾼 뒤에는 재부팅해야 적용됩니다. 켜져 있는 동안에는 펌웨어 업그레이드가 거부됩니다. ' +
 			'문제가 생기면 일반 드라이버로 자동 재부팅합니다.');
+		o.default = '1';
+		o.rmempty = false;
+
+		s = m1.section(form.NamedSection, 'global', 'global', '암호 엔진 (EIP97)');
+		o = s.option(form.Flag, 'crypto_engine', '암호 엔진 사용',
+			'IPsec과 OpenVPN(DCO)의 암호화를 하드웨어가 합니다. WireGuard는 해당 없습니다. ' +
+			'바꾼 뒤에는 재부팅해야 적용됩니다.');
 		o.default = '1';
 		o.rmempty = false;
 

@@ -1,0 +1,65 @@
+#!/bin/sh /etc/rc.common
+# Phicomm K3C: keeps the kernel log of earlier boots, which the record in RAM
+# (pstore) loses at the next boot, in /etc/k3c-log/:
+#   boot-1..3.log.gz    the console of the last three boots
+#   crash-1..3.log.gz   the console of the last three boots that did not end
+#                       with an ordinary reboot
+#   shutdown.log.gz     the system log at the last ordinary shutdown
+# A power cut loses the record in RAM. If the box stops answering while the
+# kernel still lives, a short press of the reset button reboots it and the log
+# is kept.
+
+START=12
+STOP=01
+
+DIR=${DIR:-/etc/k3c-log}
+SYS=${SYS:-/sys}
+PROC=${PROC:-/proc}
+PREV=${PREV:-$SYS/fs/pstore/console-ramoops-0}
+# for the status page: why the boot before ended, if not by a reboot
+LAST=${LAST:-/var/run/k3c-blackbox.last}
+
+rotate() {
+	[ ! -e $DIR/$1-2.log.gz ] || mv -f $DIR/$1-2.log.gz $DIR/$1-3.log.gz
+	[ ! -e $DIR/$1-1.log.gz ] || mv -f $DIR/$1-1.log.gz $DIR/$1-2.log.gz
+}
+
+# prints nothing for an ordinary end
+why_ended() {
+	grep -q 'Kernel panic' $PREV && { echo "kernel panic"; return; }
+	grep -q 'wav500-dc: GIVEN UP' $PREV && { echo "DirectConnect gave up"; return; }
+	grep -q 'countdown expired on VP' $PREV && { echo "watchdog"; return; }
+	grep -q 'reboot: Restarting system' $PREV || echo "it ended without a reboot"
+}
+
+boot() {
+	local why
+
+	. /lib/functions/system.sh
+	[ "$(board_name)" = "phicomm,k3c-a1" ] || return 0
+	# not on a system running from RAM
+	grep -q ' /rom squashfs ' $PROC/mounts || return 0
+	[ -e $PREV ] || mount -t pstore pstore $SYS/fs/pstore 2>/dev/null
+	[ -s $PREV ] || return 0
+	mkdir -p $DIR
+	chmod 700 $DIR
+	rotate boot
+	gzip -c $PREV > $DIR/boot-1.log.gz
+	why=$(why_ended)
+	if [ -n "$why" ]; then
+		rotate crash
+		cp $DIR/boot-1.log.gz $DIR/crash-1.log.gz
+		echo "$why" > $LAST
+		logger -t k3c-blackbox "the boot before: $why (log in $DIR/crash-1.log.gz)"
+	fi
+	sync
+}
+
+stop() {
+	# DirectConnect gave up: memory is in doubt, nothing is written
+	[ ! -e /tmp/wav500-dc-failed ] || return 0
+	mkdir -p $DIR
+	chmod 700 $DIR
+	logread 2>/dev/null | gzip > $DIR/shutdown.log.gz
+	sync
+}

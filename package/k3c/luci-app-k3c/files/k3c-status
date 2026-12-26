@@ -96,5 +96,13 @@ json_close_object
 # a speed limiter (SQM) turned on: it only sees what goes through the processor
 json_add_boolean sqm "$(uci -q show sqm | grep -q "\.enabled='1'" && echo 1 || echo 0)"
 
-json_add_boolean crypto_engine "$([ -d $SYS/module/crypto_safexcel ] && echo 1 || echo 0)"
+# the engine is in use when its algorithms are registered
+json_add_boolean crypto_engine "$(grep -q 'safexcel-gcm-aes' $PROC/crypto 2>/dev/null && echo 1 || echo 0)"
+json_add_string crypto_why "$(first ${CRUN:-/var/run/k3c-crypto}/why)"
+fails=$(first $ETC/k3c-crypto.fails)
+json_add_int crypto_fails "${fails:-0}"
+
+# how the boot before ended, and the logs kept of bad ends
+json_add_string prev_boot "$(first ${LAST:-/var/run/k3c-blackbox.last})"
+json_add_int crash_logs "$(ls $ETC/k3c-log/crash-*.log.gz 2>/dev/null | wc -l)"
 json_dump

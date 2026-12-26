@@ -67,3 +67,29 @@ define KernelPackage/dsa-lantiq-gswip-xrx500/description
 endef
 
 $(eval $(call KernelPackage,dsa-lantiq-gswip-xrx500))
+
+define KernelPackage/crypto-hw-eip97-grx350
+  SUBMENU:=$(CRYPTO_MENU)
+  TITLE:=Inside Secure EIP-97 crypto engine of the GRX350
+  KCONFIG:= \
+	CONFIG_CRYPTO_HW=y \
+	CONFIG_CRYPTO_DEV_SAFEXCEL
+  FILES:=$(LINUX_DIR)/drivers/crypto/inside-secure/crypto_safexcel.ko
+  DEPENDS:=@TARGET_intel_mips +kmod-crypto-authenc +kmod-crypto-cbc \
+	+kmod-crypto-des +kmod-crypto-md5 +kmod-crypto-hmac +kmod-crypto-sha1 \
+	+kmod-crypto-sha256 +kmod-crypto-sha512 +kmod-crypto-sha3 \
+	+kmod-crypto-chacha20poly1305
+  #
+  # No AUTOLOAD on purpose: /etc/init.d/k3c-crypto loads it, with an off
+  # switch and a guard against a load that takes the box down.
+  #
+  $(call AddDepends/crypto)
+endef
+
+define KernelPackage/crypto-hw-eip97-grx350/description
+  The mainline safexcel driver, patched for this big-endian engine without
+  64-bit addressing. Accelerates AES (CBC, CTR, GCM, authenc) for IPsec
+  and OpenVPN DCO.
+endef
+
+$(eval $(call KernelPackage,crypto-hw-eip97-grx350))

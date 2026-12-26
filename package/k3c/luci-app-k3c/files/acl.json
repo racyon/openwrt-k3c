@@ -16,6 +16,7 @@
 				"/usr/libexec/k3c-action timerstop": [ "exec" ],
 				"/usr/libexec/k3c-action dcskip": [ "exec" ],
 				"/usr/libexec/k3c-action dcretry": [ "exec" ],
+				"/usr/libexec/k3c-action cryptoretry": [ "exec" ],
 				"/usr/libexec/k3c-action wifiguard": [ "exec" ]
 			},
 			"ubus": {

@@ -1,0 +1,33 @@
+From: K3C port
+Subject: [PATCH] MIPS: dts: intel-mips: k3c: describe the EIP-97 crypto engine
+
+Address and ring interrupts as found on the K3C (the engine identified
+itself and passed the self-tests with these).
+
+---
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
+@@ -141,6 +141,23 @@
+ 		};
+ 	};
+ 
++	/*
++	 * Inside Secure EIP-97: IPsec, OpenVPN DCO. The driver is not loaded
++	 * automatically: /etc/init.d/k3c-crypto does it, with a boot guard.
++	 * No clock is named: its gate (CGU GSR1 bit 20) is on since boot, and
++	 * with a clock the driver would gate it off on a failed probe, through
++	 * a disable path that has never run on this SoC.
++	 */
++	crypto@1e100000 {
++		compatible = "inside-secure,safexcel-eip97ies";
++		reg = <0x1e100000 0x100000>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 90 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 91 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "ring0", "ring1";
++		dma-noncoherent;
++	};
++
+ 	usb0_vbus: regulator-usb0-vbus {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "usb0_vbus";

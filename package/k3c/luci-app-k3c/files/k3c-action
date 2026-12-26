@@ -53,13 +53,18 @@ dcretry)
 	rm -f /etc/wav500.dcfails /etc/wav500.dcpend
 	sync
 	;;
+cryptoretry)
+	# forget the failed loads of the crypto engine; from the next boot on
+	rm -f /etc/k3c-crypto.fails /etc/k3c-crypto.pend
+	sync
+	;;
 wifiguard)
 	rm -f /etc/wav500.tries
 	sync
 	/etc/init.d/k3c-wifi start
 	;;
 *)
-	echo "usage: $0 confirm|timerstop|dcskip|dcretry|wifiguard" >&2
+	echo "usage: $0 confirm|timerstop|dcskip|dcretry|cryptoretry|wifiguard" >&2
 	exit 1
 	;;
 esac

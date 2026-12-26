@@ -1,0 +1,131 @@
+#!/bin/sh /etc/rc.common
+# Phicomm K3C: loads the driver of the SoC's EIP-97 crypto engine (IPsec and
+# OpenVPN DCO then use it). The module is not autoloaded, so that it can be
+# left out: "option crypto_engine '0'" in /etc/config/k3c (then reboot), an
+# image not confirmed yet (update_chk), or a load that did not hold before.
+# Before the network (START=20), so that tunnels find the engine.
+
+USE_PROCD=1
+START=19
+STOP=90
+
+ROM=${ROM:-/rom}
+ETC=${ETC:-/etc}
+RUN=${RUN:-/var/run/k3c-crypto}
+SYS=${SYS:-/sys}
+PROC=${PROC:-/proc}
+KMSG=${KMSG:-/dev/kmsg}
+KO=${KO:-/lib/modules/$(uname -r)/crypto_safexcel.ko}
+PEND=$ETC/k3c-crypto.pend	# a load that has not proven itself yet
+FAILS=$ETC/k3c-crypto.fails	# loads that did not hold, in a row
+MAXFAILS=2
+PROOF=120
+WAIT=15
+# the console of the boot before (kept in RAM over a reboot, not over a power cut)
+PREV=${PREV:-$SYS/fs/pstore/console-ramoops-0}
+# A test of the guard, one shot: "echo panic > /etc/k3c-crypto.test", reboot.
+TEST=$ETC/k3c-crypto.test
+
+log() { logger -t k3c-crypto "$*"; }
+
+no() {
+	echo "$*" > $RUN/why
+	log "engine not in use: $*"
+}
+
+engine_up() { grep -q 'safexcel-gcm-aes' $PROC/crypto; }
+
+# did the boot before panic with the driver in its trace
+crashed_in_driver() {
+	[ -e $PREV ] || mount -t pstore pstore $SYS/fs/pstore 2>/dev/null
+	grep -q 'Kernel panic' $PREV 2>/dev/null &&
+		grep -q '+0x[0-9a-fx/]* \[crypto_safexcel\]' $PREV
+}
+
+start_service() {
+	local chk on fails i ko test
+
+	. /lib/functions/system.sh
+	[ "$(board_name)" = "phicomm,k3c-a1" ] || return 0
+	[ ! -d $SYS/module/crypto_safexcel ] || return 0
+	mkdir -p $RUN
+	rm -f $RUN/why $RUN/insmod
+
+	# the test switch is cleared at once, whatever happens next
+	test=
+	if [ -e $TEST ]; then
+		test=$(head -n 1 $TEST 2>/dev/null)
+		rm -f $TEST
+		sync
+		[ ! -e $TEST ] || test=
+	fi
+
+	config_load k3c
+	config_get_bool on global crypto_engine 1
+	[ $on = 1 ] || { no "turned off"; return 0; }
+	# until the image is confirmed the next boot is the vendor firmware: a
+	# crash here would end the trial of the whole image
+	chk=$(fw_printenv -n update_chk 2>/dev/null)
+	[ "$chk" = 0 ] || { no "the boot is not confirmed (update_chk=${chk:-unreadable})"; return 0; }
+
+	fails=$(cat $FAILS 2>/dev/null)
+	fails=${fails:-0}
+	if crashed_in_driver; then
+		echo $MAXFAILS > $FAILS
+		rm -f $PEND
+		sync
+		no "the boot before crashed inside its driver"
+		return 0
+	fi
+	if [ -e $PEND ]; then
+		echo $((fails + 1)) > $FAILS
+		rm -f $PEND
+		sync
+		no "the load before did not hold for $PROOF s"
+		return 0
+	fi
+	[ $fails -lt $MAXFAILS ] || { no "off after $fails failed loads"; return 0; }
+
+	ko=$KO
+	[ ! -f $ROM$KO ] || ko=$ROM$KO
+	[ -f $ko ] || { no "its driver is not there"; return 0; }
+
+	echo 1 > $PEND
+	sync
+	[ -e $PEND ] || { no "the flash cannot be written"; return 0; }
+	echo "<4>k3c-crypto: loading the engine driver" > $KMSG
+	[ "$test" != panic ] || echo c > $PROC/sysrq-trigger
+	# what it needs; loaded at boot already, but insmod does not load them
+	for i in authenc cbc hmac sha1 sha256 sha512 md5 des_generic; do
+		modprobe $i >/dev/null 2>&1
+	done
+
+	# in the background: a load that never returns must not hold the boot
+	( insmod $ko max_rings=1; echo $? > $RUN/insmod ) > $RUN/insmod.log 2>&1 &
+	i=0
+	while [ ! -e $RUN/insmod ] && [ $i -lt $WAIT ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	# the mark stays: the next boot leaves the engine out
+	[ -e $RUN/insmod ] || { no "its driver is still loading after $WAIT s"; return 0; }
+	[ ! -s $RUN/insmod.log ] || log "insmod: $(head -n 3 $RUN/insmod.log)"
+	if ! engine_up; then
+		rm -f $PEND
+		sync
+		no "the driver did not start the engine (see dmesg)"
+		return 0
+	fi
+	log "EIP-97 engine in use"
+
+	procd_open_instance proof
+	procd_set_param command /bin/sh -c "sleep $PROOF; rm -f $PEND $FAILS; sync"
+	procd_close_instance
+}
+
+# a clean stop or shutdown is not a failed load
+stop_service() {
+	# DirectConnect gave up: memory is in doubt, nothing is written
+	[ ! -e /tmp/wav500-dc-failed ] || return 0
+	[ ! -e $PEND ] || { rm -f $PEND; sync; }
+}

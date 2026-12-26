@@ -27,7 +27,8 @@ define Device/phicomm_k3c-a1
 	strongswan-mod-curve25519 strongswan-mod-attr strongswan-mod-md5 \
 	strongswan-mod-md4 strongswan-mod-eap-identity \
 	strongswan-mod-eap-mschapv2 \
-	kmod-crypto-gcm kmod-crypto-sha256 kmod-crypto-sha512 kmod-crypto-seqiv
+	kmod-crypto-gcm kmod-crypto-sha256 kmod-crypto-sha512 kmod-crypto-seqiv \
+	kmod-crypto-hw-eip97-grx350
   SUPPORTED_DEVICES := phicomm,k3c-a1
 
   FILESYSTEMS := squashfs ubifs
