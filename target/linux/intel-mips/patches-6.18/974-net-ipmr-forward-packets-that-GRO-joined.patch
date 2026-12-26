@@ -1,0 +1,27 @@
+From: racy <racyon@gmail.com>
+Date: Sat, 26 Dec 2026 15:00:00 +0900
+Subject: [PATCH] net: ipmr: forward packets that GRO joined
+
+The size check of a routed multicast packet took a GRO packet for one that is
+too large and dropped it: a 20 Mbit/s IPTV stream lost nearly everything on a
+receive path that joins UDP packets. Check the size of the segments, as
+ip_forward() does.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/net/ipv4/ipmr.c	2026-12-26 05:49:07.535556808 +0000
++++ b/net/ipv4/ipmr.c	2026-12-26 05:49:41.048573980 +0000
+@@ -1946,7 +1946,12 @@
+ 			return -1;
+ 	}
+ 
+-	if (skb->len+encap > dst4_mtu(&rt->dst) && (ntohs(iph->frag_off) & IP_DF)) {
++	/* Packets that GRO joined are taken apart again on output: what counts
++	 * is the size of each of them.
++	 */
++	if (skb->len+encap > dst4_mtu(&rt->dst) && (ntohs(iph->frag_off) & IP_DF) &&
++	    !(skb_is_gso(skb) &&
++	      skb_gso_validate_network_len(skb, dst4_mtu(&rt->dst) - encap))) {
+ 		/* Do not fragment multicasts. Alas, IPv4 does not
+ 		 * allow to send ICMP, so that packets will disappear
+ 		 * to blackhole.

@@ -12,6 +12,39 @@
 	uci -q commit system
 }
 
+# lan4 has no jack and is gone since the device tree disables it: take it out
+# of the bridge of an older configuration.
+drop_lan4() {
+	local ports
+
+	config_get ports "$1" ports
+	case " $ports " in
+	*" lan4 "*) uci -q del_list "network.$1.ports=lan4" ;;
+	esac
+}
+config_load network
+config_foreach drop_lan4 device
+[ -z "$(uci -q changes network)" ] || uci -q commit network
+
+# IPTV: relay streams from the WAN, and only to those who asked for them. Once
+# only, so that turning it off lasts.
+snoop() {
+	local name
+
+	config_get name "$1" name
+	[ "$name" = br-lan ] || return
+	[ -n "$(uci -q get "network.$1.igmp_snooping")" ] ||
+		uci -q set "network.$1.igmp_snooping=1"
+}
+if [ -x /etc/init.d/igmpproxy ] && [ "$(uci -q get k3c.global.iptv_set)" != 1 ]; then
+	config_foreach snoop device
+	uci -q commit network
+	/etc/init.d/igmpproxy enable
+	uci -q get k3c.global >/dev/null || uci -q set k3c.global=global
+	uci -q set k3c.global.iptv_set=1
+	uci -q commit k3c
+fi
+
 # The lamps of the jacks, for a configuration of before board.d/01_leds had
 # them. Once only: a lamp the user removes later stays removed.
 led() {
