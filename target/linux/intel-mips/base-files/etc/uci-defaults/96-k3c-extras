@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Phicomm K3C A1: defaults of added packages. Settings made by the user stay.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+
+[ -n "$(uci -q get system.@system[0].zram_size_mb)" ] || {
+	uci -q set system.@system[0].zram_size_mb=64
+	uci -q commit system
+}
+
+# The lamps of the jacks, for a configuration of before board.d/01_leds had
+# them. Once only: a lamp the user removes later stays removed.
+led() {
+	uci -q batch <<-EOF
+		set system.led_$1=led
+		set system.led_$1.name='$2'
+		set system.led_$1.sysfs='$3'
+		set system.led_$1.trigger='netdev'
+		set system.led_$1.mode='link tx rx'
+		set system.led_$1.dev='$4'
+	EOF
+}
+if [ -z "$(uci -q get system.led_lan1)" ] && [ ! -e /etc/k3c-leds ]; then
+	led wanport 'WAN port' green:wan wan
+	led lan1 LAN1 green:lan1 lan1
+	led lan2 LAN2 green:lan2 lan2
+	led lan3 LAN3 green:lan3 lan3
+	uci -q commit system
+fi
+touch /etc/k3c-leds
+
+# The package comes with "reboot when 8.8.8.8 does not answer for 6 hours",
+# turned on: a failure at the provider would restart a healthy router.
+if [ "$(uci -q get watchcat.@watchcat[0].mode)" = ping_reboot ] &&
+   [ "$(uci -q get watchcat.@watchcat[0].pinghosts)" = 8.8.8.8 ] &&
+   [ "$(uci -q get watchcat.@watchcat[0].period)" = 6h ]; then
+	uci -q delete watchcat.@watchcat[0]
+	uci -q commit watchcat
+fi
+
+exit 0

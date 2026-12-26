@@ -28,7 +28,11 @@ define Device/phicomm_k3c-a1
 	strongswan-mod-md4 strongswan-mod-eap-identity \
 	strongswan-mod-eap-mschapv2 \
 	kmod-crypto-gcm kmod-crypto-sha256 kmod-crypto-sha512 kmod-crypto-seqiv \
-	kmod-crypto-hw-eip97-grx350
+	kmod-crypto-hw-eip97-grx350 \
+	ddns-scripts ddns-scripts-services luci-app-ddns \
+	nlbwmon luci-app-nlbwmon etherwake luci-app-wol \
+	watchcat luci-app-watchcat zram-swap \
+	openssh-sftp-server vim htop iperf3
   SUPPORTED_DEVICES := phicomm,k3c-a1
 
   FILESYSTEMS := squashfs ubifs
