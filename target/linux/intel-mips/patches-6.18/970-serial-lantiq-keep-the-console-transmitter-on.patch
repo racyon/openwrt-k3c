@@ -1,0 +1,35 @@
+From: racy <racyon@gmail.com>
+Date: Sat, 26 Dec 2026 14:10:00 +0900
+Subject: [PATCH] serial: lantiq: keep the transmitter of a console port on
+
+lqasc_shutdown() turns the whole port off, also when it is the kernel
+console. The next message then fills the transmit FIFO, which no longer
+drains, and lqasc_console_putchar() spins with interrupts off until the
+watchdog resets the board. procd kills the console shell at the start of a
+shutdown, so every reboot ended that way.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/drivers/tty/serial/lantiq.c
++++ b/drivers/tty/serial/lantiq.c
+@@ -374,11 +374,17 @@
+ 	ltq_port->soc->free_irq(port);
+ 
+ 	spin_lock_irqsave(&ltq_port->lock, flags);
+-	__raw_writel(0, port->membase + LTQ_ASC_CON);
+ 	asc_update_bits(ASCRXFCON_RXFEN, ASCRXFCON_RXFFLU,
+ 		port->membase + LTQ_ASC_RXFCON);
+-	asc_update_bits(ASCTXFCON_TXFEN, ASCTXFCON_TXFFLU,
+-		port->membase + LTQ_ASC_TXFCON);
++	/* The kernel keeps writing to its console after the last user is gone.
++	 * With the transmitter off the FIFO never drains, and the console write
++	 * waits for room in it for ever, with interrupts off.
++	 */
++	if (!uart_console(port)) {
++		__raw_writel(0, port->membase + LTQ_ASC_CON);
++		asc_update_bits(ASCTXFCON_TXFEN, ASCTXFCON_TXFFLU,
++			port->membase + LTQ_ASC_TXFCON);
++	}
+ 	spin_unlock_irqrestore(&ltq_port->lock, flags);
+ 	if (!IS_ERR(ltq_port->clk))
+ 		clk_disable_unprepare(ltq_port->clk);
