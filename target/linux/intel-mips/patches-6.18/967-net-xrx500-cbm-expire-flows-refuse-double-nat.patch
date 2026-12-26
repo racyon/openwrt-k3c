@@ -1,0 +1,54 @@
+From: k3c
+Subject: [PATCH] net: lantiq: xrx500-cbm: let ended flows expire, refuse double NAT
+
+The hit flag of a routing session is sticky, so a flow that was hit once was
+reported as in use for ever and kept its row. Go by the packet count.
+
+A session rewrites the source or the destination. A flow that needs both
+(NAT loopback) lost its source rewrite; leave it to the software path.
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c	2026-12-26 02:04:24.793030412 +0000
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c	2026-12-26 02:04:24.793030412 +0000
+@@ -3048,6 +3048,12 @@
+ 	ether_addr_copy(flow.dmac, eth.h_dest);
+ 	ether_addr_copy(flow.smac, eth.h_source);
+ 
++	/* A session rewrites one side only. NAT loopback needs both: leave it to
++	 * the processor rather than send it out half translated.
++	 */
++	if ((dnat_ip || dnat_pt) && (snat_ip || snat_pt))
++		return -EOPNOTSUPP;
++
+ 	if (dnat_ip || dnat_pt) {
+ 		flow.upstream = false;
+ 		flow.nat_addr = dnat_ip ? new_daddr : flow.daddr;
+@@ -3124,7 +3130,6 @@
+ {
+ 	struct xrx500_cbm_flow *entry;
+ 	u64 packets = 0, delta;
+-	bool hit = false;
+ 	int err;
+ 
+ 	entry = xrx500_cbm_flow_find(f->cookie);
+@@ -3134,7 +3139,7 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	err = xrx500_cbm_rt_ops->session_stats(xrx500_cbm_rt_ctx, entry->handle,
+-					       &packets, &hit);
++					       &packets, NULL);
+ 	if (err)
+ 		return err;
+ 
+@@ -3146,8 +3151,11 @@
+ 	delta = (u32)(packets - entry->last_packets);
+ 	entry->last_packets = packets;
+ 
++	/* Not the hit flag: it stays set until it is cleared by hand, and a flow
++	 * that ended would never time out.
++	 */
+ 	flow_stats_update(&f->stats, 0, delta, 0,
+-			  (delta || hit) ? jiffies : f->stats.lastused,
++			  delta ? jiffies : f->stats.lastused,
+ 			  FLOW_ACTION_HW_STATS_IMMEDIATE);
+ 
+ 	return 0;

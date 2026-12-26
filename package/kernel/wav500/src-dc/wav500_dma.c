@@ -441,26 +441,24 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
  */
 static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 {
-	int i;
+	int idx = sid < WAV500_MAX_SID ? READ_ONCE(priv->sta_by_sid[sid]) : -1;
+	struct wav500_sta_entry *s;
+	unsigned long now = jiffies;
 
-	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (smp_load_acquire(&priv->stas[i].used) &&
-		    priv->stas[i].sid == sid) {
-			struct wav500_sta_entry *s = &priv->stas[i];
-			unsigned long now = jiffies;
+	if (idx < 0 || idx >= WAV500_MAX_STAS)
+		return;
+	s = &priv->stas[idx];
+	if (!smp_load_acquire(&s->used) || READ_ONCE(s->sid) != sid)
+		return;
 
-			WRITE_ONCE(s->last_tx, now);
-			if (!READ_ONCE(s->tx_no_rx_since))
-				WRITE_ONCE(s->tx_no_rx_since, now);
-			WRITE_ONCE(s->tx_pkts_since_rx,
-				   READ_ONCE(s->tx_pkts_since_rx) + 1);
-			u64_stats_update_begin(&s->tx_syncp);
-			s->tx_packets++;
-			u64_stats_add(&s->tx_bytes, len);
-			u64_stats_update_end(&s->tx_syncp);
-			return;
-		}
-	}
+	WRITE_ONCE(s->last_tx, now);
+	if (!READ_ONCE(s->tx_no_rx_since))
+		WRITE_ONCE(s->tx_no_rx_since, now);
+	WRITE_ONCE(s->tx_pkts_since_rx, READ_ONCE(s->tx_pkts_since_rx) + 1);
+	u64_stats_update_begin(&s->tx_syncp);
+	s->tx_packets++;
+	u64_stats_add(&s->tx_bytes, len);
+	u64_stats_update_end(&s->tx_syncp);
 }
 
 int wav500_sta_touch_rx(struct wav500_priv *priv,
@@ -953,7 +951,9 @@ int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 	 * wav500_sta_register() and synchronize_net() in wav500_sta_unregister().
 	 */
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (!smp_load_acquire(&priv->stas[i].used))
+		/* the barrier only for entries in use */
+		if (!READ_ONCE(priv->stas[i].used) ||
+		    !smp_load_acquire(&priv->stas[i].used))
 			continue;
 		if (READ_ONCE(priv->stas[i].vap_id) == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
@@ -1900,10 +1900,15 @@ bss:
 	return tx_gh || rx_gh || brx_gh || btx_gh;
 }
 
+static bool poll_by_status;
+module_param(poll_by_status, bool, 0644);
+MODULE_PARM_DESC(poll_by_status,
+		 "Read the interrupt status first and leave the management rings alone while it shows nothing for them (N)");
+
 int wav500_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct wav500_priv *priv = container_of(napi, struct wav500_priv, napi);
-	u32 bss_rx_work, bss_tx_work, tx_work;
+	u32 bss_rx_work = 0, bss_tx_work = 0, tx_work;
 	bool give_up = false;
 	int rx_work = 0;
 	u32 total_work;
@@ -1913,10 +1918,16 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 		return 0;
 	}
 
-	spin_lock_bh(&priv->dp_lock);
-	bss_rx_work = wav500_drain_bss_rx(priv);
-	bss_tx_work = wav500_drain_bss_tx(priv);
-	spin_unlock_bh(&priv->dp_lock);
+	/* one read of the card in place of two; bits 2 and 3: management rings.
+	 * What comes in after it is seen by the recheck below.
+	 */
+	if (!READ_ONCE(poll_by_status) ||
+	    (wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0c)) {
+		spin_lock_bh(&priv->dp_lock);
+		bss_rx_work = wav500_drain_bss_rx(priv);
+		bss_tx_work = wav500_drain_bss_tx(priv);
+		spin_unlock_bh(&priv->dp_lock);
+	}
 
 	if (priv->dc) {
 		tx_work = wav500_dc_tx_done(priv);

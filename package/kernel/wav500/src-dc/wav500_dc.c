@@ -341,6 +341,11 @@ module_param_cb(dc_tx_announce, &dc_ann_param_ops, NULL, 0644);
 MODULE_PARM_DESC(dc_tx_announce,
 		 "DC: who writes the card's TX in count, taken over at the next arming: timer (default), hw (UMT MSG1; dc_msg0_umt=1 and a passed \"tx shadow\"), doorbell (CPU at enqueue)");
 
+static bool dc_idle_slow;
+module_param(dc_idle_slow, bool, 0644);
+MODULE_PARM_DESC(dc_idle_slow,
+		 "Run the DC timers less often while no frame has moved for 0.2 s (N)");
+
 /* stock: 40 us on a hardware thread of its own */
 static uint dc_tx_timer_us = 300;
 module_param(dc_tx_timer_us, uint, 0644);
@@ -550,6 +555,10 @@ struct wav500_dc {
 	ktime_t pae_ann_at;	/* the last write to TX in */
 	/* stage 2: a run of the timer, under tx_lock */
 	struct hrtimer pae_timer;
+	/* dc_idle_slow. tx_idle: written by pae_timer under tx_lock */
+	bool tx_idle;
+	unsigned long rx_busy_at;	/* jiffies; receive found something */
+	u32 idle_div;
 	bool pae_run_on;
 	u32 pae_run_left;	/* frames it may still announce */
 	const char *pae_run_end;	/* why the last one ended */
@@ -1982,6 +1991,8 @@ int wav500_dc_rx(struct wav500_priv *priv, int budget)
 	if (!dc->handed || dc->halted)
 		return 0;
 	work = wav500_dc_rxe_poll(dc->rxe, budget);
+	if (work)
+		WRITE_ONCE(dc->rx_busy_at, jiffies);
 	if (!dc->learned && wav500_dc_rxe_verified(dc->rxe)) {
 		WRITE_ONCE(dc->learned, true);
 		dev_info(&priv->pdev->dev,
@@ -2210,6 +2221,12 @@ static enum hrtimer_restart dc_tick(struct hrtimer *t)
 	struct wav500_dc *dc = container_of(t, struct wav500_dc, timer);
 	struct wav500_priv *priv = dc->priv;
 	unsigned long flags;
+	bool idle = READ_ONCE(dc->tx_idle) && !dc->irq_off && !dc->pool_bad &&
+		    !dc->pae_bad &&
+		    time_after(jiffies, READ_ONCE(dc->rx_busy_at) + HZ / 5);
+
+	/* idle: the checks every 4 ms, the receive poll every 2 ms */
+	dc->idle_div = idle ? dc->idle_div + 1 : 0;
 
 	/* covers a dead userspace; the start script has its own timer */
 	if (dc_deadman_s && time_after(jiffies, dc->handed_at + dc_deadman_s * HZ)) {
@@ -2222,7 +2239,7 @@ static enum hrtimer_restart dc_tick(struct hrtimer *t)
 	if (dc->irq_off)
 		wav500_ipc_poll_rx(priv);
 
-	if (dc->handed && !dc->halted) {
+	if (dc->handed && !dc->halted && !(dc->idle_div & 3)) {
 		dc_tx_poll(dc);
 		dc_msg1_watch(dc);
 		spin_lock_irqsave(&priv->tx_lock, flags);
@@ -2235,7 +2252,7 @@ static enum hrtimer_restart dc_tick(struct hrtimer *t)
 		dc_pae_watch(dc);
 	}
 
-	if (priv->dp_inited && priv->dp_irq_enabled) {
+	if (priv->dp_inited && priv->dp_irq_enabled && !(dc->idle_div & 1)) {
 		if (!(++dc->sample_div & 15)) {
 			u32 stat = wav500_r32(priv, WAV500_IRQ_STATUS);
 			int i;
@@ -4019,13 +4036,24 @@ static void dc_pae_step(struct wav500_dc *dc)
 				"its frames are announced");
 }
 
+/* Nothing at the card, nothing announced lately, no pause of either slot.
+ * Under tx_lock.
+ */
+static bool dc_tx_is_idle(struct wav500_dc *dc)
+{
+	return READ_ONCE(dc_idle_slow) && dc->mix && dc->pae == DC_PAE_ON &&
+	       dc->msg1 == DC_MSG1_OFF && !dc->card && !dc->pae_pausing &&
+	       !dc->hold && !READ_ONCE(dc->hold_req) && !dc->watching &&
+	       ktime_ms_delta(ktime_get(), dc->pae_run_wrote) > 200;
+}
+
 /* Stage 2: the CPU's timer mode MSG1, for the packet engine's frames. */
 static enum hrtimer_restart dc_pae_tick(struct hrtimer *t)
 {
 	struct wav500_dc *dc = container_of(t, struct wav500_dc, pae_timer);
 	struct wav500_priv *priv = dc->priv;
 	unsigned long flags;
-	bool more, over = false;
+	bool more, idle, over = false;
 
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	if (dc->pae_run_on) {
@@ -4033,12 +4061,15 @@ static enum hrtimer_restart dc_pae_tick(struct hrtimer *t)
 		over = !dc->pae_run_on;
 	}
 	more = dc->pae_run_on;
+	idle = more && dc_tx_is_idle(dc);
+	WRITE_ONCE(dc->tx_idle, idle);
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	if (over)
 		dc_pae_run_log(dc);
 	if (!more)
 		return HRTIMER_NORESTART;
-	hrtimer_forward_now(t, dc_ann_period());
+	hrtimer_forward_now(t, idle ? max(dc_ann_period(), ms_to_ktime(1)) :
+			    dc_ann_period());
 	return HRTIMER_RESTART;
 }
 
