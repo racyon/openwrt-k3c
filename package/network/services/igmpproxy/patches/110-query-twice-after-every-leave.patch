@@ -1,0 +1,25 @@
+Ask twice after every leave
+
+With quickleave and another known host only one query went out. The bridge
+shortens the life of all its ports to 2 seconds on that query, so one that got
+lost cut off a viewer who had not left.
+
+--- a/src/request.c	2026-12-26 06:50:58.288686275 +0000
++++ b/src/request.c	2026-12-26 06:50:58.296686489 +0000
+@@ -178,13 +178,13 @@
+ 
+     if(gvDesc->started) {
+         // If aging returns false, we don't do any further action...
+-        if(!lastMemberGroupAge(gvDesc->group)) {
++        // ...but every leave gets all its queries, also while other hosts are known.
++        if(!lastMemberGroupAge(gvDesc->group) && gvDesc->started >= (int)conf->lastMemberQueryCount) {
+             // FIXME: Should we free gvDesc here?
+             return;
+         }
+-    } else {
+-        gvDesc->started = 1;
+     }
++    gvDesc->started++;
+ 
+     /**
+      * FIXME: This loops through all interfaces the group is active on an sends queries.
