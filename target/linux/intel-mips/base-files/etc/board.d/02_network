@@ -200,14 +200,9 @@ avm,fritz7590ax-v2)
 	esac
 	;;
 phicomm,k3c-a1)
-	# Three LAN jacks and one WAN jack. The fourth switch LAN port is
-	# lan4 = GSWIP port 2 = PHY addr 2: it has a PHY in silicon but no
-	# front socket. Confirmed from the stock DTB (ports 2-5 are LAN, 1 is
-	# WAN), the LED set (only lan1/lan2/lan3 have an LED), and a live recon
-	# where only eth0_1 (= port 2) was down. All four are still bridged
-	# here, harmlessly (lan4 simply stays down with no cable); drop lan4
-	# once a physical unit confirms the 3-jack layout. See ISSUES.md H1.
-	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+	# Three LAN jacks and one WAN jack. The fourth LAN port of the switch
+	# has no jack and is disabled in the device tree.
+	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
 
 	# The Wi-Fi settings of a first boot or after a reset: both radios on,
 	# open (no key; set one after the first login). An existing

@@ -1,0 +1,186 @@
+From: racy <racyon@gmail.com>
+Date: Sat, 26 Dec 2026 14:50:00 +0900
+Subject: [PATCH] net: dsa: lantiq_gswip: port statistics from the switch
+
+Traffic that the switch forwards by itself was missing from the byte and
+packet counts of the ports. Take them from the counters of the switch.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h	2026-12-26 05:35:42.758532951 +0000
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h	2026-12-26 05:35:42.738532433 +0000
+@@ -369,6 +369,17 @@
+ 	u8 fid;
+ };
+ 
++#define GSWIP_STATS_PORTS	16
++
++/* The counters of a port as the network core wants them, see
++ * gswip_stats_work().
++ */
++struct gswip_port_stats {
++	u64 rx_packets, tx_packets, rx_bytes, tx_bytes;
++	u64 rx_errors, rx_dropped, tx_dropped, multicast;
++	u32 last[8];
++};
++
+ struct gswip_priv {
+ 	struct regmap *gswip;
+ 	struct regmap *mdio;
+@@ -385,6 +396,10 @@
+ 	int num_gphy_fw;
+ 	struct gswip_gphy_fw *gphy_fw;
+ 	struct mutex pce_table_lock;
++	struct mutex bm_ram_lock;	/* the window to the counters */
++	spinlock_t stats_lock;		/* port_stats */
++	struct delayed_work stats_work;
++	struct gswip_port_stats port_stats[GSWIP_STATS_PORTS];
+ 	u16 version;
+ };
+ 
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c	2026-12-26 05:35:42.758532951 +0000
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c	2026-12-26 05:35:42.766533158 +0000
+@@ -793,6 +793,10 @@
+ 			  GSWIP_MII_PCDU_RXDLY(rx_delay));
+ }
+ 
++#define GSWIP_STATS_INTERVAL	HZ
++
++static void gswip_stats_all(struct gswip_priv *priv, bool first);
++
+ static int gswip_setup(struct dsa_switch *ds)
+ {
+ 	unsigned int cpu_ports = dsa_cpu_ports(ds);
+@@ -902,6 +906,9 @@
+ 			return err;
+ 	}
+ 
++	gswip_stats_all(priv, true);
++	schedule_delayed_work(&priv->stats_work, GSWIP_STATS_INTERVAL);
++
+ 	return 0;
+ }
+ 
+@@ -909,6 +916,7 @@
+ {
+ 	struct gswip_priv *priv = ds->priv;
+ 
++	cancel_delayed_work_sync(&priv->stats_work);
+ 	regmap_clear_bits(priv->mdio, priv->mdio_layout->glob,
+ 			  GSWIP_MDIO_GLOB_ENABLE);
+ }
+@@ -1735,6 +1743,8 @@
+ 	u32 result, val;
+ 	int err;
+ 
++	guard(mutex)(&priv->bm_ram_lock);
++
+ 	regmap_write(priv->gswip, GSWIP_BM_RAM_ADDR, index);
+ 	regmap_write_bits(priv->gswip, GSWIP_BM_RAM_CTRL,
+ 			  GSWIP_BM_RAM_CTRL_ADDR_MASK | GSWIP_BM_RAM_CTRL_OPMOD |
+@@ -1781,6 +1791,85 @@
+ 	}
+ }
+ 
++/* Frames that the switch forwards by itself never pass the processor, so the
++ * software counters of a port miss them. The counters of the switch have them
++ * all, but reading one sleeps and ndo_get_stats64 must not: keep a copy.
++ */
++static void gswip_stats_port(struct gswip_priv *priv, int port, bool first)
++{
++	static const u8 cnt[8] = {
++		GSWIP_RMON_RX_GOOD_PKTS, GSWIP_RMON_TX_GOOD_PKTS,
++		GSWIP_RMON_RX_GOOD_BYTES, GSWIP_RMON_TX_GOOD_BYTES,
++		GSWIP_RMON_RX_FCS_ERROR_PKTS, GSWIP_RMON_RX_DROPPED_PKTS,
++		GSWIP_RMON_TX_DROPPED_PKTS, GSWIP_RMON_RX_MULTICAST_PKTS,
++	};
++	struct gswip_port_stats *st = &priv->port_stats[port];
++	s16 table = priv->rmon_table[port];
++	u32 delta[8], now;
++	int i;
++
++	/* A gigabit needs 34 seconds to wrap the low half of the byte counts */
++	for (i = 0; i < ARRAY_SIZE(cnt); i++) {
++		now = gswip_bcm_ram_entry_read(priv, table, cnt[i]);
++		delta[i] = first ? 0 : now - st->last[i];
++		st->last[i] = now;
++	}
++
++	guard(spinlock_bh)(&priv->stats_lock);
++	st->rx_packets += delta[0];
++	st->tx_packets += delta[1];
++	/* The switch counts the checksum of the frame, the core does not */
++	st->rx_bytes += delta[2] - min(delta[2], delta[0] * ETH_FCS_LEN);
++	st->tx_bytes += delta[3] - min(delta[3], delta[1] * ETH_FCS_LEN);
++	st->rx_errors += delta[4];
++	st->rx_dropped += delta[5];
++	st->tx_dropped += delta[6];
++	st->multicast += delta[7];
++}
++
++static void gswip_stats_all(struct gswip_priv *priv, bool first)
++{
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_user_port(dp, priv->ds)
++		if (dp->index < GSWIP_STATS_PORTS &&
++		    priv->rmon_table[dp->index] >= 0)
++			gswip_stats_port(priv, dp->index, first);
++}
++
++static void gswip_stats_work(struct work_struct *work)
++{
++	struct gswip_priv *priv = container_of(to_delayed_work(work),
++					       struct gswip_priv, stats_work);
++
++	gswip_stats_all(priv, false);
++	schedule_delayed_work(&priv->stats_work, GSWIP_STATS_INTERVAL);
++}
++
++static void gswip_get_stats64(struct dsa_switch *ds, int port,
++			      struct rtnl_link_stats64 *s)
++{
++	struct gswip_priv *priv = ds->priv;
++	struct gswip_port_stats *st;
++
++	if (port >= GSWIP_STATS_PORTS || priv->rmon_table[port] < 0) {
++		dev_get_tstats64(dsa_to_port(ds, port)->user, s);
++		return;
++	}
++
++	st = &priv->port_stats[port];
++	guard(spinlock_bh)(&priv->stats_lock);
++	s->rx_packets = st->rx_packets;
++	s->tx_packets = st->tx_packets;
++	s->rx_bytes = st->rx_bytes;
++	s->tx_bytes = st->tx_bytes;
++	s->rx_errors = st->rx_errors;
++	s->rx_crc_errors = st->rx_errors;
++	s->rx_dropped = st->rx_dropped;
++	s->tx_dropped = st->tx_dropped;
++	s->multicast = st->multicast;
++}
++
+ static int gswip_get_sset_count(struct dsa_switch *ds, int port, int sset)
+ {
+ 	if (sset != ETH_SS_STATS)
+@@ -2033,6 +2122,8 @@
+ 	.phylink_get_caps	= gswip_phylink_get_caps,
+ 	.get_strings		= gswip_get_strings,
+ 	.get_ethtool_stats	= gswip_get_ethtool_stats,
++	.get_stats64		= gswip_get_stats64,
++	.teardown		= gswip_teardown,
+ 	.get_sset_count		= gswip_get_sset_count,
+ 	.get_eth_mac_stats	= gswip_get_eth_mac_stats,
+ 	.get_eth_ctrl_stats	= gswip_get_eth_ctrl_stats,
+@@ -2093,6 +2184,10 @@
+ 	if (!priv->ds)
+ 		return -ENOMEM;
+ 
++	mutex_init(&priv->bm_ram_lock);
++	spin_lock_init(&priv->stats_lock);
++	INIT_DELAYED_WORK(&priv->stats_work, gswip_stats_work);
++
+ 	priv->ds->dev = priv->dev;
+ 	priv->ds->num_ports = priv->hw_info->max_ports;
+ 	priv->ds->ops = &gswip_switch_ops;
