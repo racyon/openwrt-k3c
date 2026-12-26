@@ -29,7 +29,7 @@ why_ended() {
 	grep -q 'Kernel panic' $PREV && { echo "kernel panic"; return; }
 	grep -q 'wav500-dc: GIVEN UP' $PREV && { echo "DirectConnect gave up"; return; }
 	grep -q 'countdown expired on VP' $PREV && { echo "watchdog"; return; }
-	grep -q 'reboot: Restarting system' $PREV || echo "it ended without a reboot"
+	grep -qE 'reboot: Restarting system|procd: - shutdown -' $PREV || echo "it ended without a reboot"
 }
 
 boot() {

@@ -111,7 +111,7 @@ dc_against() {
 	grep -q 'wav500-dc: GIVEN UP' $DCPREV 2>/dev/null && { echo "the watch gave it up"; return; }
 	if grep -q 'wav500-dc: RUNNING' $DCPREV 2>/dev/null; then
 		grep -q 'Kernel panic' $DCPREV && { echo "the kernel panicked"; return; }
-		grep -q 'reboot: Restarting system' $DCPREV || { echo "it ended without a reboot"; return; }
+		grep -qE 'reboot: Restarting system|procd: - shutdown -' $DCPREV || { echo "it ended without a reboot"; return; }
 	fi
 	[ ! -e $DCPEND ] || echo "its start was never proven"
 }
