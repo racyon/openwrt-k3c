@@ -1,0 +1,126 @@
+From: k3c
+Subject: [PATCH] pci, phy, watchdog: grx500: small hardening
+
+From the Blue Cave tree (974, 983):
+
+- PCI: buses above 7 alias the controller's own registers, refuse them; the
+  read-modify-write of a partial register write is serialised
+- PHY: reset it before a consumer can get it, not after
+- watchdog: no unbind that leaves it armed, no zero rate, no processor going
+  away while the counters are read
+
+The NAND change of 974 is left out: not tested on this board's flash.
+---
+diff -ru a/drivers/pci/controller/dwc/pcie-intel-gw.c b/drivers/pci/controller/dwc/pcie-intel-gw.c
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c	2026-12-26 02:05:02.000000000 +0000
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c	2026-12-26 02:43:21.339934649 +0000
+@@ -91,6 +91,7 @@
+ 
+ struct intel_pcie {
+ 	struct dw_pcie		pci;
++	raw_spinlock_t		dbi_lock;
+ 	const struct intel_pcie_soc *soc;
+ 	void __iomem		*app_base;
+ 	struct gpio_desc	*reset_gpio;
+@@ -165,7 +166,9 @@
+ static void intel_pcie_xrx500_write_dbi(struct dw_pcie *pci, void __iomem *base,
+ 					u32 reg, size_t size, u32 val)
+ {
++	struct intel_pcie *pcie = container_of(pci, struct intel_pcie, pci);
+ 	void __iomem *addr = base + (reg & ~0x3);
++	unsigned long flags;
+ 	u32 mask, shift;
+ 
+ 	if (size == 4) {
+@@ -176,7 +179,9 @@
+ 	shift = (reg & 0x3) * BITS_PER_BYTE;
+ 	mask = (BIT(size * BITS_PER_BYTE) - 1) << shift;
+ 
++	raw_spin_lock_irqsave(&pcie->dbi_lock, flags);
+ 	writel((readl(addr) & ~mask) | ((val << shift) & mask), addr);
++	raw_spin_unlock_irqrestore(&pcie->dbi_lock, flags);
+ }
+ 
+ static const struct dw_pcie_ops intel_pcie_xrx500_ops = {
+@@ -216,6 +221,10 @@
+ {
+ 	struct dw_pcie_rp *pp = bus->sysdata;
+ 
++	/* The 8 MiB config aperture decodes only buses 0..7; bus >= 8 aliases DBI. */
++	if (bus->number > 7)
++		return NULL;
++
+ 	/* A point-to-point link has exactly one device on it. */
+ 	if (pci_is_root_bus(bus->parent) && PCI_SLOT(devfn) > 0)
+ 		return NULL;
+@@ -689,6 +698,8 @@
+ 	if (!pcie)
+ 		return -ENOMEM;
+ 
++	raw_spin_lock_init(&pcie->dbi_lock);
++
+ 	pcie->soc = device_get_match_data(dev);
+ 	if (!pcie->soc)
+ 		return -ENODEV;
+diff -ru a/drivers/phy/intel/phy-intel-grx500-pcie.c b/drivers/phy/intel/phy-intel-grx500-pcie.c
+--- a/drivers/phy/intel/phy-intel-grx500-pcie.c	2026-12-26 02:05:02.000000000 +0000
++++ b/drivers/phy/intel/phy-intel-grx500-pcie.c	2026-12-26 02:43:21.335934549 +0000
+@@ -329,14 +329,14 @@
+ 
+ 	phy_set_drvdata(priv->phy, priv);
+ 
++	/* Leave the PHY in a known state before publishing it to consumers */
++	intel_pciephy_reset(priv);
++
+ 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+ 	if (IS_ERR(phy_provider))
+ 		return dev_err_probe(dev, PTR_ERR(phy_provider),
+ 				     "failed to register the PHY provider\n");
+ 
+-	/* Leave the PHY in a known state before any consumer shows up */
+-	intel_pciephy_reset(priv);
+-
+ 	dev_dbg(dev, "PCIe slim PHY[%u] probed, SSC %s\n", priv->id,
+ 		str_enabled_disabled(priv->ssc_en));
+ 
+diff -ru a/drivers/watchdog/intel_grx500_wdt.c b/drivers/watchdog/intel_grx500_wdt.c
+--- a/drivers/watchdog/intel_grx500_wdt.c	2026-12-26 02:05:02.000000000 +0000
++++ b/drivers/watchdog/intel_grx500_wdt.c	2026-12-26 02:43:21.339934649 +0000
+@@ -19,6 +19,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/cpu.h>
+ #include <linux/cpumask.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq.h>
+@@ -270,10 +271,12 @@
+ 	u32 count = U32_MAX;
+ 	int cpu;
+ 
++	cpus_read_lock();
+ 	on_each_cpu(grx500_wdt_read_count_local, NULL, 1);
+ 
+ 	for_each_online_cpu(cpu)
+ 		count = min(count, per_cpu(grx500_wdt_count_snapshot, cpu));
++	cpus_read_unlock();
+ 
+ 	return count / READ_ONCE(wdt->rate);
+ }
+@@ -339,7 +342,7 @@
+ 	 * after the assignment.
+ 	 */
+ 	rate = div_u64((u64)wd_ticks * mips_hpt_frequency, c0_ticks);
+-	if (rate < clk_rate / 4 || rate > (u64)clk_rate * 4)
++	if (rate < clk_rate / 4 || rate > (u64)clk_rate * 4 || rate > ULONG_MAX)
+ 		return -ERANGE;
+ 
+ 	*out = rate;
+@@ -800,6 +803,7 @@
+ 	.driver = {
+ 		.name = "intel-grx500-wdt",
+ 		.of_match_table = grx500_wdt_match,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ builtin_platform_driver(grx500_wdt_driver);
