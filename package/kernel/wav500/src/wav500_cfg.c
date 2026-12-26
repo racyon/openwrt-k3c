@@ -29,6 +29,7 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted);
 static void wav500_cac_abort(struct wav500_priv *priv, bool notify);
 static void wav500_csa_cancel(struct wav500_priv *priv);
 static void wav500_csa_cancel_vif(struct wav500_vif *vif);
+static void wav500_bcast_deauth_wait(struct wav500_vif *vif);
 
 #define CHAN2G(_ch, _freq) { \
 	.band = NL80211_BAND_2GHZ, \
@@ -71,6 +72,27 @@ static struct ieee80211_channel wav500_5ghz_channels[] = {
 static bool dfs_channels;
 module_param(dfs_channels, bool, 0444);
 MODULE_PARM_DESC(dfs_channels, "offer the DFS channels 52-144 (radar handling untested: N)");
+
+/*
+ * A station that does not hear that the access point goes away stays
+ * "connected" to it for good, also after the access point is back: the
+ * firmware does not pass on frames of stations it does not know, so hostapd
+ * cannot tell them to go. hostapd says goodbye with one broadcast frame, which
+ * waits for the beacon that wakes sleeping stations (every second one, 205 ms),
+ * and the firmware reports it sent before it is on the air.
+ */
+static unsigned int deauth_wait_ms = 300;
+module_param(deauth_wait_ms, uint, 0644);
+MODULE_PARM_DESC(deauth_wait_ms,
+		 "time for a broadcast deauthentication to go out before the stations and the access point are removed, 0 = none (300)");
+
+#define WAV500_DEAUTH_LEN \
+	offsetofend(struct ieee80211_mgmt, u.deauth.reason_code)
+#define WAV500_GONE_INTERVAL	msecs_to_jiffies(300)
+static unsigned int gone_rounds = 10;
+module_param(gone_rounds, uint, 0644);
+MODULE_PARM_DESC(gone_rounds,
+		 "after a start, how often to tell each station connected before the stop that it no longer is, 0 = never (10)");
 
 static struct ieee80211_rate wav500_2ghz_rates[] = {
 	{ .bitrate = 10,  .hw_value = 0 },
@@ -616,6 +638,12 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	vif->ap_started = true;
 	netif_carrier_on(dev);
 	wav500_coc_start(priv);
+	vif->gone_rounds = min(READ_ONCE(gone_rounds), 100U);
+	if (!vif->gone_rounds)
+		vif->n_gone = 0;
+	if (vif->n_gone)
+		wiphy_delayed_work_queue(priv->wiphy, &priv->gone_work,
+					 WAV500_GONE_INTERVAL);
 	return 0;
 
 err_rollback:
@@ -669,6 +697,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	u16 sids[WAV500_MAX_STAS];
 	int i, n;
 
+	wav500_bcast_deauth_wait(vif);
 	vif->ap_started = false;
 	WRITE_ONCE(priv->test_ap_active, false);
 	wav500_vif_clear_igtk(vif);
@@ -679,6 +708,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	wav500_csa_cancel_vif(vif);
 
 	if (!wav500_any_ap_started(priv)) {
+		wiphy_delayed_work_cancel(priv->wiphy, &priv->gone_work);
 		wav500_coc_stop(priv);
 		wiphy_delayed_work_cancel(priv->wiphy, &priv->scan_work);
 		wav500_scan_finish(priv, true);
@@ -1027,6 +1057,90 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 	return 0;
 }
 
+/* Called with the wiphy mutex, before anything the frame needs is removed. */
+static void wav500_bcast_deauth_wait(struct wav500_vif *vif)
+{
+	unsigned long wait = msecs_to_jiffies(min(READ_ONCE(deauth_wait_ms), 1000U));
+	unsigned long gone;
+
+	if (!vif->bcast_deauth)
+		return;
+	vif->bcast_deauth = false;
+	gone = jiffies - vif->bcast_deauth_at;
+	if (gone < wait)
+		msleep(jiffies_to_msecs(wait - gone));
+}
+
+/* Notes what hostapd sends: a goodbye to all, an answer to one coming back. */
+static void wav500_gone_mgmt_tx(struct wav500_vif *vif, const u8 *buf, size_t len)
+{
+	const struct ieee80211_mgmt *mgmt = (const void *)buf;
+	u16 sids[WAV500_MAX_STAS];
+	int i;
+
+	if (len < WAV500_DEAUTH_LEN)
+		return;
+	if (ieee80211_is_deauth(mgmt->frame_control) &&
+	    is_broadcast_ether_addr(mgmt->da)) {
+		vif->bcast_deauth = true;
+		vif->bcast_deauth_at = jiffies;
+		/* the one at the start finds nobody and keeps the list */
+		i = wav500_sta_snapshot_vap(vif->priv, vif->vap_id, vif->gone,
+					    sids, WAV500_MAX_STAS);
+		if (i > 0)
+			vif->n_gone = i;
+	} else if (ieee80211_is_auth(mgmt->frame_control)) {
+		for (i = 0; i < vif->n_gone; i++) {
+			if (!ether_addr_equal(vif->gone[i], mgmt->da))
+				continue;
+			vif->n_gone--;
+			ether_addr_copy(vif->gone[i], vif->gone[vif->n_gone]);
+			break;
+		}
+	}
+}
+
+/*
+ * Tells the stations of before the stop that did not come back, one by one: a
+ * single broadcast at the start is easily slept through.
+ */
+static void wav500_gone_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wiphy_delayed_work *dwork =
+		container_of(work, struct wiphy_delayed_work, work);
+	struct wav500_priv *priv =
+		container_of(dwork, struct wav500_priv, gone_work);
+	bool again = false;
+	int v, i;
+
+	for (v = 0; v < WAV500_MAX_VAPS; v++) {
+		struct wav500_vif *vif = priv->vifs[v];
+		struct ieee80211_mgmt mgmt = {
+			.frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+						     IEEE80211_STYPE_DEAUTH),
+			.u.deauth.reason_code =
+				cpu_to_le16(WLAN_REASON_PREV_AUTH_NOT_VALID),
+		};
+
+		if (!vif || !vif->ap_started || !vif->n_gone || !vif->gone_rounds)
+			continue;
+		ether_addr_copy(mgmt.sa, vif->ndev->dev_addr);
+		ether_addr_copy(mgmt.bssid, vif->ndev->dev_addr);
+		for (i = 0; i < vif->n_gone; i++) {
+			ether_addr_copy(mgmt.da, vif->gone[i]);
+			wav500_dma_tx_mgmt(priv, vif->vap_id, (const u8 *)&mgmt,
+					   WAV500_DEAUTH_LEN, 0);
+		}
+		if (--vif->gone_rounds)
+			again = true;
+		else
+			vif->n_gone = 0;
+	}
+	if (again)
+		wiphy_delayed_work_queue(wiphy, &priv->gone_work,
+					 WAV500_GONE_INTERVAL);
+}
+
 static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 			       const u8 *mac, u16 sid)
 {
@@ -1074,6 +1188,7 @@ static int wav500_cfg_del_station(struct wiphy *wiphy, struct wireless_dev *wdev
 	struct wav500_priv *priv = vif->priv;
 	u16 sid = 0;
 
+	wav500_bcast_deauth_wait(vif);
 	if (!params->mac) {
 		u8 macs[WAV500_MAX_STAS][ETH_ALEN];
 		u16 sids[WAV500_MAX_STAS];
@@ -1220,6 +1335,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (!priv->dp_inited || !params->buf || !params->len)
 		return -ENODEV;
 
+	wav500_gone_mgmt_tx(vif, params->buf, params->len);
 	if (wav500_is_robust_mgmt_bcast(params->buf, params->len)) {
 		unsigned long flags;
 		u8 key[16];
@@ -2463,6 +2579,7 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	wiphy_delayed_work_init(&priv->scan_work, wav500_scan_work);
 	INIT_DELAYED_WORK(&priv->cac_work, wav500_cac_work);
 	wiphy_delayed_work_init(&priv->coc_work, wav500_coc_work);
+	wiphy_delayed_work_init(&priv->gone_work, wav500_gone_work);
 	priv->coc_enabled = priv->ant_mask == 0x0f;
 	priv->cur_tx_ant = priv->ant_mask;
 	priv->cur_rx_ant = priv->ant_mask;
@@ -2602,6 +2719,7 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 
 	wiphy_lock(priv->wiphy);
 	wiphy_delayed_work_cancel(priv->wiphy, &priv->scan_work);
+	wiphy_delayed_work_cancel(priv->wiphy, &priv->gone_work);
 	wav500_scan_finish(priv, true);
 	wav500_csa_cancel(priv);
 	wiphy_unlock(priv->wiphy);

@@ -177,6 +177,13 @@ struct wav500_vif {
 	u64 igtk_ipn[2];
 	bool igtk_valid[2];
 	u8 igtk_active; /* 4 or 5, 0 if unset */
+	/* the last deauthentication sent to everybody, under the wiphy mutex */
+	bool bcast_deauth;
+	unsigned long bcast_deauth_at;
+	/* who was connected then and has not come back, see wav500_gone_work() */
+	u8 gone[WAV500_MAX_STAS][ETH_ALEN];
+	u8 n_gone;
+	u8 gone_rounds;
 };
 
 struct wav500_chi {
@@ -297,6 +304,7 @@ struct wav500_priv {
 	struct wav500_chan_survey survey[WAV500_MAX_SURVEY_CHANS];
 	/* CoC (Code of Conduct) dynamic antenna power-save (4x4 <-> 1x1) */
 	struct wiphy_delayed_work coc_work;
+	struct wiphy_delayed_work gone_work;
 	bool coc_enabled;
 	u8 cur_tx_ant;
 	u8 cur_rx_ant;
