@@ -1,0 +1,27 @@
+Ask for the last member with the interval of the RFC
+
+After a leave igmpproxy asks twice whether anybody still watches, and waited
+the 10 seconds of a general query each time. The group went on for up to 20
+seconds; with the default of RFC 2236 and 3376, 1 second, for about 2.
+
+--- a/src/config.c	2026-12-26 06:28:27.660554118 +0000
++++ b/src/config.c	2026-12-26 06:28:27.664554225 +0000
+@@ -78,7 +78,7 @@
+     commonConfig.startupQueryCount = DEFAULT_ROBUSTNESS;
+ 
+     // Default values for leave intervals...
+-    commonConfig.lastMemberQueryInterval = INTERVAL_QUERY_RESPONSE;
++    commonConfig.lastMemberQueryInterval = INTERVAL_LAST_MEMBER;
+     commonConfig.lastMemberQueryCount    = DEFAULT_ROBUSTNESS;
+ 
+     // If 1, a leave message is sent upstream on leave messages from downstream.
+--- a/src/igmpproxy.h	2026-12-26 06:28:27.664554225 +0000
++++ b/src/igmpproxy.h	2026-12-26 06:28:27.668554332 +0000
+@@ -132,6 +132,7 @@
+ // Define timer constants (in seconds...)
+ #define INTERVAL_QUERY          125
+ #define INTERVAL_QUERY_RESPONSE  10
++#define INTERVAL_LAST_MEMBER      1   // RFC 2236, 8.8
+ //#define INTERVAL_QUERY_RESPONSE  10
+ 
+ #define ROUTESTATE_NOTJOINED            0   // The group corresponding to route is not joined
