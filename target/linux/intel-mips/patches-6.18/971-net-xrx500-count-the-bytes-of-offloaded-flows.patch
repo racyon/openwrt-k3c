@@ -1,0 +1,178 @@
+From: racy <racyon@gmail.com>
+Date: Sat, 26 Dec 2026 14:30:00 +0900
+Subject: [PATCH] net: xrx500: count the bytes of offloaded flows
+
+The session counter of the routing engine counts packets by default and the
+driver reported no bytes, so conntrack accounting (nlbwmon) missed nearly
+all offloaded traffic. The vendor driver switches the counter to bytes
+(PCE_GCTRL_1 bit 11, seen in the stock kernel's GSW_RMON_Mode_Set()). Do the
+same, and read the counters once more before a flow leaves the hardware:
+short flows end before the first poll.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -2769,7 +2769,7 @@
+ 	struct list_head node;
+ 	unsigned long cookie;
+ 	int handle;
+-	u64 last_packets;
++	u64 last_bytes;
+ 	int owner;		/* registrant slot that claimed it, or -1 */
+ 	int iifindex;
+ 	int oifindex;
+@@ -3137,7 +3137,7 @@
+ static int xrx500_cbm_flow_stats(struct flow_cls_offload *f)
+ {
+ 	struct xrx500_cbm_flow *entry;
+-	u64 packets = 0, delta;
++	u64 bytes = 0, delta;
+ 	int err;
+ 
+ 	entry = xrx500_cbm_flow_find(f->cookie);
+@@ -3147,22 +3147,23 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	err = xrx500_cbm_rt_ops->session_stats(xrx500_cbm_rt_ctx, entry->handle,
+-					       &packets, NULL);
++					       &bytes, NULL);
+ 	if (err)
+ 		return err;
+ 
+-	/* The hardware packet count is 32-bit; take the delta modulo 2^32 so a
+-	 * counter wrap does not explode into a near-2^64 spurious delta. The byte
+-	 * count is reported as 0: the PAE session counter is packets only, and a
+-	 * fabricated byte figure would feed conntrack wrong accounting.
++	/* The hardware count is 32 bits of bytes; the delta modulo 2^32 is right
++	 * across a wrap. There is no packet count next to it. The core drops
++	 * the bytes of an update without packets, so give the least number of
++	 * full size packets that carry them.
+ 	 */
+-	delta = (u32)(packets - entry->last_packets);
+-	entry->last_packets = packets;
++	delta = (u32)(bytes - entry->last_bytes);
++	entry->last_bytes = bytes;
+ 
+ 	/* Not the hit flag: it stays set until it is cleared by hand, and a flow
+ 	 * that ended would never time out.
+ 	 */
+-	flow_stats_update(&f->stats, 0, delta, 0,
++	flow_stats_update(&f->stats, delta,
++			  DIV_ROUND_UP((u32)delta, ETH_DATA_LEN), 0,
+ 			  delta ? jiffies : f->stats.lastused,
+ 			  FLOW_ACTION_HW_STATS_IMMEDIATE);
+ 
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -774,6 +774,12 @@
+ 	if (err)
+ 		return err;
+ 
++	/* The accounting of the flowtable needs bytes */
++	err = regmap_set_bits(rt->priv->gswip, GSWIP_PCE_GCTRL_1,
++			      GSWIP_PCE_GCTRL_1_RSCNTMD);
++	if (err)
++		return err;
++
+ 	err = rt_flag_row_write(rt, RT_FLAGS_ROW_TCP, RT_FLAG_LO_OUTER_V4,
+ 				RT_FLAG_LO_CARE, true);
+ 	if (!err)
+@@ -1004,9 +1010,9 @@
+ 	return gswip_xrx500_rt_session_del(ctx, handle);
+ }
+ 
+-static int rt_cbm_stats(void *ctx, unsigned int handle, u64 *packets, bool *hit)
++static int rt_cbm_stats(void *ctx, unsigned int handle, u64 *bytes, bool *hit)
+ {
+-	return gswip_xrx500_rt_session_stats(ctx, handle, packets, hit);
++	return gswip_xrx500_rt_session_stats(ctx, handle, bytes, hit);
+ }
+ 
+ static int rt_cbm_enable(void *ctx, bool on)
+@@ -1126,7 +1132,7 @@
+  */
+ 
+ static int rt_session_stat(struct gswip_xrx500_rt *rt, unsigned int index,
+-			   u64 *packets, bool *hit)
++			   u64 *bytes, bool *hit)
+ {
+ 	struct rt_row row;
+ 	int err;
+@@ -1138,8 +1144,8 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (packets)
+-		*packets = row.val[10] | (u32)row.val[11] << 16;
++	if (bytes)
++		*bytes = row.val[10] | (u32)row.val[11] << 16;
+ 	if (hit)
+ 		*hit = !!(row.val[12] & RT_VAL12_HIT);
+ 
+@@ -1190,15 +1196,15 @@
+ EXPORT_SYMBOL_GPL(gswip_xrx500_rt_session_del);
+ 
+ /**
+- * gswip_xrx500_rt_session_stats() - read a session hit flag and packet count
++ * gswip_xrx500_rt_session_stats() - read a session hit flag and byte count
+  */
+ int gswip_xrx500_rt_session_stats(struct gswip_xrx500_rt *rt,
+-				  unsigned int handle, u64 *packets, bool *hit)
++				  unsigned int handle, u64 *bytes, bool *hit)
+ {
+ 	int ret;
+ 
+ 	mutex_lock(&rt->lock);
+-	ret = rt->enabled ? rt_session_stat(rt, handle, packets, hit) : -ENODEV;
++	ret = rt->enabled ? rt_session_stat(rt, handle, bytes, hit) : -ENODEV;
+ 	mutex_unlock(&rt->lock);
+ 
+ 	return ret;
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -154,6 +154,7 @@
+ #define GSWIP_PCE_GCTRL_1		0x457
+ #define  GSWIP_PCE_GCTRL_1_MAC_GLOCK	BIT(2)	/* MAC Address table lock */
+ #define  GSWIP_PCE_GCTRL_1_MAC_GLOCK_MOD	BIT(3) /* Mac address table lock forwarding mode */
++#define  GSWIP_PCE_GCTRL_1_RSCNTMD	BIT(11) /* Routing sessions count bytes, not packets */
+ #define GSWIP_PCE_PCTRL_0p(p)		(0x480 + ((p) * 0xA))
+ #define  GSWIP_PCE_PCTRL_0_TVM		BIT(5)	/* Transparent VLAN mode */
+ #define  GSWIP_PCE_PCTRL_0_VREP		BIT(6)	/* VLAN Replace Mode */
+--- a/include/linux/gswip_xrx500_rt.h
++++ b/include/linux/gswip_xrx500_rt.h
+@@ -46,7 +46,7 @@
+  * struct gswip_xrx500_rt_ops - what the routing module offers the conduit
+  * @session_add: install a session, return a handle (>= 0) or a negative errno
+  * @session_del: remove a session by its handle
+- * @session_stats: read a session packet count and hit flag
++ * @session_stats: read a session byte count (32 bits, wraps) and hit flag
+  * @enable: arm or disarm the routing engine
+  *
+  * @ctx is the module's own state, passed back on every call.
+@@ -55,7 +55,7 @@
+ 	int (*session_add)(void *ctx, const struct gswip_xrx500_rt_flow *flow);
+ 	int (*session_del)(void *ctx, unsigned int handle);
+ 	int (*session_stats)(void *ctx, unsigned int handle,
+-			     u64 *packets, bool *hit);
++			     u64 *bytes, bool *hit);
+ 	int (*enable)(void *ctx, bool on);
+ };
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1003,8 +1003,14 @@
+ 	nf_flow_offload_destroy(flow_rule);
+ }
+ 
++static void flow_offload_work_stats(struct flow_offload_work *offload);
++
+ static void flow_offload_work_del(struct flow_offload_work *offload)
+ {
++	/* What the hardware counted since the last poll goes with the entry */
++	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER)
++		flow_offload_work_stats(offload);
++
+ 	clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
+ 	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
