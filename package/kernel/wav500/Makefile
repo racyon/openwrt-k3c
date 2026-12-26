@@ -42,17 +42,17 @@ NOSTDINC_FLAGS := \
 	-include backport/autoconf.h \
 	-include backport/backport.h
 
-# src/: the normal driver (also the fallback); src-dc/: the DirectConnect build,
-# the same module name, loaded by its path
+# one source, two modules of the same name: the normal driver (also the
+# fallback) and, in dc/, the DirectConnect build, loaded by its path
 define Build/Prepare
 	$(call Build/Prepare/Default)
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)/dc
-	$(CP) ./src-dc/. $(PKG_BUILD_DIR)/dc/
+	$(CP) ./src/. $(PKG_BUILD_DIR)/dc/
 endef
 
 define Build/Compile
 	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" modules
-	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/dc" NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" modules
+	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/dc" WAV500_DC=1 NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" modules
 endef
 
 define Package/wav500-k3c/install

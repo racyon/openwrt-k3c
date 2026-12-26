@@ -21,6 +21,9 @@
 #include <net/cfg80211.h>
 
 #include "wav500.h"
+#ifdef WAV500_DC
+#include "wav500_dc_umt.h"
+#endif
 
 /* Phicomm K3C: PCIe domain 0 is the 5GHz radio, domain 1 is 2.4GHz */
 static int domain_5g;
@@ -76,10 +79,15 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 	u32 stat = wav500_r32(priv, WAV500_IRQ_STATUS);
 	u32 mask = priv->dp_irq_enabled ? 0x2f : 0x20;
 
+	if (wav500_dc_of(priv) && priv->dp_irq_enabled)
+		mask = wav500_dc_irq_mask(priv);
+
 	if (!(stat & mask))
 		return IRQ_NONE;
 
 	priv->irq_count++;
+	if (wav500_dc_of(priv))
+		wav500_dc_note_irq(priv, stat);
 
 	/* Acknowledge UMI/management host interrupt and drain FW->Host ring */
 	if (stat & 0x20) {
@@ -88,14 +96,14 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 	}
 
 	/* Mask data-path ring IRQs until NAPI poll drains & clears them */
-	if (priv->dp_irq_enabled && (stat & 0x0f)) {
+	if (priv->dp_irq_enabled && (stat & mask & 0x0f)) {
 		wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
 		napi_schedule(&priv->napi);
 	}
 	return IRQ_HANDLED;
 }
 
-static void wav500_put_cpus_to_reset(struct wav500_priv *priv)
+void wav500_put_cpus_to_reset(struct wav500_priv *priv)
 {
 	wav500_lmac_sec_write(priv, WAV500_LMAC_CPU_BOOT_CTRL, 0);
 	msleep(20);
@@ -159,6 +167,49 @@ static int wav500_init_pll(struct wav500_priv *priv)
 	return 0;
 }
 
+#ifdef WAV500_DC
+/*
+ * DirectConnect bring-up: run the DC host interface firmware on one radio. The
+ * buffer manager port, its queue, the datapath endpoint, DMA1TX channel 7 and
+ * the UMT it uses exist once, so never on both.
+ */
+static bool dc_fw_2g;
+module_param(dc_fw_2g, bool, 0444);
+MODULE_PARM_DESC(dc_fw_2g, "DirectConnect stage 4c trial on the 2.4 GHz radio (the card reads buffer manager port 4; data TX only while dc_port_arm is armed)");
+static bool dc_fw_5g;
+module_param(dc_fw_5g, bool, 0444);
+MODULE_PARM_DESC(dc_fw_5g, "The same trial on the 5 GHz radio; ignored if dc_fw_2g is set");
+/* probe78: the only case in which both radios run the DC firmware */
+static bool dc_slot2;
+module_param(dc_slot2, bool, 0444);
+MODULE_PARM_DESC(dc_slot2,
+		 "DC probe78: with dc_fw_2g=1 and dc_fw_5g=1, 5 GHz on slot 1 and 2.4 GHz on slot 2 (N)");
+
+/* runs this radio with DirectConnect if asked to */
+static int wav500_dc_choose(struct wav500_priv *priv)
+{
+	bool both = dc_slot2 && dc_fw_2g && dc_fw_5g;
+	int slot = both && !priv->is_5ghz;	/* 0: slot 1 */
+	struct pci_dev *pdev = priv->pdev;
+
+	wav500_dc_two = both;
+	if (dc_slot2 && !both)
+		dev_warn(&pdev->dev,
+			 "DC6: dc_slot2 needs dc_fw_2g and dc_fw_5g, ignored\n");
+	if (!dc_slot2 && priv->is_5ghz && dc_fw_5g && dc_fw_2g)
+		dev_warn(&pdev->dev,
+			 "DC6: dc_fw_2g is set too, DirectConnect stays on 2.4 GHz\n");
+	if (both || (priv->is_5ghz ? dc_fw_5g && !dc_fw_2g : dc_fw_2g))
+		return wav500_dc_create(priv, slot);
+	return 0;
+}
+#else
+static inline int wav500_dc_choose(struct wav500_priv *priv)
+{
+	return 0;
+}
+#endif /* WAV500_DC */
+
 static int wav500_load_fw_regions(struct wav500_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -173,18 +224,21 @@ static int wav500_load_fw_regions(struct wav500_priv *priv)
 	for (idx = 0; idx < count; idx++) {
 		const struct wav500_fw_region *r = &table[idx];
 		const struct firmware *fw;
+		const char *name = r->filename;
 		const __le32 *src;
 		u32 words, i;
 
-		ret = request_firmware(&fw, r->filename, dev);
+		if (wav500_dc_of(priv) && r->bar0_off == WAV500_HOST_IF_OFF)
+			name = "wav500/host_interface_gen5b_dc_mode0.bin";
+		ret = request_firmware(&fw, name, dev);
 		if (ret) {
 			dev_err(dev, "missing firmware '%s' (%d)\n",
-				r->filename, ret);
+				name, ret);
 			return ret;
 		}
 		if (fw->size == 0 || fw->size > r->max_size || (fw->size & 3)) {
 			dev_err(dev, "invalid size %zu for '%s' (max %u)\n",
-				fw->size, r->filename, r->max_size);
+				fw->size, name, r->max_size);
 			release_firmware(fw);
 			return -EINVAL;
 		}
@@ -196,7 +250,7 @@ static int wav500_load_fw_regions(struct wav500_priv *priv)
 		wmb();
 
 		dev_info(dev, "loaded '%s' (%zu B) -> BAR0+0x%06x\n",
-			 r->filename, fw->size, r->bar0_off);
+			 name, fw->size, r->bar0_off);
 		release_firmware(fw);
 	}
 	return 0;
@@ -745,12 +799,20 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	priv->bar0_len = pci_resource_len(pdev, 0);
 	priv->radio_idx = pci_domain_nr(pdev->bus) ? 1 : 0;
 	priv->is_5ghz = (priv->radio_idx == domain_5g);
+	ret = wav500_dc_choose(priv);
+	if (ret) {
+		wiphy_free(wiphy);
+		return ret;
+	}
 	priv->ant_mask = (ant_mask & 0x0f) ?: 0x0f;
 	spin_lock_init(&priv->ring_lock);
 	spin_lock_init(&priv->ind_lock);
 	spin_lock_init(&priv->dp_lock);
 	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->sta_lock);
+#ifdef WAV500_DC
+	spin_lock_init(&priv->sta_rx_lock);
+#endif
 	spin_lock_init(&priv->mgmt_log_lock);
 	memset(priv->sta_by_sid, -1, sizeof(priv->sta_by_sid));
 	mutex_init(&priv->fw_boot_lock);
@@ -838,6 +900,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	}
 
 	pci_set_drvdata(pdev, priv);
+	wav500_dc_register_sysfs(priv);
 	device_create_file(&pdev->dev, &dev_attr_fw_boot);
 	device_create_file(&pdev->dev, &dev_attr_test_ap);
 	device_create_file(&pdev->dev, &dev_attr_coc_enable);
@@ -884,6 +947,8 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	}
 	dev_info(&pdev->dev, "registered cfg80211 wiphy %s (trigger FW boot via sysfs fw_boot)\n",
 		 wiphy_name(wiphy));
+	if (!wav500_dc_of(priv))
+		wav500_dc_umt_peer(priv);
 	return 0;
 }
 
@@ -905,6 +970,8 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		thermal_cooling_device_unregister(priv->cdev);
 		priv->cdev = NULL;
 	}
+	wav500_dc_umt_peer_gone(priv);
+	wav500_dc_unregister_sysfs(priv);
 	device_remove_file(&pdev->dev, &dev_attr_temp_raw);
 	device_remove_file(&pdev->dev, &dev_attr_coc_state);
 	device_remove_file(&pdev->dev, &dev_attr_coc_enable);
@@ -921,6 +988,9 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	pci_free_irq_vectors(pdev);
 	WRITE_ONCE(priv->fw_ready, false);
 	wav500_put_cpus_to_reset(priv);
+	/* the DC timer looks at the netdevs and NAPI: stop it before they go */
+	if (wav500_dc_of(priv))
+		wav500_dc_stop(priv);
 	wav500_dma_stop_watchdog(priv);
 	wiphy_lock(priv->wiphy);
 	wav500_coc_stop(priv);
@@ -928,7 +998,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	wav500_cfg_unregister_primary_vif(priv);
 	wiphy_unregister(priv->wiphy);
 	wav500_dma_cleanup_rings(priv);
-	if (priv->dp_rings_buf) {
+	if (priv->dp_rings_buf && !wav500_dc_keep(priv)) {
 		dma_free_coherent(&pdev->dev, priv->dp_rings_len,
 				  priv->dp_rings_buf, priv->dp_rings_dma);
 		priv->dp_rings_buf = NULL;
@@ -945,13 +1015,30 @@ static const struct pci_device_id wav500_pci_ids[] = {
 };
 MODULE_DEVICE_TABLE(pci, wav500_pci_ids);
 
+#ifdef WAV500_DC
+static void wav500_pci_shutdown(struct pci_dev *pdev)
+{
+	struct wav500_priv *priv = pci_get_drvdata(pdev);
+
+	if (priv && wav500_dc_of(priv))
+		wav500_dc_quiesce(priv);
+}
+#endif
+
 static struct pci_driver wav500_pci_driver = {
 	.name = "wav500",
 	.id_table = wav500_pci_ids,
 	.probe = wav500_pci_probe,
 	.remove = wav500_pci_remove,
+#ifdef WAV500_DC
+	.shutdown = wav500_pci_shutdown,
+#endif
 };
 module_pci_driver(wav500_pci_driver);
 
 MODULE_DESCRIPTION("Intel/Lantiq WAV500 (gen5b) cfg80211 Wi-Fi driver");
+#ifdef WAV500_DC
+/* MODULE_DESCRIPTION is stripped by this kernel and modpost then warns */
+MODULE_INFO(description, "WAV500 Wi-Fi, DirectConnect stage 6-1/6-2 trial build");
+#endif
 MODULE_LICENSE("GPL");

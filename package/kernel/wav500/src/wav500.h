@@ -147,6 +147,9 @@ struct wav500_mgmt_evt {
 struct thermal_zone_device;
 struct thermal_cooling_device;
 struct wav500_priv;
+struct wav500_dc;
+struct wav500_dc_flow;
+struct wav500_dc_l2;
 
 struct wav500_vif {
 	struct wireless_dev wdev;
@@ -243,6 +246,11 @@ struct wav500_priv {
 	size_t dp_rings_len;
 	bool dp_inited;
 	bool dp_irq_enabled;
+#ifdef WAV500_DC
+	struct wav500_dc *dc;	/* DirectConnect trial, else NULL */
+	struct wav500_dc_flow *dcf;	/* with dc: the packet engine test flow */
+	struct wav500_dc_l2 *dcl2;	/* with dc: bridged frames, probe77 */
+#endif
 	u32 cur_freq;
 	/* Operating channel kept so a scan sweep can restore the AP width. */
 	u32 op_freq;
@@ -319,6 +327,10 @@ struct wav500_priv {
 	u32 tx_data_count;
 	u32 tx_done_count;
 	spinlock_t sta_lock;
+#ifdef WAV500_DC
+	/* the station RX counters have two writers (BSS ring, hook) */
+	spinlock_t sta_rx_lock;
+#endif
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
 	s8 sta_by_sid[WAV500_MAX_SID];
 	struct timer_list sta_link_timer;
@@ -464,6 +476,110 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 			u8 *mac_out, struct station_info *sinfo);
 
+/* wav500_dma.c, also used by the DC receive path */
+void wav500_deliver_eth_frame(struct wav500_priv *priv, u8 hw_vap_id, u8 hw_sid,
+			      const u8 *data, size_t len, bool use_gro);
+
+/*
+ * One source, two modules: WAV500_DC is defined for the DirectConnect build.
+ * In the normal one wav500_dc_of() is a constant NULL, so that the compiler
+ * drops what is behind it, and wav500_dc_stub.h stands in for the calls.
+ */
+#ifdef WAV500_DC
+static inline struct wav500_dc *wav500_dc_of(const struct wav500_priv *priv)
+{
+	return priv->dc;
+}
+
+/* two NAPI contexts count for a station */
+static inline void wav500_dc_sta_rx_lock(struct wav500_priv *priv)
+{
+	if (priv->dc)
+		spin_lock_bh(&priv->sta_rx_lock);
+}
+
+static inline void wav500_dc_sta_rx_unlock(struct wav500_priv *priv)
+{
+	if (priv->dc)
+		spin_unlock_bh(&priv->sta_rx_lock);
+}
+
+/* wav500_dc.c */
+int wav500_dc_create(struct wav500_priv *priv, int slot);
+/* probe78: two slot boot; set before the first create */
+extern bool wav500_dc_two;	/* 0: slot 1 */
+void wav500_dc_register_sysfs(struct wav500_priv *priv);
+void wav500_dc_unregister_sysfs(struct wav500_priv *priv);
+int wav500_dc_setup(struct wav500_priv *priv);
+void wav500_dc_init_msg(struct wav500_priv *priv, u8 *req);
+void wav500_dc_start(struct wav500_priv *priv);
+void wav500_dc_stop(struct wav500_priv *priv);
+bool wav500_dc_keep(struct wav500_priv *priv);
+u32 wav500_dc_irq_mask(struct wav500_priv *priv);
+void wav500_dc_quiesce(struct wav500_priv *priv);
+void wav500_dc_fatal(struct wav500_priv *priv);
+void wav500_dc_note_irq(struct wav500_priv *priv, u32 stat);
+int wav500_dc_tx(struct wav500_priv *priv, struct sk_buff *skb, u32 w0, u32 tid);
+bool wav500_dc_tx_full(struct wav500_priv *priv);
+bool wav500_dc_tx_room(struct wav500_priv *priv);
+u32 wav500_dc_tx_done(struct wav500_priv *priv);
+int wav500_dc_rx(struct wav500_priv *priv, int budget);
+void wav500_dc_fail(struct wav500_priv *priv, const char *why);
+/* stage 5-4, for the UMT steps: dev2soc entries counted, frames returned */
+u32 wav500_dc_rx_count(struct wav500_priv *priv);
+u32 wav500_dc_tx_count(struct wav500_priv *priv);
+/* the radio runs DC and still sends */
+bool wav500_dc_running(struct wav500_priv *priv);
+bool wav500_dc_mix_running(struct wav500_priv *priv);
+/*
+ * probe77, dc_leave: a station goes while mixed mode runs. Process context;
+ * begin says whether to drain and to call end.
+ */
+bool wav500_dc_leave_begin(struct wav500_priv *priv);
+void wav500_dc_leave_drain(struct wav500_priv *priv);
+void wav500_dc_leave_end(struct wav500_priv *priv);
+void wav500_dc_leave_idle(struct wav500_priv *priv);
+int wav500_dc_route_fid(struct wav500_priv *priv, u8 fid);
+bool wav500_dc_has_rxe(struct wav500_priv *priv);
+
+/* wav500_dc_l2.c, probe77: bridged frames without the processor */
+int wav500_dc_l2_create(struct wav500_priv *priv, u8 port);
+void wav500_dc_l2_register_sysfs(struct wav500_priv *priv);
+void wav500_dc_l2_unregister_sysfs(struct wav500_priv *priv);
+void wav500_dc_l2_destroy(struct wav500_priv *priv);
+bool wav500_dc_l2_on(struct wav500_priv *priv);
+void wav500_dc_l2_sta_add(struct wav500_priv *priv, const u8 *mac);
+void wav500_dc_l2_sta_del(struct wav500_priv *priv, const u8 *mac);
+void wav500_dc_l2_off(struct wav500_priv *priv, const char *why);
+void wav500_dc_l2_kick(struct wav500_priv *priv);
+void wav500_dc_l2_auto(struct wav500_priv *priv);
+
+/* wav500_dc_flow.c, stage 6-3a */
+int wav500_dc_flow_create(struct wav500_priv *priv, u8 port);
+void wav500_dc_flow_register_sysfs(struct wav500_priv *priv);
+void wav500_dc_flow_unregister_sysfs(struct wav500_priv *priv);
+void wav500_dc_flow_stop(struct wav500_priv *priv);
+void wav500_dc_flow_sta_gone(struct wav500_priv *priv, const u8 *mac);
+int wav500_dc_flow_format(struct wav500_priv *priv, char *buf, size_t size);
+/* station departures since the radio started, with or without a flow */
+u32 wav500_dc_flow_sta_left(struct wav500_priv *priv);
+int wav500_dc_flow_flush_all(struct wav500_priv *priv);
+/* NULL, or why the hardware must not forward (VLAN, guest network) */
+const char *wav500_dc_net_why(void);
+int wav500_dc_flow_all(struct wav500_priv *priv);
+/* before the firmware is told that a station goes; not with tx_lock held */
+void wav500_dc_flow_sta_leaving(struct wav500_priv *priv);
+/* was a session given a test subif (dc_test_subif) in this boot? */
+bool wav500_dc_flow_test_subif(struct wav500_priv *priv);
+#else
+#include "wav500_dc_stub.h"
+#endif /* WAV500_DC */
+
+/* wav500_pci.c; the order step stops the other radio's firmware */
+void wav500_put_cpus_to_reset(struct wav500_priv *priv);
+int wav500_sta_touch_rx(struct wav500_priv *priv, u8 hw_vap_id, u8 hw_sid,
+			u32 len, __be16 proto, bool *auth_out);
+
 /* wav500_cfg.c */
 extern const struct cfg80211_ops wav500_cfg80211_ops;
 int wav500_cfg_init_wiphy(struct wav500_priv *priv);
@@ -471,5 +587,7 @@ int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
 void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
 bool wav500_any_ap_started(struct wav500_priv *priv);
+/* the VAP an interface of this radio is, or -ENODEV */
+int wav500_netdev_vap(struct wav500_priv *priv, const struct net_device *dev);
 
 #endif /* _WAV500_H_ */

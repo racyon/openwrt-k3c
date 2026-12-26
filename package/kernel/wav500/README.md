@@ -10,8 +10,8 @@ host_interface_gen5b.bin, rx_handler_gen5b.bin, tx_sender_gen5b.bin, and
 host_interface_gen5b_dc_mode0.bin (the DirectConnect firmware interface; the
 tested file has md5 1b0c32d75097f737798183a131e5fa04).
 
-Two builds of the driver are made: src/ (normal, /lib/modules) and src-dc/
-(DirectConnect, /usr/lib/k3c-wifi/dc), both named wav500. /etc/init.d/k3c-wifi
+Two builds are made of src/, both named wav500: the normal one (/lib/modules) and,
+with WAV500_DC=1, DirectConnect (/usr/lib/k3c-wifi/dc). /etc/init.d/k3c-wifi
 loads one of them.
 
 Set up on the router with LuCI (Network, Wireless) or /etc/config/wireless as

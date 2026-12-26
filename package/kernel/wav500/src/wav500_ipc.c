@@ -129,6 +129,14 @@ int wav500_chi_parse(struct wav500_priv *priv)
 			break;
 		}
 
+		if (wav500_dc_of(priv))
+			dev_info(dev, "CHI ext %u len %u: %08x %08x %08x %08x\n",
+			 ext_id, ext_len,
+			 ext_len > 0 ? wav500_r32(priv, off) : 0,
+			 ext_len > 4 ? wav500_r32(priv, off + 4) : 0,
+			 ext_len > 8 ? wav500_r32(priv, off + 8) : 0,
+			 ext_len > 12 ? wav500_r32(priv, off + 12) : 0);
+
 		switch (ext_id) {
 		case WAV500_CHI_EXT_CAL:
 			if (ext_len == 8) {
@@ -274,6 +282,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->radar_enabled = false;
 				priv->cac_active = false;
 				priv->dp_irq_enabled = false;
+				if (wav500_dc_of(priv))
+					wav500_dc_fatal(priv);
 				{
 					int v;
 
@@ -843,6 +853,8 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 	req[0x42] = 1;
 	req[0x43] = priv->radio_idx;
 	req[0x44] = 1; /* rtlog max_nof_streams >= 1 */
+	if (wav500_dc_of(priv))
+		wav500_dc_init_msg(priv, req);
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_DATA_PATH_INIT, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
@@ -1225,6 +1237,16 @@ void wav500_umi_set_bf_auto(struct wav500_priv *priv, u8 vap_id)
 		 ret, rsp[1]);
 }
 
+#ifdef WAV500_DC
+/* probe79, from the diagnostic build: 256-QAM on 2.4 GHz (a vendor extension) */
+static bool vht_2g;
+module_param_named(vht_2g, vht_2g, bool, 0644);
+MODULE_PARM_DESC(vht_2g,
+		 "Offer VHT MCS (256-QAM) to the firmware on 2.4 GHz, read when the access point starts; hostapd needs vendor_vht (N)");
+#else
+#define vht_2g	false
+#endif
+
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -1251,7 +1273,7 @@ int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 	req[0x26] = 0xff;
 	req[0x27] = hweight8(priv->ant_mask) > 3 ? 0xff : 0;
 	/* VHT MCS 0..9 on 4 streams */
-	if (priv->is_5ghz) {
+	if (priv->is_5ghz || vht_2g) {
 		req[0x2e] = hweight8(priv->ant_mask) > 3 ? 0xaa : 0xea;
 		req[0x2f] = 0xff;
 	}

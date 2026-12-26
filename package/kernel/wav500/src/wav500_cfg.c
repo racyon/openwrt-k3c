@@ -231,6 +231,16 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
+		/* DC does not use tx_ring: same stop and recheck, on its own
+		 * count of unreturned frames.
+		 */
+		if (wav500_dc_of(priv)) {
+			netif_stop_queue(ndev);
+			smp_mb();
+			if (wav500_dc_tx_room(priv))
+				netif_wake_queue(ndev);
+			return NETDEV_TX_BUSY;
+		}
 		wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?
 			      priv->tx_ring.count - WAV500_TX_WAKE_HEADROOM :
 			      priv->tx_ring.count - 1;
@@ -255,6 +265,16 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 
 	ndev->stats.tx_packets++;
 	ndev->stats.tx_bytes += len;
+
+	if (wav500_dc_of(priv)) {
+		if (wav500_dc_tx_full(priv)) {
+			netif_stop_queue(ndev);
+			smp_mb();
+			if (wav500_dc_tx_room(priv))
+				netif_wake_queue(ndev);
+		}
+		return NETDEV_TX_OK;
+	}
 
 	/* Proactively pause before the ring completely fills so backpressure
 	 * engages smoothly without hitting the -EBUSY slow path.
@@ -320,6 +340,18 @@ static const struct net_device_ops wav500_netdev_ops = {
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_fill_forward_path = wav500_ndo_fill_forward_path,
 };
+
+#ifdef WAV500_DC
+int wav500_netdev_vap(struct wav500_priv *priv, const struct net_device *dev)
+{
+	const struct wav500_vif *vif;
+
+	if (dev->netdev_ops != &wav500_netdev_ops)
+		return -ENODEV;
+	vif = netdev_priv(dev);
+	return vif->priv == priv ? vif->vap_id : -ENODEV;
+}
+#endif
 
 static u8 wav500_nl_width_to_umi(enum nl80211_chan_width w)
 {
@@ -646,6 +678,8 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	wav500_umi_teardown_vap(priv, vif->vap_id);
 
 	if (!wav500_any_ap_started(priv)) {
+		if (wav500_dc_of(priv))
+			wav500_dc_leave_idle(priv);
 		WRITE_ONCE(priv->radio_on, false);
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
@@ -943,6 +977,8 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct wireless_dev *wdev
 		wav500_umi_remove_sid(priv, sid);
 		return ret;
 	}
+	if (authorized)
+		wav500_dc_l2_sta_add(priv, mac);
 	return 0;
 }
 
@@ -959,6 +995,13 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 			       BIT(NL80211_STA_FLAG_AUTHORIZED));
 
 		wav500_sta_set_authorized(vif->priv, vif->vap_id, mac, auth);
+		if (!auth) {
+			wav500_dc_l2_sta_del(vif->priv, mac);
+			wav500_dc_flow_sta_gone(vif->priv, mac);
+			wav500_dc_leave_end(vif->priv);
+		} else {
+			wav500_dc_l2_sta_add(vif->priv, mac);
+		}
 	}
 	return 0;
 }
@@ -966,12 +1009,37 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 			       const u8 *mac, u16 sid)
 {
+	/* probe77: dc_leave keeps mixed mode for the others; dc_l2 has entries */
+	bool keep = wav500_dc_of(priv) && wav500_dc_leave_begin(priv);
+	bool l2 = wav500_dc_l2_on(priv);
+	int stopped = 0, removed = 0, freed = 0;
+
+	if (keep || l2) {
+		/* no new frames for it: not from the CPU, not by an entry */
+		wav500_sta_set_authorized(priv, vap_id, mac, false);
+		synchronize_net();
+		wav500_dc_l2_sta_del(priv, mac);
+	}
+	if (keep) {
+		/* not by a session either; what is queued goes out first */
+		wav500_dc_flow_sta_gone(priv, mac);
+		wav500_dc_leave_drain(priv);
+	}
+	/* 6-4: nothing queued for it is announced once the firmware is told */
+	wav500_dc_flow_sta_leaving(priv);
 	if (priv->fw_ready) {
-		wav500_umi_stop_sid(priv, sid);
-		wav500_umi_remove_sta(priv, sid);
-		wav500_umi_remove_sid(priv, sid);
+		stopped = wav500_umi_stop_sid(priv, sid);
+		if (keep)
+			wav500_dc_leave_drain(priv);
+		removed = wav500_umi_remove_sta(priv, sid);
+		freed = wav500_umi_remove_sid(priv, sid);
 	}
 	wav500_sta_unregister(priv, vap_id, mac);
+	if (keep) {
+		wav500_dc_leave_end(priv);
+		pr_info("wav500 DC6: leave sid=%u: stop_traffic=%d sta_remove=%d remove_sid=%d\n",
+			sid, stopped, removed, freed);
+	}
 	pr_info("wav500 del_station %pM vap=%u sid=%u: sent=%u done=%u in_use=%d\n",
 		mac, vap_id, sid, priv->tx_data_count, priv->tx_done_count,
 		bitmap_weight(priv->tx_ring.in_use, priv->tx_ring.count));
@@ -2426,6 +2494,22 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 			return -ENOMEM;
 		if (hweight8(priv->ant_mask) < 4)
 			sband->ht_cap.mcs.rx_mask[3] = 0;
+#ifdef WAV500_DC
+		/*
+		 * 256-QAM: hostapd advertises VHT on 2.4 GHz only with
+		 * vendor_vht, and the firmware gets the rates only with vht_2g.
+		 */
+		sband->vht_cap.vht_supported = true;
+		sband->vht_cap.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895 |
+				     IEEE80211_VHT_CAP_RXLDPC |
+				     IEEE80211_VHT_CAP_TXSTBC |
+				     IEEE80211_VHT_CAP_RXSTBC_1 |
+				     IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
+		sband->vht_cap.vht_mcs.rx_mcs_map =
+			cpu_to_le16(hweight8(priv->ant_mask) < 4 ? 0xffea : 0xffaa);
+		sband->vht_cap.vht_mcs.tx_mcs_map =
+			sband->vht_cap.vht_mcs.rx_mcs_map;
+#endif
 		wiphy->bands[NL80211_BAND_2GHZ] = sband;
 	}
 

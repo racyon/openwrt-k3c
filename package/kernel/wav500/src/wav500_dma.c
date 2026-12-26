@@ -461,9 +461,9 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 	u64_stats_update_end(&s->tx_syncp);
 }
 
-static int wav500_sta_touch_rx(struct wav500_priv *priv,
-			       u8 hw_vap_id, u8 hw_sid,
-			       u32 len, __be16 proto, bool *auth_out)
+int wav500_sta_touch_rx(struct wav500_priv *priv,
+			u8 hw_vap_id, u8 hw_sid,
+			u32 len, __be16 proto, bool *auth_out)
 {
 	int idx = (hw_sid < WAV500_MAX_SID) ?
 		  READ_ONCE(priv->sta_by_sid[hw_sid]) : -1;
@@ -483,10 +483,13 @@ static int wav500_sta_touch_rx(struct wav500_priv *priv,
 			WRITE_ONCE(s->last_rx, jiffies);
 			WRITE_ONCE(s->tx_no_rx_since, 0);
 			WRITE_ONCE(s->tx_pkts_since_rx, 0);
+			/* two NAPI contexts call this in DC mode */
+			wav500_dc_sta_rx_lock(priv);
 			u64_stats_update_begin(&s->rx_syncp);
 			s->rx_packets++;
 			u64_stats_add(&s->rx_bytes, len);
 			u64_stats_update_end(&s->rx_syncp);
+			wav500_dc_sta_rx_unlock(priv);
 			return hw_vap_id;
 		}
 	}
@@ -796,7 +799,9 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	 * page_ref_count() drops back to 1.
 	 */
 	priv->tx_ring.buf_stride = WAV500_RX_BUF_SIZE;
-	if (rx_cbm_enable && priv->is_5ghz && xrx500_cbm_zc_available()) {
+	/* DirectConnect needs one page per receive buffer (dc_rx_rd_init) */
+	if (rx_cbm_enable && priv->is_5ghz && !wav500_dc_of(priv) &&
+	    xrx500_cbm_zc_available()) {
 		ret = wav500_ring_alloc_rx_cbm(priv, &priv->rx_ring, data_rd_cnt);
 		if (ret)
 			ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
@@ -818,6 +823,12 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 					rd_idx_off, 0, &priv->rx_ring);
 		wav500_populate_rd_pool(priv, rd_base, rd_esz, rd_dma_off,
 					rd_idx_off, data_rd_cnt, &priv->bss_rx_ring);
+	}
+
+	if (wav500_dc_of(priv)) {
+		ret = wav500_dc_setup(priv);
+		if (ret)
+			goto err_free;
 	}
 
 	wmb();
@@ -866,6 +877,12 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 	wav500_dma_stop_watchdog(priv);
 	priv->dp_irq_enabled = false;
 	priv->dp_inited = false;
+	if (wav500_dc_of(priv)) {
+		wav500_dc_stop(priv);
+		/* the card can still write rings and RX pages: leak them */
+		if (wav500_dc_keep(priv))
+			return;
+	}
 	{
 		u32 i;
 
@@ -897,6 +914,10 @@ void wav500_dma_enable_irqs(struct wav500_priv *priv)
 	if (!priv->dp_inited)
 		return;
 	priv->dp_irq_enabled = true;
+	if (wav500_dc_of(priv)) {
+		wav500_dc_start(priv);
+		return;
+	}
 	wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
 }
 
@@ -1048,8 +1069,11 @@ void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 
 	/* Wait for in-flight lockless BH/RCU readers/writers before slot reuse */
-	if (removed)
+	if (removed) {
 		synchronize_net();
+		/* gone from the table first: flow_add refuses it from here on */
+		wav500_dc_flow_sta_gone(priv, mac);
+	}
 }
 
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
@@ -1277,7 +1301,7 @@ static u32 wav500_reclaim_deferred_rx(struct wav500_priv *priv)
 	return reclaimed;
 }
 
-static void wav500_deliver_eth_frame(struct wav500_priv *priv,
+void wav500_deliver_eth_frame(struct wav500_priv *priv,
 				     u8 hw_vap_id, u8 hw_sid,
 				     const u8 *data, size_t len,
 				     bool use_gro)
@@ -1832,6 +1856,12 @@ static bool wav500_clear_stuck_dp_irqs(struct wav500_priv *priv)
 	 * ring one behind for good. Hence only an unfinished head qualifies,
 	 * and nothing else may be consuming the ring meanwhile.
 	 */
+	/* DirectConnect: the data HD rings are unused and wav500_dc drains
+	 * their counters itself; only the BSS rings can be stuck here.
+	 */
+	if (wav500_dc_of(priv))
+		goto bss;
+
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	tx_gh = wav500_ring_get_hds(priv, tx);
 	if (tx_gh && tx->hds &&
@@ -1848,6 +1878,7 @@ static bool wav500_clear_stuck_dp_irqs(struct wav500_priv *priv)
 		cleared |= 2;
 	}
 
+bss:
 	spin_lock_bh(&priv->dp_lock);
 	brx_gh = wav500_ring_get_hds(priv, brx);
 	if (brx_gh && brx->hds &&
@@ -1885,8 +1916,13 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	bss_tx_work = wav500_drain_bss_tx(priv);
 	spin_unlock_bh(&priv->dp_lock);
 
-	tx_work = wav500_drain_data_tx(priv, budget);
-	rx_work = wav500_drain_data_rx(priv, budget);
+	if (wav500_dc_of(priv)) {
+		tx_work = wav500_dc_tx_done(priv);
+		rx_work = wav500_dc_rx(priv, budget);
+	} else {
+		tx_work = wav500_drain_data_tx(priv, budget);
+		rx_work = wav500_drain_data_rx(priv, budget);
+	}
 	total_work = bss_rx_work + bss_tx_work + tx_work + (u32)rx_work;
 
 	/* Third empty poll in a row with the status still set: look for a
@@ -1902,9 +1938,10 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 
 	if (rx_work < budget && napi_complete_done(napi, rx_work)) {
 		if (priv->dp_irq_enabled) {
+			u32 mask = wav500_dc_of(priv) ? wav500_dc_irq_mask(priv) : 0x2f;
 			u32 stat;
 
-			wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+			wav500_w32(priv, WAV500_IRQ_MASK, mask);
 			/*
 			 * Re-check status after unmasking: under edge-triggered
 			 * MSI, packets arriving before unmask will not trigger
@@ -1912,7 +1949,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			 * Bound consecutive empty reschedules so a stuck ring
 			 * counter can never livelock ksoftirqd at 100% CPU.
 			 */
-			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & mask & 0x0f;
 			if (!stat) {
 				priv->napi_empty_polls = 0;
 			} else if (!give_up) {
@@ -2065,6 +2102,17 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	ac = tid_to_ac[tid];
 
 	skb_len = skb->len;
+	if (wav500_dc_of(priv)) {
+		int ret;
+
+		w0 = ((u32)(vap_id & 0xf) << 8) |
+		     (is_mcast ? 0x4000U | (u32)ac : (u32)(sid & 0xff));
+		ret = wav500_dc_tx(priv, skb, w0, tid);
+		if (!ret && !is_mcast)
+			wav500_sta_touch_tx(priv, sid, skb_len);
+		return ret;
+	}
+
 	dma = dma_map_single(&priv->pdev->dev, skb->data, skb_len,
 			     DMA_TO_DEVICE);
 	if (dma_mapping_error(&priv->pdev->dev, dma))
