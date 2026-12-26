@@ -12,7 +12,11 @@
 
 #include <crypto/aes.h>
 #include <linux/etherdevice.h>
+#include <linux/icmpv6.h>
 #include <linux/ieee80211.h>
+#include <linux/igmp.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/netdevice.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -240,6 +244,69 @@ static int wav500_ndo_stop(struct net_device *ndev)
 	return 0;
 }
 
+static bool wav500_is_group_query(const struct sk_buff *skb)
+{
+	const struct ethhdr *eh = (const void *)skb->data;
+	const u8 *p;
+	u8 b[8];
+
+	if (skb_headlen(skb) < ETH_HLEN || !is_multicast_ether_addr(eh->h_dest))
+		return false;
+	if (eh->h_proto == htons(ETH_P_IP)) {
+		const struct iphdr *iph;
+		struct iphdr buf;
+
+		iph = skb_header_pointer(skb, ETH_HLEN, sizeof(buf), &buf);
+		if (!iph || iph->protocol != IPPROTO_IGMP || iph->ihl < 5)
+			return false;
+		p = skb_header_pointer(skb, ETH_HLEN + iph->ihl * 4, 1, b);
+		return p && *p == IGMP_HOST_MEMBERSHIP_QUERY;
+	}
+	if (eh->h_proto == htons(ETH_P_IPV6)) {
+		/* MLD: always one hop-by-hop header, of 8 bytes */
+		p = skb_header_pointer(skb, ETH_HLEN +
+				       offsetof(struct ipv6hdr, nexthdr), 1, b);
+		if (!p || *p != IPPROTO_HOPOPTS)
+			return false;
+		p = skb_header_pointer(skb, ETH_HLEN + sizeof(struct ipv6hdr),
+				       2, b);
+		if (!p || p[0] != IPPROTO_ICMPV6 || p[1])
+			return false;
+		p = skb_header_pointer(skb, ETH_HLEN + sizeof(struct ipv6hdr) + 8,
+				       1, b);
+		return p && *p == ICMPV6_MGM_QUERY;
+	}
+	return false;
+}
+
+/* The question who still wants a group, to each station by itself as well. A
+ * group frame is sent once and not acknowledged, and a station that saves power
+ * misses many of them; no answer means the bridge cuts it off from the group.
+ */
+static void wav500_group_query_to_stas(struct wav500_vif *vif,
+				       const struct sk_buff *skb)
+{
+	struct wav500_priv *priv = vif->priv;
+	int i;
+
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		const struct wav500_sta_entry *s = &priv->stas[i];
+		struct sk_buff *copy;
+
+		/* paired with wav500_sta_register(), as in wav500_sta_find_tx() */
+		if (!smp_load_acquire(&s->used) ||
+		    READ_ONCE(s->vap_id) != vif->vap_id ||
+		    !READ_ONCE(s->authorized))
+			continue;
+		copy = skb_copy(skb, GFP_ATOMIC);
+		if (!copy)
+			return;
+		ether_addr_copy(copy->data, s->mac);
+		if (wav500_dma_tx_data(priv, vif->vap_id, copy, false))
+			dev_kfree_skb_any(copy);
+	}
+}
+
 static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 					 struct net_device *ndev)
 {
@@ -255,6 +322,9 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
+
+	if (unlikely(wav500_is_group_query(skb)))
+		wav500_group_query_to_stas(vif, skb);
 
 	ret = wav500_dma_tx_data(priv, vif->vap_id, skb, xmit_more);
 	if (ret == -EBUSY) {
@@ -1432,6 +1502,8 @@ static int wav500_cfg_get_station(struct wiphy *wiphy, struct wireless_dev *wdev
 	struct net_device *dev = wdev->netdev;
 	struct wav500_vif *vif = netdev_priv(dev);
 
+	wav500_sta_link_update(vif->priv);
+
 	return wav500_sta_fill_sinfo(vif->priv, vif->vap_id, mac, sinfo);
 }
 
@@ -1441,6 +1513,9 @@ static int wav500_cfg_dump_station(struct wiphy *wiphy, struct wireless_dev *wde
 {
 	struct net_device *dev = wdev->netdev;
 	struct wav500_vif *vif = netdev_priv(dev);
+
+	if (!idx)
+		wav500_sta_link_update(vif->priv);
 
 	return wav500_sta_dump_idx(vif->priv, vif->vap_id, idx, mac, sinfo);
 }

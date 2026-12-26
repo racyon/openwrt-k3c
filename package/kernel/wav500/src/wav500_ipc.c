@@ -10,6 +10,8 @@
  * and synchronous UMI management request/confirm transactions.
  */
 
+#include <linux/bitfield.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/moduleparam.h>
 #include <linux/dma-mapping.h>
@@ -405,6 +407,7 @@ static bool wav500_msg_changes_radio(u16 msg_id)
 	case WAV500_UMI_MAN_GET_TEMPERATURE_REQ:
 	case WAV500_UMI_MAN_GET_STATS_TBL:
 	case WAV500_UMI_MAN_GET_STATS_DATA:
+	case WAV500_UMI_MAN_GET_PHY_STATUS:
 	case WAV500_UMI_MAN_POLL_CLIENT_REQ:
 		return false;
 	}
@@ -1719,6 +1722,267 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 	    priv->vifs[vap_id])
 		priv->vifs[vap_id]->wmm_set = true;
 	return ret;
+}
+
+#define WAV500_STATS_MAX	SZ_32K
+
+void wav500_stats_init(struct wav500_priv *priv)
+{
+	mutex_init(&priv->stats_lock);
+}
+
+/* Filled by WAV500_UMI_MAN_GET_PHY_STATUS, little endian */
+struct wav500_phy_status {
+	u8 noise[4];
+	u8 gain[4];
+	__le16 load;
+	u8 reserved[2];
+	struct {
+		s8 rssi[4];	/* dBm + WAV500_RSSI_OFFSET, one per antenna */
+		__le16 rate;	/* of the last frame, 100 kbit/s */
+		s8 max_rssi;
+		u8 reserved;
+	} sta[WAV500_MAX_SID];
+} __packed;
+
+#define WAV500_RSSI_OFFSET	65
+
+/* Where the rates for sending are in the statistics of the one firmware this
+ * was read from: [station][bandwidth], but the bandwidth itself [station].
+ */
+#define WAV500_STATS_SIZE	20092
+#define WAV500_STATS_MODE	11532
+#define WAV500_STATS_SGI	14220
+#define WAV500_STATS_BW		14732
+#define WAV500_STATS_NSS	15372
+#define WAV500_STATS_MCS	16140
+
+enum { WAV500_MODE_AG, WAV500_MODE_B, WAV500_MODE_HT, WAV500_MODE_VHT };
+
+/* Sends one request that makes the firmware write @sz bytes to stats_buf. */
+static int wav500_stats_fetch(struct wav500_priv *priv, u16 msg, u16 sz)
+{
+	bool phy = msg == WAV500_UMI_MAN_GET_PHY_STATUS;
+	u8 req[8] = { };
+	u8 rsp[8] = { };
+	size_t len = phy ? 8 : 7;
+	int ret;
+
+	lockdep_assert_held(&priv->stats_lock);
+	if (sz < 4 || sz > WAV500_STATS_MAX)
+		return -EOPNOTSUPP;
+	if (!priv->stats_buf)
+		priv->stats_buf = dmam_alloc_coherent(&priv->pdev->dev,
+						      WAV500_STATS_MAX,
+						      &priv->stats_dma,
+						      GFP_KERNEL);
+	if (!priv->stats_buf)
+		return -ENOMEM;
+
+	put_unaligned_le32((u32)priv->stats_dma, &req[0]);
+	put_unaligned_le16(sz, &req[4]);
+	ret = wav500_ipc_send_man_req(priv, msg, 0, req, len, rsp, len, 1000);
+	if (ret)
+		return ret;
+	/* the PHY request has no status, there these are bytes of the size */
+	if (!phy && rsp[6])
+		return -EIO;
+	rmb();
+
+	return 0;
+}
+
+/* The statistics of the firmware, or with @layout the table that says what is
+ * where in them. Returns the number of bytes copied.
+ */
+int wav500_umi_get_stats(struct wav500_priv *priv, bool layout, void *out,
+			 size_t len)
+{
+	u16 sz = layout ? priv->chi.stats_table_size : priv->chi.stats_data_size;
+	int ret;
+
+	guard(mutex)(&priv->stats_lock);
+	ret = wav500_stats_fetch(priv, layout ? WAV500_UMI_MAN_GET_STATS_TBL :
+				 WAV500_UMI_MAN_GET_STATS_DATA, sz);
+	if (ret)
+		return ret;
+	len = min_t(size_t, len, sz);
+	memcpy(out, priv->stats_buf, len);
+
+	return len;
+}
+
+static struct rate_info wav500_rate(u8 mode, u8 bw, bool sgi, u8 mcs, u8 nss)
+{
+	static const u16 ag[] = { 60, 90, 120, 180, 240, 360, 480, 540 };
+	static const u8 bws[] = {
+		RATE_INFO_BW_20, RATE_INFO_BW_40, RATE_INFO_BW_80,
+	};
+	struct rate_info r = { };
+
+	if (bw >= ARRAY_SIZE(bws) || nss > 4)
+		return r;
+	nss = nss ?: 1;
+	if (mode == WAV500_MODE_AG && mcs < ARRAY_SIZE(ag)) {
+		r.legacy = ag[mcs];
+	} else if (mode == WAV500_MODE_HT && mcs < 8) {
+		r.flags = RATE_INFO_FLAGS_MCS;
+		r.mcs = mcs + 8 * (nss - 1);
+	} else if (mode == WAV500_MODE_VHT && mcs < 10) {
+		r.flags = RATE_INFO_FLAGS_VHT_MCS;
+		r.mcs = mcs;
+		r.nss = nss;
+	} else {
+		return r;
+	}
+	r.bw = bws[bw];
+	if (r.flags && sgi)
+		r.flags |= RATE_INFO_FLAGS_SHORT_GI;
+
+	return r;
+}
+
+/* Ask the firmware for signal and rates of all stations, at most once a
+ * second. Under DirectConnect no frame passes here that would tell them.
+ */
+void wav500_sta_link_update(struct wav500_priv *priv)
+{
+	const struct wav500_phy_status *phy;
+	const u8 *st;
+	int i;
+
+	if (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated) ||
+	    READ_ONCE(priv->scanning))
+		return;
+
+	guard(mutex)(&priv->stats_lock);
+	if (priv->link_time && time_before(jiffies, priv->link_time + HZ))
+		return;
+	priv->link_time = jiffies ?: 1;
+
+	if (wav500_stats_fetch(priv, WAV500_UMI_MAN_GET_PHY_STATUS,
+			       sizeof(*phy)))
+		return;
+	phy = priv->stats_buf;
+	scoped_guard(spinlock_irqsave, &priv->sta_lock) {
+		for (i = 0; i < WAV500_MAX_STAS; i++) {
+			struct wav500_sta_entry *s = &priv->stas[i];
+			int a, max = -128;
+
+			if (!s->used || s->sid >= WAV500_MAX_SID)
+				continue;
+			for (a = 0; a < 4; a++) {
+				int v = phy->sta[s->sid].rssi[a];
+
+				v = v > 0 ? v - WAV500_RSSI_OFFSET : -128;
+				s->ant_rssi[a] = v;
+				max = max(max, v);
+			}
+			if (max > -128)
+				WRITE_ONCE(s->last_rssi, max);
+			/* a plain number: no mode, width or streams with it */
+			s->rx_rate = (struct rate_info) {
+				.legacy = le16_to_cpu(phy->sta[s->sid].rate),
+			};
+		}
+	}
+
+	if (priv->chi.stats_data_size != WAV500_STATS_SIZE ||
+	    wav500_stats_fetch(priv, WAV500_UMI_MAN_GET_STATS_DATA,
+			       WAV500_STATS_SIZE))
+		return;
+	st = priv->stats_buf;
+	guard(spinlock_irqsave)(&priv->sta_lock);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		struct wav500_sta_entry *s = &priv->stas[i];
+		u8 bw;
+		int k;
+
+		if (!s->used || s->sid >= WAV500_MAX_SID)
+			continue;
+		bw = st[WAV500_STATS_BW + s->sid];
+		if (bw > 2)
+			continue;
+		k = 3 * s->sid + bw;
+		s->tx_rate = wav500_rate(st[WAV500_STATS_MODE + k], bw,
+					 st[WAV500_STATS_SGI + k],
+					 st[WAV500_STATS_MCS + k],
+					 st[WAV500_STATS_NSS + k]);
+	}
+}
+
+static ssize_t wav500_phy_status_read(struct file *file, char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct wav500_priv *priv = file->private_data;
+	int ret;
+
+	guard(mutex)(&priv->stats_lock);
+	ret = wav500_stats_fetch(priv, WAV500_UMI_MAN_GET_PHY_STATUS,
+				 sizeof(struct wav500_phy_status));
+	if (ret)
+		return ret;
+
+	return simple_read_from_buffer(ubuf, count, ppos, priv->stats_buf,
+				       sizeof(struct wav500_phy_status));
+}
+
+static const struct file_operations wav500_phy_status_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = wav500_phy_status_read,
+};
+
+static ssize_t wav500_stats_read(struct file *file, char __user *ubuf,
+				 size_t count, loff_t *ppos, bool layout)
+{
+	struct wav500_priv *priv = file->private_data;
+	void *buf = kvmalloc(WAV500_STATS_MAX, GFP_KERNEL);
+	ssize_t ret;
+
+	if (!buf)
+		return -ENOMEM;
+	ret = wav500_umi_get_stats(priv, layout, buf, WAV500_STATS_MAX);
+	if (ret > 0)
+		ret = simple_read_from_buffer(ubuf, count, ppos, buf, ret);
+	kvfree(buf);
+
+	return ret;
+}
+
+static ssize_t wav500_stats_data_read(struct file *file, char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	return wav500_stats_read(file, ubuf, count, ppos, false);
+}
+
+static ssize_t wav500_stats_layout_read(struct file *file, char __user *ubuf,
+					size_t count, loff_t *ppos)
+{
+	return wav500_stats_read(file, ubuf, count, ppos, true);
+}
+
+static const struct file_operations wav500_stats_data_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = wav500_stats_data_read,
+};
+
+static const struct file_operations wav500_stats_layout_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = wav500_stats_layout_read,
+};
+
+/* Raw, read with one large block: dd bs=32k. Goes away with the wiphy. */
+void wav500_stats_debugfs(struct wav500_priv *priv)
+{
+	debugfs_create_file("fw_stats", 0400, priv->wiphy->debugfsdir, priv,
+			    &wav500_stats_data_fops);
+	debugfs_create_file("fw_stats_layout", 0400, priv->wiphy->debugfsdir,
+			    priv, &wav500_stats_layout_fops);
+	debugfs_create_file("fw_phy_status", 0400, priv->wiphy->debugfsdir,
+			    priv, &wav500_phy_status_fops);
 }
 
 static void wav500_check_beacon_stats(struct wav500_priv *priv)

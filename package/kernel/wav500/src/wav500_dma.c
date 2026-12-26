@@ -999,6 +999,9 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
+			memset(priv->stas[i].ant_rssi, 0, sizeof(priv->stas[i].ant_rssi));
+			memset(&priv->stas[i].tx_rate, 0, sizeof(priv->stas[i].tx_rate));
+			memset(&priv->stas[i].rx_rate, 0, sizeof(priv->stas[i].rx_rate));
 			if (sid < WAV500_MAX_SID)
 				WRITE_ONCE(priv->sta_by_sid[sid], i);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
@@ -1030,6 +1033,9 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	WRITE_ONCE(priv->stas[free_idx].tx_packets, 0);
 	u64_stats_update_end(&priv->stas[free_idx].tx_syncp);
 	WRITE_ONCE(priv->stas[free_idx].last_rssi, 0);
+	memset(priv->stas[free_idx].ant_rssi, 0, sizeof(priv->stas[free_idx].ant_rssi));
+	memset(&priv->stas[free_idx].tx_rate, 0, sizeof(priv->stas[free_idx].tx_rate));
+	memset(&priv->stas[free_idx].rx_rate, 0, sizeof(priv->stas[free_idx].rx_rate));
 	smp_store_release(&priv->stas[free_idx].used, true);
 	if (sid < WAV500_MAX_SID)
 		WRITE_ONCE(priv->sta_by_sid[sid], free_idx);
@@ -1112,6 +1118,7 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	unsigned long last_rx = READ_ONCE(s->last_rx);
 	s8 rssi = READ_ONCE(s->last_rssi);
 	unsigned int start;
+	int i;
 
 	sinfo->filled = BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
 			BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
@@ -1136,6 +1143,21 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	if (rssi) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 		sinfo->signal = rssi;
+	}
+	for (i = 0; i < ARRAY_SIZE(s->ant_rssi); i++) {
+		if (!s->ant_rssi[i] || s->ant_rssi[i] == -128)
+			continue;
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL);
+		sinfo->chains |= BIT(i);
+		sinfo->chain_signal[i] = s->ant_rssi[i];
+	}
+	if (s->tx_rate.flags || s->tx_rate.legacy) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+		sinfo->txrate = s->tx_rate;
+	}
+	if (s->rx_rate.flags || s->rx_rate.legacy) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+		sinfo->rxrate = s->rx_rate;
 	}
 }
 

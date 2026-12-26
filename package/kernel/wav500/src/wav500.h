@@ -110,6 +110,9 @@ struct wav500_sta_entry {
 	u16 sid;
 	u8 vap_id;
 	s8 last_rssi;
+	/* What the firmware last said about the link, under sta_lock */
+	s8 ant_rssi[4];
+	struct rate_info tx_rate, rx_rate;
 	/* Per-station link liveness & traffic counters (maintained locklessly
 	 * on the datapath; last_notify gates the low-ack notification cooldown).
 	 */
@@ -212,6 +215,14 @@ struct wav500_chi {
 };
 
 struct wav500_priv {
+	/* statistics of the firmware: a buffer that stays, so that a late answer
+	 * never lands in freed memory
+	 */
+	struct mutex stats_lock;
+	void *stats_buf;
+	dma_addr_t stats_dma;
+	unsigned long link_time;	/* of the last wav500_sta_link_update() */
+
 	struct pci_dev *pdev;
 	struct wiphy *wiphy;
 	struct net_device *napi_dev;
@@ -434,6 +445,11 @@ int wav500_umi_get_mib(struct wav500_priv *priv, u16 mib_id,
 int wav500_load_progmodel(struct wav500_priv *priv, const char *filename);
 int wav500_load_cal(struct wav500_priv *priv);
 int wav500_umi_send_rssi_cal(struct wav500_priv *priv);
+int wav500_umi_get_stats(struct wav500_priv *priv, bool layout, void *out,
+			 size_t len);
+void wav500_stats_init(struct wav500_priv *priv);
+void wav500_sta_link_update(struct wav500_priv *priv);
+void wav500_stats_debugfs(struct wav500_priv *priv);
 int wav500_load_psdb(struct wav500_priv *priv);
 int wav500_umi_data_path_init(struct wav500_priv *priv);
 int wav500_umi_hw_dep_cfg(struct wav500_priv *priv, u32 xtal_val);

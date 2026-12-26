@@ -879,6 +879,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 		return ret;
 	}
 
+	wav500_stats_init(priv);
 	ret = wiphy_register(wiphy);
 	if (ret) {
 		if (priv->irq_requested) {
@@ -889,6 +890,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 		wiphy_free(wiphy);
 		return ret;
 	}
+	wav500_stats_debugfs(priv);
 
 	ret = wav500_cfg_register_primary_vif(priv);
 	if (ret) {
