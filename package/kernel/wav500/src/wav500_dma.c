@@ -1867,15 +1867,10 @@ static bool wav500_clear_stuck_dp_irqs(struct wav500_priv *priv)
 	return tx_gh || rx_gh || brx_gh || btx_gh;
 }
 
-static bool poll_by_status;
-module_param(poll_by_status, bool, 0644);
-MODULE_PARM_DESC(poll_by_status,
-		 "Read the interrupt status first and leave the management rings alone while it shows nothing for them (N)");
-
 int wav500_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct wav500_priv *priv = container_of(napi, struct wav500_priv, napi);
-	u32 bss_rx_work = 0, bss_tx_work = 0, tx_work;
+	u32 bss_rx_work, bss_tx_work, tx_work;
 	bool give_up = false;
 	int rx_work = 0;
 	u32 total_work;
@@ -1885,16 +1880,10 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 		return 0;
 	}
 
-	/* one read of the card in place of two; bits 2 and 3: management rings.
-	 * What comes in after it is seen by the recheck below.
-	 */
-	if (!READ_ONCE(poll_by_status) ||
-	    (wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0c)) {
-		spin_lock_bh(&priv->dp_lock);
-		bss_rx_work = wav500_drain_bss_rx(priv);
-		bss_tx_work = wav500_drain_bss_tx(priv);
-		spin_unlock_bh(&priv->dp_lock);
-	}
+	spin_lock_bh(&priv->dp_lock);
+	bss_rx_work = wav500_drain_bss_rx(priv);
+	bss_tx_work = wav500_drain_bss_tx(priv);
+	spin_unlock_bh(&priv->dp_lock);
 
 	tx_work = wav500_drain_data_tx(priv, budget);
 	rx_work = wav500_drain_data_rx(priv, budget);
