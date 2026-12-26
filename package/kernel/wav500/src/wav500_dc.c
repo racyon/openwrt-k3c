@@ -817,7 +817,7 @@ void wav500_dc_quiesce(struct wav500_priv *priv)
 	struct wav500_dc *dc = priv->dc;
 
 	dc->halted = true;
-	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	wav500_irq_kill(priv);
 	dc_break(dc, "shutdown");
 	dc_port_stop(dc);
 	pci_clear_master(priv->pdev);
@@ -850,7 +850,7 @@ void wav500_dc_note_irq(struct wav500_priv *priv, u32 stat)
 		dc->irq_window = jiffies;
 		dc->irq_in_window = 0;
 		dc->st.storm++;
-		wav500_w32(priv, WAV500_IRQ_MASK, wav500_dc_irq_mask(priv));
+		wav500_irq_mask_set(priv, wav500_dc_irq_mask(priv));
 		dev_warn(&priv->pdev->dev,
 			 "DC6: interrupt storm, status=0x%08x mask 0x%x -> 0x%x\n",
 			 stat, was, wav500_dc_irq_mask(priv));
@@ -5044,7 +5044,7 @@ void wav500_dc_start(struct wav500_priv *priv)
 {
 	struct wav500_dc *dc = priv->dc;
 
-	wav500_w32(priv, WAV500_IRQ_MASK, wav500_dc_irq_mask(priv));
+	wav500_irq_mask_set(priv, wav500_dc_irq_mask(priv));
 	if (dc->running || dc->stopping || !dc->handed)
 		return;
 	dc->running = true;

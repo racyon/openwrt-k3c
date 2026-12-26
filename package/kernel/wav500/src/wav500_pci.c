@@ -97,7 +97,7 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 
 	/* Mask data-path ring IRQs until NAPI poll drains & clears them */
 	if (priv->dp_irq_enabled && (stat & mask & 0x0f)) {
-		wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
+		wav500_irq_mask_set(priv, 0x20);
 		napi_schedule(&priv->napi);
 	}
 	return IRQ_HANDLED;
@@ -271,6 +271,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		if (priv->vifs[i]) {
 			priv->vifs[i]->vap_added = false;
 			priv->vifs[i]->vap_activated = false;
+			priv->vifs[i]->beacon_set = false;
+			priv->vifs[i]->wmm_set = false;
 			priv->vifs[i]->ap_started = false;
 		}
 	}
@@ -807,6 +809,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	priv->ant_mask = (ant_mask & 0x0f) ?: 0x0f;
 	spin_lock_init(&priv->ring_lock);
 	spin_lock_init(&priv->ind_lock);
+	spin_lock_init(&priv->irq_mask_lock);
 	spin_lock_init(&priv->dp_lock);
 	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->sta_lock);
@@ -980,7 +983,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	WRITE_ONCE(priv->radio_on, false);
 	WRITE_ONCE(priv->test_ap_active, false);
 	priv->dp_irq_enabled = false;
-	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	wav500_irq_kill(priv);
 	if (priv->irq_requested) {
 		devm_free_irq(&pdev->dev, priv->irq, priv);
 		priv->irq_requested = false;

@@ -791,6 +791,17 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	if (!mgmt_rd_cnt || mgmt_rd_cnt > 256)
 		mgmt_rd_cnt = WAV500_BSS_RING_SIZE;
 
+	/* wav500_populate_rd_pool() writes at these offsets */
+	if (rd_base && rd_esz &&
+	    ((rd_base & 3) || (rd_esz & 3) || (rd_dma_off & 3) ||
+	     (rd_idx_off & 1) || rd_esz > 0x1000 ||
+	     rd_dma_off >= rd_esz || rd_idx_off >= rd_esz ||
+	     (u64)rd_base + (u64)rd_esz * (data_rd_cnt + mgmt_rd_cnt) >
+	     priv->bar0_len)) {
+		dev_err(dev, "RD pool out of bounds\n");
+		return -EIO;
+	}
+
 	/* Data TX uses zero-copy streaming DMA (dma_map_single per skb), so
 	 * no 2 MiB coherent buf_pool is needed for tx_ring.
 	 * Data RX uses one fixed streaming page per slot so DMA addresses in
@@ -918,7 +929,7 @@ void wav500_dma_enable_irqs(struct wav500_priv *priv)
 		wav500_dc_start(priv);
 		return;
 	}
-	wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+	wav500_irq_mask_set(priv, 0x2f);
 }
 
 int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
@@ -1567,7 +1578,9 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 			u64 cookie = ring->cookies[idx];
 			u16 flen = ring->tx_lens[idx];
 			u8 vap_id = ring->tx_vaps[idx];
-			struct wav500_vif *vif = wav500_vif_by_vap(priv, vap_id);
+			/* not the primary one instead: the cookie is of this one */
+			struct wav500_vif *vif =
+				wav500_vif_by_vap_strict(priv, vap_id);
 			const u8 *fbuf = (const u8 *)ring->buf_pool +
 					 idx * ring->buf_stride;
 
@@ -1941,7 +1954,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			u32 mask = wav500_dc_of(priv) ? wav500_dc_irq_mask(priv) : 0x2f;
 			u32 stat;
 
-			wav500_w32(priv, WAV500_IRQ_MASK, mask);
+			wav500_irq_mask_set(priv, mask);
 			/*
 			 * Re-check status after unmasking: under edge-triggered
 			 * MSI, packets arriving before unmask will not trigger
@@ -1956,7 +1969,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 				if (!total_work)
 					priv->napi_empty_polls++;
 				if (napi_schedule_prep(napi)) {
-					wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
+					wav500_irq_mask_set(priv, 0x20);
 					__napi_schedule(napi);
 				}
 			}

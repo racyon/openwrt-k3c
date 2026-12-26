@@ -90,6 +90,7 @@
 #define WAV500_MAN_REQ_SLOT_SIZE	0x1f8	/* 16B hdr + 488B payload */
 #define WAV500_MAN_REQ_HDR_SIZE		0x10
 #define WAV500_MAN_REQ_PAYLOAD_MAX	0x1e8
+#define WAV500_MAN_REQ_MAX_SLOTS	32	/* the firmware offers 2 */
 #define WAV500_MAN_IND_SLOT_SIZE	0x12c	/* 300 bytes */
 
 #define WAV500_RING_TYPE_MASK		0x1f

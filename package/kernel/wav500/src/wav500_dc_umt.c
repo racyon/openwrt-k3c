@@ -969,7 +969,7 @@ static int umt_cmd_order(void)
 		umt.peer_halted = true;
 		WRITE_ONCE(peer->fw_ready, false);
 		peer->dp_irq_enabled = false;
-		wav500_w32(peer, WAV500_IRQ_MASK, 0);
+		wav500_irq_kill(peer);
 		wav500_put_cpus_to_reset(peer);
 	}
 

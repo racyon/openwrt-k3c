@@ -158,6 +158,8 @@ struct wav500_vif {
 	u8 vap_id;
 	bool vap_added;
 	bool vap_activated;	/* ADD_VAP sent, needs REMOVE_VAP */
+	bool beacon_set;	/* both set: the firmware runs its traffic */
+	bool wmm_set;
 	bool ap_started;
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
@@ -365,12 +367,16 @@ struct wav500_priv {
 	struct wav500_chi chi;
 	spinlock_t ring_lock;
 	spinlock_t ind_lock;
+	spinlock_t irq_mask_lock;	/* innermost: IRQ_MASK and irq_dead */
+	bool irq_dead;			/* no interrupt from the card again */
 	struct mutex man_lock;
 	struct completion man_cfm;
 	bool man_pending;
 	u16 man_pending_idx;
 	u16 man_pending_msg_id;
 	u16 man_next_slot;
+	/* requests the firmware has not answered, under ind_lock */
+	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;
@@ -385,6 +391,28 @@ static inline u32 wav500_r32(struct wav500_priv *priv, u32 reg)
 static inline void wav500_w32(struct wav500_priv *priv, u32 reg, u32 val)
 {
 	writel(val, priv->bar0 + reg);
+}
+
+/* Unmasking races with the card being given up on another CPU; that wins. */
+static inline void wav500_irq_mask_set(struct wav500_priv *priv, u32 mask)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->irq_mask_lock, flags);
+	wav500_w32(priv, WAV500_IRQ_MASK, priv->irq_dead ? 0 : mask);
+	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+}
+
+/* For good: the firmware is not started a second time before a reboot. */
+static inline void wav500_irq_kill(struct wav500_priv *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->irq_mask_lock, flags);
+	priv->irq_dead = true;
+	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	wav500_r32(priv, WAV500_IRQ_MASK);	/* post the write */
+	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
 }
 
 /* wav500_ipc.c */

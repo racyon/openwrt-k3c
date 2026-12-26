@@ -200,6 +200,19 @@ static int wav500_ndo_stop(struct net_device *ndev)
 	struct wav500_priv *priv = vif->priv;
 
 	netif_stop_queue(ndev);
+
+	/* cfg80211 frees the request of a scan on this interface right after
+	 * this. stop_ap ends one only when no other AP is left, and is not
+	 * called at all when the AP was not started yet.
+	 */
+	wiphy_lock(priv->wiphy);
+	if (priv->scanning && priv->scan_req &&
+	    priv->scan_req->wdev == &vif->wdev) {
+		wiphy_delayed_work_cancel(priv->wiphy, &priv->scan_work);
+		wav500_scan_finish(priv, true);
+	}
+	wiphy_unlock(priv->wiphy);
+
 	if (priv->open_vifs > 0 && --priv->open_vifs == 0)
 		napi_disable(&priv->napi);
 	return 0;
@@ -318,12 +331,15 @@ static int wav500_ndo_fill_forward_path(struct net_device_path_ctx *ctx,
 					struct net_device_path *path)
 {
 	struct wav500_vif *vif = netdev_priv(ctx->dev);
+	bool authorized;
 	u16 sid;
 
 	if (!vif->ap_started)
 		return -ENOENT;
 
-	if (wav500_sta_find_sid(vif->priv, vif->vap_id, ctx->daddr, &sid) != 0)
+	/* not before the handshake is done: xmit would drop the flow's frames */
+	if (wav500_sta_find_tx(vif->priv, vif->vap_id, ctx->daddr, &sid,
+			       &authorized) || !authorized)
 		return -ENOENT;
 
 	path->type = DEV_PATH_IEEE80211;
@@ -965,6 +981,11 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct wireless_dev *wdev
 	ret = wav500_umi_request_sid(priv, mac, &sid);
 	if (ret)
 		return ret;
+	/* without a sta_by_sid entry nothing it sends would be accepted */
+	if (sid >= WAV500_MAX_SID) {
+		wav500_umi_remove_sid(priv, sid);
+		return -ENOSPC;
+	}
 	ret = wav500_sta_register(priv, mac, sid, vif->vap_id, authorized);
 	if (ret) {
 		wav500_umi_remove_sid(priv, sid);

@@ -87,6 +87,7 @@ int wav500_chi_parse(struct wav500_priv *priv)
 	int ext_count = 0;
 
 	memset(chi, 0, sizeof(*chi));
+	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 
 	chi->ind_ring_off = priv->chi_base[WAV500_CHI_IND_RING_OFF_IDX];
 	chi->ind_ring_cnt = priv->chi_base[WAV500_CHI_IND_RING_CNT_IDX] & 0xffff;
@@ -106,7 +107,15 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		 chi->man_req_bdr_off, chi->man_req_bdr_cnt);
 
 	if (!chi->ind_ring_cnt || !chi->req_ring_cnt ||
-	    !chi->man_req_bdr_cnt || !chi->man_ind_bdr_cnt) {
+	    !chi->man_req_bdr_cnt || !chi->man_ind_bdr_cnt ||
+	    ((chi->ind_ring_off | chi->req_ring_off | chi->man_ind_bdr_off |
+	      chi->man_req_bdr_off) & 3) ||
+	    (u64)chi->ind_ring_off + chi->ind_ring_cnt * 4 > priv->bar0_len ||
+	    (u64)chi->req_ring_off + chi->req_ring_cnt * 4 > priv->bar0_len ||
+	    (u64)chi->man_ind_bdr_off +
+	    chi->man_ind_bdr_cnt * WAV500_MAN_IND_SLOT_SIZE > priv->bar0_len ||
+	    (u64)chi->man_req_bdr_off +
+	    chi->man_req_bdr_cnt * WAV500_MAN_REQ_SLOT_SIZE > priv->bar0_len) {
 		dev_err(dev, "CHI ring parameters invalid\n");
 		return -EIO;
 	}
@@ -124,7 +133,7 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		ext_len = wav500_r32(priv, off + 8);
 		off += 12;
 
-		if (ext_len > 0x200 || (ext_len & 3)) {
+		if (ext_len > 0x200 || (ext_len & 3) || ext_len > 0x1000 - off) {
 			dev_warn(dev, "CHI ext %u invalid len %u\n", ext_id, ext_len);
 			break;
 		}
@@ -239,6 +248,9 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			u16 msg_id = (hdr1 >> 16) & 0xffff;
 
 			priv->man_cfm_count++;
+			/* also a late answer: the slot can be used again */
+			if (idx < WAV500_MAN_REQ_MAX_SLOTS)
+				__clear_bit(idx, priv->man_slot_busy);
 			if (priv->man_pending && idx == priv->man_pending_idx &&
 			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
 				wav500_shram_read_bytes(priv,
@@ -282,6 +294,10 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->radar_enabled = false;
 				priv->cac_active = false;
 				priv->dp_irq_enabled = false;
+				/* nobody would acknowledge it any more: the
+				 * level interrupt would never go away
+				 */
+				wav500_irq_kill(priv);
 				if (wav500_dc_of(priv))
 					wav500_dc_fatal(priv);
 				{
@@ -293,6 +309,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 						if (vif) {
 							vif->vap_added = false;
 							vif->vap_activated = false;
+							vif->beacon_set = false;
+							vif->wmm_set = false;
 							vif->ap_started = false;
 							if (vif->ndev)
 								netif_carrier_off(vif->ndev);
@@ -304,6 +322,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					priv->man_pending = false;
 					complete(&priv->man_cfm);
 				}
+				/* nothing more is given to this firmware */
+				break;
 			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
 				u8 chan = p0 & 0xff;
 				u8 rtype = (p0 >> 8) & 0xff;
@@ -398,7 +418,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	struct wav500_chi *chi = &priv->chi;
 	u8 aligned_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 slot_off, ring_word;
-	u16 slot_idx;
+	u16 slot_idx, nslots, k;
 	unsigned long deadline, flags;
 	int ret = 0;
 
@@ -414,7 +434,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		return -ENODEV;
 	}
 	if ((msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ &&
-	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated))) ||
+	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated) ||
+	      !READ_ONCE(priv->cur_freq) || READ_ONCE(priv->scanning))) ||
 	    ((msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
 	      msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
 	     !READ_ONCE(priv->radio_on))) {
@@ -428,10 +449,34 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		mutex_unlock(&priv->man_lock);
 		return -ENODATA;
 	}
+
+	/* A request that timed out still belongs to the firmware: writing the
+	 * next one over it corrupts both, and its late answer would be taken
+	 * for the answer to the new one.
+	 */
+	nslots = min_t(u16, chi->man_req_bdr_cnt, WAV500_MAN_REQ_MAX_SLOTS);
+	spin_lock_irqsave(&priv->ind_lock, flags);
+	for (k = 0; k < nslots; k++) {
+		slot_idx = (priv->man_next_slot + k) % nslots;
+		if (!test_bit(slot_idx, priv->man_slot_busy))
+			break;
+	}
+	if (k < nslots) {
+		__set_bit(slot_idx, priv->man_slot_busy);
+		priv->man_next_slot = (slot_idx + 1) % nslots;
+	}
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
+	if (k == nslots) {
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "UMI id=0x%04x not sent: firmware left %u requests unanswered, reboot if this stays\n",
+				     msg_id, nslots);
+		mutex_unlock(&priv->man_lock);
+		return -EBUSY;
+	}
+
 	if (wav500_msg_changes_radio(msg_id))
 		priv->chg_jiffies = jiffies;
 
-	slot_idx = priv->man_next_slot++ % chi->man_req_bdr_cnt;
 	slot_off = chi->man_req_bdr_off + slot_idx * WAV500_MAN_REQ_SLOT_SIZE;
 
 	/* Write 16-byte BDR header (msg_id in word 1 bits [31:16]) */
@@ -1000,6 +1045,10 @@ int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable)
 	u8 rsp[4] = { };
 	int ret;
 
+	/* no temperature query before the next SET_CHAN: MAC_FATAL */
+	if (!enable)
+		WRITE_ONCE(priv->cur_freq, 0);
+
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_RADIO_MODE_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret) {
@@ -1033,11 +1082,15 @@ void wav500_umi_deactivate_vap(struct wav500_priv *priv, u8 vap_id)
 	struct wav500_vif *vif =
 		(vap_id < WAV500_MAX_VAPS) ? priv->vifs[vap_id] : NULL;
 	struct device *dev = &priv->pdev->dev;
+	bool traffic;
 	int i, ret;
 
 	if (!vif || !vif->vap_activated)
 		return;
 	vif->vap_activated = false;
+	traffic = vif->beacon_set && vif->wmm_set;
+	vif->beacon_set = false;
+	vif->wmm_set = false;
 
 	/* A failed STOP does not skip REMOVE; dead firmware skips both. */
 	for (i = 0; i < ARRAY_SIZE(msgs); i++) {
@@ -1046,6 +1099,11 @@ void wav500_umi_deactivate_vap(struct wav500_priv *priv, u8 vap_id)
 
 		if (!READ_ONCE(priv->fw_ready))
 			return;
+		/* The firmware does not answer a STOP for a VAP that never had
+		 * traffic: one that only served a scan or a channel check.
+		 */
+		if (msgs[i].id == WAV500_UMI_MAN_STOP_VAP_TRAFFIC_REQ && !traffic)
+			continue;
 		ret = wav500_ipc_send_man_req(priv, msgs[i].id, vap_id,
 					      req, sizeof(req),
 					      rsp, sizeof(rsp), 5000);
@@ -1142,6 +1200,11 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	bw_half = (width == 4) ? 40 : ((20U << (width & 0x1f)) >> 1);
 	low_ch = ieee80211_frequency_to_channel((center_freq + 10) - bw_half);
 	pri_ch = ieee80211_frequency_to_channel(freq);
+	if (low_ch <= 0 || pri_ch < low_ch || ((pri_ch - low_ch) & 3)) {
+		dev_err(dev, "UMI SET_CHAN: bad channel, freq=%u cf1=%u w=%u\n",
+			freq, center_freq, width);
+		return -EINVAL;
+	}
 
 	req[0] = (u8)low_ch;
 	req[2] = width;
@@ -1156,7 +1219,13 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 		return ret;
 	}
 
-	priv->cur_freq = freq;
+	if (rsp[10]) {
+		dev_err(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) refused: status=%02x %02x\n",
+			freq, pri_ch, low_ch, width, rsp[1], rsp[10]);
+		return -EIO;
+	}
+
+	WRITE_ONCE(priv->cur_freq, freq);
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) cfm: status=%02x %02x\n",
 		 freq, pri_ch, low_ch, width, rsp[1], rsp[10]);
 	return 0;
@@ -1578,7 +1647,10 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 
 	dev_dbg(dev, "UMI SET_BEACON(vap=%u dma=%pad len=%zu+%zu) cfm: status=%u\n",
 		vap_id, &vif->beacon_dma, head_len, tail_len, rsp[13]);
-	return rsp[13] ? -EIO : 0;
+	if (rsp[13])
+		return -EIO;
+	vif->beacon_set = true;
+	return 0;
 }
 
 static void wav500_check_inbound_dma(struct wav500_priv *priv)
@@ -1642,6 +1714,10 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 		dev_warn(dev, "UMI SET_WMM (0x040a) failed: %d\n", ret);
 	else
 		dev_info(dev, "UMI SET_WMM (0x040a) cfm: ok\n");
+	/* unanswered: it may have been applied, so teardown sends the STOP */
+	if ((!ret || ret == -ETIMEDOUT) && vap_id < WAV500_MAX_VAPS &&
+	    priv->vifs[vap_id])
+		priv->vifs[vap_id]->wmm_set = true;
 	return ret;
 }
 
@@ -1656,7 +1732,7 @@ static void wav500_check_beacon_stats(struct wav500_priv *priv)
 	u8 rsp[8] = { };
 	int i, diffs = 0, ret;
 
-	if (!sz)
+	if (sz < 4 || sz > SZ_32K || (sz & 3))
 		return;
 	alloc_sz = ALIGN(sz, PAGE_SIZE);
 	buf = dma_alloc_coherent(dev, alloc_sz, &dma, GFP_KERNEL);
