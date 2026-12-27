@@ -324,39 +324,57 @@ static void wav500_populate_rd_pool(struct wav500_priv *priv,
  * recent TX to that specific station means idle / power-save clients (which we
  * are not serving) are never touched -- unlike a global inactivity timer.
  *
- * Enabled by default (validated on-device: no false-positive under sustained
- * 25 MB/s download or 45 s idle; recovers a real cutout in ~15 s). Tune the
- * thresholds at runtime via /sys/module/wav500/parameters/ without
+ * Tune the thresholds at runtime via /sys/module/wav500/parameters/ without
  * recompiling; set sta_link_watchdog=0 to disable.
+ *
+ * K3C: a station that goes without a word while it has power save on leaves its
+ * frames in the card for good, and all stations of the radio share the number
+ * of frames the card may hold. One such phone made the others crawl until
+ * hostapd's inactivity limit (300 s). So the sign is that the radio does not get
+ * rid of its frames. In the normal driver: the ring has not been empty for T,
+ * and this station left frames unanswered. With DirectConnect most frames are
+ * not seen here: the card has not been empty for T, not even at a pause
+ * (wav500_dc_card_look()). A slow or a dozing station can do that too, so this
+ * is a reason to ask, not a verdict.
+ *
+ * Then every station that has been silent for T is asked for. POLL_CLIENT tells
+ * whether the firmware heard a station since it was last asked about it, so one
+ * question is no answer: the first only clears the mark. The station gets a
+ * frame of no meaning, because one that sleeps with nothing to fetch may be
+ * silent for long, and the second question, some seconds later, decides, if the
+ * frames are still held up. A station that is awake and only acknowledges may
+ * not count as heard, so only one goes at a time: the one heard last.
+ *
+ * It needs disassoc_low_ack=1 in hostapd.conf. The work holds the wiphy mutex,
+ * so that no station is removed while the firmware is asked about it.
  */
-/* K3C: off by default. hostapd.conf does not set disassoc_low_ack, so the
- * event has no effect here, and POLL_CLIENT can race station removal.
- */
-static bool sta_link_watchdog_enable;
-static uint sta_link_idle_secs = 10;	/* T: sustained unacked TX window before suspect */
+static bool sta_link_watchdog_enable = true;
+static uint sta_link_idle_secs = 5;	/* T: sustained unacked TX window before suspect */
+static uint sta_link_answer_secs = 5;	/* from the first question to the second */
+#define WAV500_WD_LOOK_SECS	10	/* a pause brought forward: not more often */
+#define WAV500_WD_HOLD_SECS	30	/* the firmware did not answer: leave it alone */
 static uint sta_link_active_secs = 10;	/* W: unicast TX within this window => served */
-static uint sta_link_cooldown_secs = 10;	/* min gap between re-notifying a station */
+static uint sta_link_cooldown_secs = 30;	/* a station that answered is left alone */
 static uint sta_link_min_tx_pkts = 10;	/* min unacked unicast TX packets since last RX */
-static bool sta_link_poll_verify = true;	/* confirm dead via FW POLL_CLIENT(0x0451) */
 
 module_param_named(sta_link_watchdog, sta_link_watchdog_enable, bool, 0644);
 MODULE_PARM_DESC(sta_link_watchdog,
 		 "Per-station link watchdog: send a low-ack (cfg80211_cqm_pktloss_notify) event when a station we are actively TX-ing to stops RX-ing and fails FW POLL_CLIENT. Default 1/on (set 0 to disable).");
 module_param_named(sta_link_idle_secs, sta_link_idle_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_idle_secs,
-		 "T: seconds of sustained unacked unicast TX without RX before a station is suspected dead (default 10).");
+		 "T: seconds of sustained unacked unicast TX without RX before a station is suspected dead (default 5).");
+module_param_named(sta_link_answer_secs, sta_link_answer_secs, uint, 0644);
+MODULE_PARM_DESC(sta_link_answer_secs,
+		 "Seconds a suspected station has to answer a frame before it is taken for gone (default 5).");
 module_param_named(sta_link_active_secs, sta_link_active_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_active_secs,
 		 "W: seconds window in which recent unicast TX marks a station as actively served (default 10).");
 module_param_named(sta_link_cooldown_secs, sta_link_cooldown_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_cooldown_secs,
-		 "Minimum seconds between repeated low-ack notifications for the same station (default 10).");
+		 "Seconds for which a station that answered or was reported is not asked for again (default 30).");
 module_param_named(sta_link_min_tx_pkts, sta_link_min_tx_pkts, uint, 0644);
 MODULE_PARM_DESC(sta_link_min_tx_pkts,
 		 "Minimum unicast TX packets sent without any RX before suspecting a dead link (default 10).");
-module_param_named(sta_link_poll_verify, sta_link_poll_verify, bool, 0644);
-MODULE_PARM_DESC(sta_link_poll_verify,
-		 "Verify suspected dead stations via FW POLL_CLIENT(0x0451) before sending low-ack disassoc (default 1/on).");
 
 /* Gated diagnostics (default off). When on, every low-ack notification is
  * preceded by a dump of the dying station's state, the TX-ring/netdev snapshot,
@@ -368,6 +386,20 @@ static bool sta_link_debug;
 module_param_named(sta_link_debug, sta_link_debug, bool, 0644);
 MODULE_PARM_DESC(sta_link_debug,
 		 "Dump per-station link state, TX-ring/netdev snapshot, last 10s of mgmt frames (incl. PwrMgmt bit) and a FW POLL_CLIENT(0x0451) liveness reply before each low-ack notify. Default 0/off.");
+
+/* For a test: a station's goodbye is not passed on, as if it had been lost. */
+static bool sta_test_deaf;
+module_param(sta_test_deaf, bool, 0644);
+MODULE_PARM_DESC(sta_test_deaf,
+		 "Test: ignore deauth and disassoc frames of stations (default 0)");
+
+static bool wav500_test_unheard(const u8 *f)
+{
+	__le16 fc = cpu_to_le16(get_unaligned_le16(f));
+
+	return READ_ONCE(sta_test_deaf) &&
+	       (ieee80211_is_deauth(fc) || ieee80211_is_disassoc(fc));
+}
 
 static void wav500_poll_client_work(struct work_struct *w)
 {
@@ -541,12 +573,58 @@ static struct net_device *wav500_vif_ndev_by_vap(struct wav500_priv *priv,
 	return vif ? vif->ndev : NULL;
 }
 
+/* @asked: the station was asked for just now; else it has been heard */
+static void wav500_link_wd_mark(struct wav500_priv *priv, const u8 *mac,
+				u8 vap_id, u16 sid, bool asked)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		struct wav500_sta_entry *s = &priv->stas[i];
+
+		if (!s->used || s->vap_id != vap_id || s->sid != sid ||
+		    !wav500_ether_addr_equal(s->mac, mac))
+			continue;
+		if (asked) {
+			s->asked = jiffies ?: 1;
+			break;
+		}
+		s->asked = 0;
+		s->last_notify = jiffies;
+		WRITE_ONCE(s->tx_no_rx_since, 0);
+		WRITE_ONCE(s->tx_pkts_since_rx, 0);
+		break;
+	}
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+}
+
+/*
+ * A frame that no protocol takes; its receiver has to fetch it. By the ring for
+ * management frames: the one for data may be what is held up.
+ */
+static void wav500_link_wd_ask(struct wav500_priv *priv, struct net_device *ndev,
+			       const u8 *mac, u8 vap_id, u16 sid)
+{
+	u8 buf[ETH_ZLEN] __aligned(2) = { };
+	struct ethhdr *eth = (struct ethhdr *)buf;
+
+	ether_addr_copy(eth->h_dest, mac);
+	ether_addr_copy(eth->h_source, ndev->dev_addr);
+	eth->h_proto = htons(ETH_P_802_EX1);
+	/* not sent: later, from the start */
+	wav500_link_wd_mark(priv, mac, vap_id, sid,
+			    !wav500_dma_tx_eapol(priv, vap_id, buf, sizeof(buf)));
+}
+
 static void wav500_link_wd_work(struct work_struct *w)
 {
 	struct wav500_priv *priv = container_of(w, struct wav500_priv, link_wd_work);
+	const typeof(priv->link_wd_cand[0]) *gone = NULL;
+	struct net_device *ndev;
 	unsigned long flags;
-	unsigned long now = jiffies;
-	int n, i;
+	int n, i, j;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	n = min_t(int, priv->link_wd_cand_cnt, WAV500_MAX_STAS);
@@ -557,6 +635,14 @@ static void wav500_link_wd_work(struct work_struct *w)
 
 	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on))
 		goto done;
+	/*
+	 * Not waited for: whoever stops this work may hold it. The timer comes
+	 * round again in a second.
+	 */
+	if (!mutex_trylock(&priv->wiphy->mtx))
+		goto done;
+	if (!wav500_cfg_radio_settled(priv))
+		goto unlock;
 
 	/*
 	 * wav500_sta_link_timer() never mutates link_wd_cand[] while
@@ -566,12 +652,9 @@ static void wav500_link_wd_work(struct work_struct *w)
 	 */
 	for (i = 0; i < n; i++) {
 		const typeof(priv->link_wd_cand[0]) *c = &priv->link_wd_cand[i];
-		struct net_device *ndev;
-		u16 cur_sid = 0;
-		bool still_stale = false;
-		int j;
+		bool here = false, heard = false;
+		u8 alive = 0;
 
-		/* Re-verify the station is still associated and has not RX'd since queued */
 		spin_lock_irqsave(&priv->sta_lock, flags);
 		for (j = 0; j < WAV500_MAX_STAS; j++) {
 			struct wav500_sta_entry *s = &priv->stas[j];
@@ -579,82 +662,97 @@ static void wav500_link_wd_work(struct work_struct *w)
 			if (s->used && s->vap_id == c->vap_id &&
 			    s->sid == c->sid &&
 			    wav500_ether_addr_equal(s->mac, c->mac)) {
-				cur_sid = s->sid;
-				if (READ_ONCE(s->last_rx) == c->last_rx &&
-				    READ_ONCE(s->tx_no_rx_since) != 0)
-					still_stale = true;
+				here = true;
+				heard = READ_ONCE(s->last_rx) != c->last_rx;
 				break;
 			}
 		}
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
-
-		if (!still_stale)
-			continue;
-
-		if (sta_link_poll_verify) {
-			u8 alive = 0;
-			int ret;
-
-			ret = wav500_umi_poll_client(priv, c->vap_id,
-						     cur_sid, &alive);
-			if (ret) {
-				/* FW offline/busy: never false-kick a live client */
-				continue;
-			}
-			if (alive) {
-				/* Station is alive at L2 (e.g. sleeping phone in PS) */
-				spin_lock_irqsave(&priv->sta_lock, flags);
-				for (j = 0; j < WAV500_MAX_STAS; j++) {
-					struct wav500_sta_entry *s = &priv->stas[j];
-
-					if (s->used && s->vap_id == c->vap_id &&
-					    s->sid == c->sid &&
-					    wav500_ether_addr_equal(s->mac, c->mac)) {
-						WRITE_ONCE(s->tx_no_rx_since, 0);
-						WRITE_ONCE(s->tx_pkts_since_rx, 0);
-						break;
-					}
-				}
-				spin_unlock_irqrestore(&priv->sta_lock, flags);
-				dev_dbg(&priv->pdev->dev,
-					"link watchdog: %pM sid=%u alive per FW POLL_CLIENT (skipping kick)\n",
-					c->mac, cur_sid);
-				continue;
-			}
-		}
 
 		ndev = wav500_vif_ndev_by_vap(priv, c->vap_id);
-		if (!ndev)
+		if (!here || !ndev)
 			continue;
+		if (heard) {
+			wav500_link_wd_mark(priv, c->mac, c->vap_id, c->sid,
+					    false);
+			continue;
+		}
+		/* no answer from the firmware: nobody else is to blame */
+		if (wav500_umi_poll_client(priv, c->vap_id, c->sid, &alive)) {
+			WRITE_ONCE(priv->link_wd_hold,
+				   (jiffies + WAV500_WD_HOLD_SECS * HZ) ?: 1);
+			gone = NULL;
+			break;
+		}
+		if (sta_link_debug)
+			dev_info(&priv->pdev->dev,
+				 "link watchdog: %pM sid=%u silent for %u ms: %s question, alive=%u\n",
+				 c->mac, c->sid,
+				 jiffies_to_msecs(jiffies - c->last_rx),
+				 c->asked ? "second" : "first", alive);
+		if (!c->asked) {
+			wav500_link_wd_ask(priv, ndev, c->mac, c->vap_id,
+					   c->sid);
+		} else if (alive) {
+			wav500_link_wd_mark(priv, c->mac, c->vap_id, c->sid,
+					    false);
+		} else {
+			const typeof(*c) *other = c;
 
-		spin_lock_irqsave(&priv->sta_lock, flags);
-		for (j = 0; j < WAV500_MAX_STAS; j++) {
-			struct wav500_sta_entry *s = &priv->stas[j];
-
-			if (s->used && s->vap_id == c->vap_id &&
-			    s->sid == c->sid &&
-			    wav500_ether_addr_equal(s->mac, c->mac)) {
-				s->last_notify = jiffies;
-				break;
+			if (!gone || time_after(c->last_rx, gone->last_rx))
+				swap(gone, other);
+			/* its turn comes if the frames are still held up then */
+			if (other) {
+				ndev = wav500_vif_ndev_by_vap(priv,
+							      other->vap_id);
+				if (ndev)
+					wav500_link_wd_ask(priv, ndev,
+							   other->mac,
+							   other->vap_id,
+							   other->sid);
 			}
 		}
-		spin_unlock_irqrestore(&priv->sta_lock, flags);
-
-		pr_info_ratelimited("wav500 link watchdog: %pM vap=%u sid=%u unacked-TX(%u pkts, >%us) -> low-ack notify\n",
-				    c->mac, c->vap_id, cur_sid,
-				    c->tx_pkts_since_rx, sta_link_idle_secs);
-		if (sta_link_debug)
-			wav500_sta_link_debug_dump(priv, c->mac, cur_sid,
-						   c->vap_id, c->last_tx,
-						   c->last_rx, c->last_notify,
-						   ndev, now);
-		cfg80211_cqm_pktloss_notify(ndev, c->mac, 0, GFP_KERNEL);
 	}
 
+	ndev = gone ? wav500_vif_ndev_by_vap(priv, gone->vap_id) : NULL;
+	if (ndev) {
+		wav500_link_wd_mark(priv, gone->mac, gone->vap_id, gone->sid,
+				    false);
+		dev_info(&priv->pdev->dev,
+			 "link watchdog: %pM (vap %u, sid %u) has left without a word: silent for %u s, its frames hold up the others\n",
+			 gone->mac, gone->vap_id, gone->sid,
+			 jiffies_to_msecs(jiffies - gone->last_rx) / 1000);
+		if (sta_link_debug)
+			wav500_sta_link_debug_dump(priv, gone->mac, gone->sid,
+						   gone->vap_id, gone->last_tx,
+						   gone->last_rx,
+						   gone->last_notify, ndev,
+						   jiffies);
+		cfg80211_cqm_pktloss_notify(ndev, gone->mac, 0, GFP_KERNEL);
+	}
+
+unlock:
+	mutex_unlock(&priv->wiphy->mtx);
 done:
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	priv->link_wd_cand_cnt = 0;
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
+}
+
+/* true: nobody is asked now, and what was asked before means nothing */
+static bool wav500_link_wd_unsettled(struct wav500_priv *priv, unsigned long now)
+{
+	unsigned long hold = READ_ONCE(priv->link_wd_hold);
+	u32 freq = READ_ONCE(priv->cur_freq);
+	bool moved = freq != priv->link_wd_freq;
+
+	priv->link_wd_freq = freq;
+	if (hold && time_after(now, hold)) {
+		WRITE_ONCE(priv->link_wd_hold, 0);
+		hold = 0;
+	}
+	return hold || moved || READ_ONCE(priv->scanning) ||
+	       READ_ONCE(priv->csa_active) || READ_ONCE(priv->cac_active);
 }
 
 static void wav500_sta_link_timer(struct timer_list *t)
@@ -665,64 +763,92 @@ static void wav500_sta_link_timer(struct timer_list *t)
 	unsigned long now = jiffies;
 	unsigned long idle_t = msecs_to_jiffies((u64)sta_link_idle_secs * MSEC_PER_SEC);
 	unsigned long active_w = msecs_to_jiffies((u64)sta_link_active_secs * MSEC_PER_SEC);
+	unsigned long answer_t = msecs_to_jiffies((u64)sta_link_answer_secs * MSEC_PER_SEC);
 	unsigned long cooldown = msecs_to_jiffies((u64)sta_link_cooldown_secs * MSEC_PER_SEC);
 	u32 min_tx = max_t(u32, sta_link_min_tx_pkts, 1);
-	bool kick_work = false;
+	bool dc = wav500_dc_of(priv);
+	bool kick_work = false, look = false;
+	bool stuck, unsettled;
 	int i;
 
-	if (sta_link_watchdog_enable && READ_ONCE(priv->fw_ready) &&
-	    READ_ONCE(priv->radio_on)) {
-		spin_lock_irqsave(&priv->sta_lock, flags);
-		if (priv->link_wd_cand_cnt == 0) {
-			for (i = 0; i < WAV500_MAX_STAS; i++) {
-				struct wav500_sta_entry *s = &priv->stas[i];
-				unsigned long tx_start = READ_ONCE(s->tx_no_rx_since);
-				u32 tx_pkts = READ_ONCE(s->tx_pkts_since_rx);
-				unsigned long last_tx = READ_ONCE(s->last_tx);
-				unsigned long last_rx = READ_ONCE(s->last_rx);
+	if (!READ_ONCE(priv->tx_ring.in_use_cnt))
+		WRITE_ONCE(priv->tx_empty_at, now);
+	if (!sta_link_watchdog_enable || !READ_ONCE(priv->fw_ready) ||
+	    !READ_ONCE(priv->radio_on))
+		goto again;
 
-				if (!s->used || !READ_ONCE(s->authorized))
-					continue;
-				/* Require sustained unacked TX burst: at least
-				 * min_tx packets spanning >= T seconds AFTER TX
-				 * started (so a single packet to a sleeping phone
-				 * after idle never triggers an instant kick).
-				 */
-				if (!tx_start || tx_pkts < min_tx)
-					continue;
-				if (!time_after(now, tx_start + idle_t))
-					continue;
-				/* active: we sent unicast to it within the last W */
-				if (!time_after(last_tx + active_w, now))
-					continue;
-				/* idle: we have heard nothing from it for more than T */
-				if (!time_after(now, last_rx + idle_t))
-					continue;
-				/* cooldown: don't re-notify the same station too often */
-				if (s->last_notify &&
-				    !time_after(now, s->last_notify + cooldown))
-					continue;
-				if (priv->link_wd_cand_cnt < WAV500_MAX_STAS) {
-					int n = priv->link_wd_cand_cnt++;
+	unsettled = wav500_link_wd_unsettled(priv, now);
+	stuck = dc ? wav500_dc_card_stuck(priv, idle_t) :
+		time_after(now, READ_ONCE(priv->tx_empty_at) + idle_t);
 
-					memcpy(priv->link_wd_cand[n].mac, s->mac, ETH_ALEN);
-					priv->link_wd_cand[n].vap_id = s->vap_id;
-					priv->link_wd_cand[n].sid = s->sid;
-					priv->link_wd_cand[n].last_tx = last_tx;
-					priv->link_wd_cand[n].last_rx = last_rx;
-					priv->link_wd_cand[n].last_notify = s->last_notify;
-					priv->link_wd_cand[n].tx_no_rx_since = tx_start;
-					priv->link_wd_cand[n].tx_pkts_since_rx = tx_pkts;
-					kick_work = true;
-				}
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS && !priv->link_wd_cand_cnt; i++)
+		if (unsettled || !stuck)
+			priv->stas[i].asked = 0;
+	if (priv->link_wd_cand_cnt || unsettled)
+		goto unlock;
+
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		struct wav500_sta_entry *s = &priv->stas[i];
+		unsigned long tx_start = READ_ONCE(s->tx_no_rx_since);
+		unsigned long last_tx = READ_ONCE(s->last_tx);
+		unsigned long last_rx = READ_ONCE(s->last_rx);
+		u32 tx_pkts = READ_ONCE(s->tx_pkts_since_rx);
+		int n;
+
+		if (!s->used || !READ_ONCE(s->authorized))
+			continue;
+		if (s->asked) {
+			/* it has some time to answer */
+			if (!time_after(now, s->asked + answer_t))
+				continue;
+			/* and are the frames still held up? */
+			if (dc && !wav500_dc_card_kept(priv, s->asked + answer_t)) {
+				look = true;
+				continue;
 			}
+		} else {
+			if (!time_after(now, last_rx + idle_t))
+				continue;
+			/* cooldown: don't ask for the same station too often */
+			if (s->last_notify &&
+			    !time_after(now, s->last_notify + cooldown))
+				continue;
+			if (!stuck) {
+				look = true;
+				continue;
+			}
+			/*
+			 * The normal driver: at least min_tx frames to it over
+			 * T since it was last heard, the last one within W.
+			 */
+			if (!dc && (!tx_start || tx_pkts < min_tx ||
+				    !time_after(now, tx_start + idle_t) ||
+				    !time_after(last_tx + active_w, now)))
+				continue;
 		}
-		spin_unlock_irqrestore(&priv->sta_lock, flags);
+		n = priv->link_wd_cand_cnt++;
+		memcpy(priv->link_wd_cand[n].mac, s->mac, ETH_ALEN);
+		priv->link_wd_cand[n].vap_id = s->vap_id;
+		priv->link_wd_cand[n].sid = s->sid;
+		priv->link_wd_cand[n].last_tx = last_tx;
+		priv->link_wd_cand[n].last_rx = last_rx;
+		priv->link_wd_cand[n].last_notify = s->last_notify;
+		priv->link_wd_cand[n].asked = s->asked;
+		kick_work = true;
 	}
+unlock:
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+
+	/* it holds back both radios for up to 100 ms */
+	if (look &&
+	    time_after(now, priv->link_wd_look + WAV500_WD_LOOK_SECS * HZ) &&
+	    wav500_dc_card_look(priv, idle_t))
+		priv->link_wd_look = now;
 
 	if (kick_work && priv->link_wd_work_on)
 		schedule_work(&priv->link_wd_work);
-
+again:
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
 }
 
@@ -856,6 +982,9 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	priv->poll_work_on = true;
 	INIT_WORK(&priv->link_wd_work, wav500_link_wd_work);
 	priv->link_wd_cand_cnt = 0;
+	priv->link_wd_hold = 0;
+	priv->link_wd_look = jiffies;
+	priv->tx_empty_at = jiffies;
 	priv->link_wd_work_on = true;
 	timer_setup(&priv->sta_link_timer, wav500_sta_link_timer, 0);
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
@@ -998,6 +1127,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].tx_no_rx_since, 0);
 			WRITE_ONCE(priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
+			priv->stas[i].asked = 0;
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
 			memset(priv->stas[i].ant_rssi, 0, sizeof(priv->stas[i].ant_rssi));
 			memset(&priv->stas[i].tx_rate, 0, sizeof(priv->stas[i].tx_rate));
@@ -1024,6 +1154,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	WRITE_ONCE(priv->stas[free_idx].tx_no_rx_since, 0);
 	WRITE_ONCE(priv->stas[free_idx].tx_pkts_since_rx, 0);
 	priv->stas[free_idx].last_notify = 0;
+	priv->stas[free_idx].asked = 0;
 	u64_stats_update_begin(&priv->stas[free_idx].rx_syncp);
 	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);
 	WRITE_ONCE(priv->stas[free_idx].rx_packets, 0);
@@ -1508,7 +1639,8 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 									rssi_dbm);
 						cfg80211_put_bss(priv->wiphy, bss);
 					}
-				} else if (flen >= 24) {
+				} else if (flen >= 24 &&
+					   !wav500_test_unheard(buf + WAV500_BSS_RX_HDR_LEN)) {
 					const u8 *f = buf + WAV500_BSS_RX_HDR_LEN;
 					u32 freq = priv->cur_freq ? priv->cur_freq :
 						   (priv->is_5ghz ? 5180 : 2437);
@@ -1589,7 +1721,15 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 		 * at full and broke all host mgmt TX (probe responses).
 		 * Consume by get_hds, mirroring the working RX drains.
 		 */
+		/* the firmware writes back which one: a frame for a station
+		 * that is gone stays, and later ones are done before it
+		 */
 		idx = le32_to_cpu(hd->w[4]);
+		if (idx >= ring->count || !test_bit(idx, ring->in_use))
+			priv->bss_unknown++;
+		else if (idx != priv->bss_order[ring->read_idx %
+						WAV500_BSS_RING_SIZE])
+			priv->bss_ooo++;
 		hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
 				      ~WAV500_HD_OWN_BIT);
 		ring->read_idx++;
@@ -1830,6 +1970,8 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 		total_consumed += batch;
 		if (batch)
 			wav500_ring_clear_int(priv, ring, batch);
+		if (!ring->in_use_cnt)
+			WRITE_ONCE(priv->tx_empty_at, jiffies);
 		spin_unlock_irqrestore(&priv->tx_lock, flags);
 
 		for (i = 0; i < batch; i++) {
@@ -2059,6 +2201,7 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 	hd.w[4] = cpu_to_le32(slot);
 
 	priv->tx_mgmt_count++;
+	priv->bss_order[ring->write_idx % WAV500_BSS_RING_SIZE] = slot;
 	wav500_ring_push_hd(priv, ring, &hd);
 	spin_unlock_bh(&priv->dp_lock);
 	return 0;

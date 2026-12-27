@@ -2464,8 +2464,9 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 }
 
 /* POLL_CLIENT (0x0451): ask the firmware whether a station is still alive.
- * Vendor poll_client_req sends the SID (u16) and reads the liveness byte back
- * at response-payload offset 1 (nonzero => FW refreshed the keepalive stamp).
+ * The stock driver's poll_client_req sends the SID in byte 0 and reads the
+ * liveness back from byte 1, no status: nonzero if the station was heard since it was
+ * last asked for (seen here: 1, then 0 a second later for one long gone).
  * This is a blocking IPC call: only call it from process context (a work item),
  * never from the softirq link-watchdog timer.
  */
@@ -2480,6 +2481,7 @@ int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_POLL_CLIENT_REQ,
 				      vap_id, req, sizeof(req), rsp, sizeof(rsp),
 				      2000);
+	dev_dbg(&priv->pdev->dev, "POLL_CLIENT sid=%u: %d, %4ph\n", sid, ret, rsp);
 	if (alive_out)
 		*alive_out = rsp[1];
 	return ret;

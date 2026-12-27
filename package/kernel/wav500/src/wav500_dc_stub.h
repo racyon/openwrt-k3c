@@ -98,6 +98,24 @@ static inline void wav500_dc_leave_drain(struct wav500_priv *priv)
 {
 }
 
+static inline bool wav500_dc_card_stuck(struct wav500_priv *priv,
+					unsigned long since)
+{
+	return false;
+}
+
+static inline bool wav500_dc_card_kept(struct wav500_priv *priv,
+				       unsigned long after)
+{
+	return false;
+}
+
+static inline bool wav500_dc_card_look(struct wav500_priv *priv,
+				       unsigned long since)
+{
+	return false;
+}
+
 static inline void wav500_dc_leave_end(struct wav500_priv *priv)
 {
 }

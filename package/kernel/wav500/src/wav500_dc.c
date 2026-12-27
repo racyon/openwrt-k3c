@@ -579,6 +579,10 @@ struct wav500_dc {
 	const char *cpu_why;
 	u32 skip_run;		/* leader: pauses skipped in a row */
 	ktime_t full_at;	/* the card has been full since; 0: is not */
+	unsigned long card_empty_at;	/* jiffies, when the card last held none */
+	unsigned long card_kept_at;	/* ... and at a pause that it did not pass */
+	bool card_kept;		/* such a pause since it last held none */
+	bool look;		/* a pause is wanted now */
 	bool full_told;
 	u32 full_logged;	/* st.card_full, as last logged */
 	bool skip_told;
@@ -3732,6 +3736,15 @@ static u32 dc_pause_every(const struct wav500_dc *dc)
 		     DC_MIX_PAUSE_MAX_MS);
 }
 
+/* A pause ran out and this card still held frames. Any lock: words, no more. */
+static void dc_card_kept(struct wav500_dc *dc)
+{
+	if (!READ_ONCE(dc->card) && !READ_ONCE(dc_test_busy))
+		return;
+	WRITE_ONCE(dc->card_kept_at, jiffies);
+	WRITE_ONCE(dc->card_kept, true);
+}
+
 /*
  * Leader: the other one did not stop, or its card did not give everything back
  * in time. Without dc_leave that is a verdict about that one; else that one
@@ -3745,6 +3758,8 @@ static void dc_peer_stuck(struct wav500_dc *dc, ktime_t now, bool keep)
 	spin_lock_irqsave(&dc_peer_lock, flags);
 	p = dc_peer(dc);
 	if (p) {
+		if (READ_ONCE(p->hold_ack) == dc->pause_gen)
+			dc_card_kept(p);
 		WRITE_ONCE(p->hold_req, 0);
 		if (!keep) {
 			p->st.pae_pause_fail++;
@@ -3867,6 +3882,15 @@ static void dc_pae_run_log(struct wav500_dc *dc)
  */
 static void dc_pause_skip(struct wav500_dc *dc, ktime_t now)
 {
+	struct wav500_dc *p;
+	unsigned long flags;
+
+	dc_card_kept(dc);
+	spin_lock_irqsave(&dc_peer_lock, flags);
+	p = dc_peer(dc);
+	if (p && dc_announcing(p) && READ_ONCE(p->hold_ack) == dc->pause_gen)
+		dc_card_kept(p);
+	spin_unlock_irqrestore(&dc_peer_lock, flags);
 	dc_peer_hold(dc, 0);
 	dc->st.pause_skip++;
 	dc->pae_pausing = false;
@@ -3935,11 +3959,11 @@ static bool dc_pae_pause(struct wav500_dc *dc, ktime_t now)
 				dc_peer_stuck(dc, now, keep);
 				return false;
 			}
-			dc_peer_hold(dc, 0);
 			if (keep) {
 				dc_pause_skip(dc, now);
 				return false;
 			}
+			dc_peer_hold(dc, 0);
 			s->pae_pause_fail++;
 			dc_pae_run_over(dc, "a pause: the card did not give everything back in time");
 		}
@@ -4032,6 +4056,11 @@ static void dc_pae_step(struct wav500_dc *dc)
 			dc_fallback_locked(dc, ask);
 		}
 		lead = dc_leads(dc);	/* one slot: !dc->mix_drain */
+		if (READ_ONCE(dc->look)) {
+			WRITE_ONCE(dc->look, false);
+			if (lead)
+				dc->pae_pause_due = now;
+		}
 		if (lead) {
 			WRITE_ONCE(dc->hold_req, 0);
 		} else {
@@ -4099,6 +4128,10 @@ static enum hrtimer_restart dc_pae_tick(struct hrtimer *t)
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	if (dc->pae_run_on) {
 		dc_pae_step(dc);
+		if (!dc->card && !READ_ONCE(dc_test_busy)) {
+			WRITE_ONCE(dc->card_empty_at, jiffies);
+			WRITE_ONCE(dc->card_kept, false);
+		}
 		over = !dc->pae_run_on;
 	}
 	more = dc->pae_run_on;
@@ -4219,6 +4252,9 @@ static int dc_mix_on(struct wav500_dc *dc)
 		dc->pae_pausing = false;
 		dc->skip_run = 0;
 		dc->full_at = 0;
+		WRITE_ONCE(dc->card_empty_at, jiffies);
+		WRITE_ONCE(dc->card_kept, false);
+		WRITE_ONCE(dc->look, false);
 		dc->pae_pause_due = ktime_add_ms(dc->pae_run_at,
 						 DC_MIX_PAUSE_EVERY_MS);
 		dc->pae_run_on = true;
@@ -4391,6 +4427,50 @@ void wav500_dc_leave_end(struct wav500_priv *priv)
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	dc->pae_sta_left = wav500_dc_flow_sta_left(priv);
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
+}
+
+/*
+ * For the link watchdog. The card has not been without a frame for longer than
+ * @since, and at a pause in that time it did not give them all back: some
+ * station does not take its frames, or not soon: it is slow, dozes or is gone.
+ */
+bool wav500_dc_card_stuck(struct wav500_priv *priv, unsigned long since)
+{
+	struct wav500_dc *dc = priv->dc;
+
+	return dc && dc_keep_mix(dc) && READ_ONCE(dc->pae_run_on) &&
+	       READ_ONCE(dc->card_kept) &&
+	       time_after(jiffies, READ_ONCE(dc->card_empty_at) + since);
+}
+
+/* was such a pause later than @after? */
+bool wav500_dc_card_kept(struct wav500_priv *priv, unsigned long after)
+{
+	struct wav500_dc *dc = priv->dc;
+
+	return dc && READ_ONCE(dc->card_kept) &&
+	       time_after(READ_ONCE(dc->card_kept_at), after);
+}
+
+/*
+ * Have a pause now if the card has not been without a frame for longer than
+ * @since. Which of the two radios leads the pauses is not known here.
+ */
+bool wav500_dc_card_look(struct wav500_priv *priv, unsigned long since)
+{
+	struct wav500_dc *dc = priv->dc, *p;
+	unsigned long flags;
+
+	if (!dc || !dc_keep_mix(dc) || !READ_ONCE(dc->pae_run_on) ||
+	    !time_after(jiffies, READ_ONCE(dc->card_empty_at) + since))
+		return false;
+	WRITE_ONCE(dc->look, true);
+	spin_lock_irqsave(&dc_peer_lock, flags);
+	p = dc_peer(dc);
+	if (p)
+		WRITE_ONCE(p->look, true);
+	spin_unlock_irqrestore(&dc_peer_lock, flags);
+	return true;
 }
 
 /* before the last access point switches the radio off: nothing left queued */

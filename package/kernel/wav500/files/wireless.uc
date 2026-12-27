@@ -505,6 +505,8 @@ function bss_conf(entry, name) {
 		push(lines, 'ap_isolate=1');
 	if (cfg.maxassoc)
 		push(lines, `max_num_sta=${+cfg.maxassoc}`);
+	// the driver tells when a station is gone without a word
+	push(lines, `disassoc_low_ack=${flag(cfg.disassoc_low_ack, true) ? 1 : 0}`);
 
 	let acl = cfg.macfilter;
 	if (acl == 'allow' || acl == 'deny') {

@@ -513,7 +513,7 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 
 		return sysfs_emit(buf,
 			"ready=%d chi_magic=0x%08x irqs=%u irq_stat=0x%x rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
-			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n"
+			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x ooo=%u unknown=%u\n"
 			"data_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u own_bm=%u qstop=%d done=%u\n"
 			"rx: data_get_hds=%u bss_get_hds=%u\n",
 			READ_ONCE(priv->fw_ready), priv->chi_magic_seen, priv->irq_count,
@@ -522,6 +522,7 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 			gh, READ_ONCE(r->write_idx), r_read,
 			bitmap_weight(r->in_use, r->count), r->count, own,
 			r->doorbell_off, r->get_hds_off,
+			READ_ONCE(priv->bss_ooo), READ_ONCE(priv->bss_unknown),
 			dgh, READ_ONCE(d->write_idx), d_read,
 			bitmap_weight(d->in_use, d->count), d->count, dhead_own,
 			d_own_count,

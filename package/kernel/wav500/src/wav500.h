@@ -121,6 +121,7 @@ struct wav500_sta_entry {
 	unsigned long last_tx;
 	unsigned long tx_no_rx_since;
 	unsigned long last_notify;
+	unsigned long asked;	/* link watchdog: when it was asked for, or 0 */
 	u32 tx_pkts_since_rx;
 	struct u64_stats_sync rx_syncp;
 	struct u64_stats_sync tx_syncp;
@@ -366,9 +367,15 @@ struct wav500_priv {
 		unsigned long last_tx;
 		unsigned long last_rx;
 		unsigned long last_notify;
-		unsigned long tx_no_rx_since;
-		u32 tx_pkts_since_rx;
+		bool asked;		/* this is the second question */
 	} link_wd_cand[WAV500_MAX_STAS];
+	unsigned long link_wd_hold;	/* nobody is asked until then, or 0 */
+	unsigned long link_wd_look;	/* the last pause brought forward */
+	unsigned long tx_empty_at;	/* the data ring held nothing */
+	u32 link_wd_freq;
+	/* management frames done in another order than sent, or not known */
+	u8 bss_order[WAV500_BSS_RING_SIZE];
+	u32 bss_ooo, bss_unknown;
 	int link_wd_cand_cnt;
 	u8 napi_empty_polls;
 	/* Gated diagnostics state (only touched when sta_link_debug=1). */
@@ -590,6 +597,9 @@ bool wav500_dc_mix_running(struct wav500_priv *priv);
 bool wav500_dc_leave_begin(struct wav500_priv *priv);
 void wav500_dc_leave_drain(struct wav500_priv *priv);
 void wav500_dc_leave_end(struct wav500_priv *priv);
+bool wav500_dc_card_stuck(struct wav500_priv *priv, unsigned long since);
+bool wav500_dc_card_kept(struct wav500_priv *priv, unsigned long after);
+bool wav500_dc_card_look(struct wav500_priv *priv, unsigned long since);
 void wav500_dc_leave_idle(struct wav500_priv *priv);
 int wav500_dc_route_fid(struct wav500_priv *priv, u8 fid);
 bool wav500_dc_has_rxe(struct wav500_priv *priv);
