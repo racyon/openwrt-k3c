@@ -530,6 +530,43 @@ int wav500_sta_touch_rx(struct wav500_priv *priv,
 	return -1;
 }
 
+/* A station that joins (authentication, association request): its signal is
+ * wanted when it is added, and it has no entry of its own before that.
+ */
+static void wav500_note_heard(struct wav500_priv *priv, const u8 *f, s8 rssi_dbm)
+{
+	unsigned long lf;
+	int i;
+
+	if (f[0] != 0xb0 && f[0] != 0x00 && f[0] != 0x20)
+		return;
+	spin_lock_irqsave(&priv->mgmt_log_lock, lf);
+	for (i = 0; i < ARRAY_SIZE(priv->heard); i++)
+		if (wav500_ether_addr_equal(priv->heard[i].mac, f + 10))
+			break;
+	if (i == ARRAY_SIZE(priv->heard)) {
+		i = priv->heard_next;
+		priv->heard_next = (i + 1) % ARRAY_SIZE(priv->heard);
+		memcpy(priv->heard[i].mac, f + 10, ETH_ALEN);
+	}
+	priv->heard[i].rssi_dbm = rssi_dbm;
+	spin_unlock_irqrestore(&priv->mgmt_log_lock, lf);
+}
+
+/* in dBm, 0 if it was not heard joining */
+int wav500_heard_rssi(struct wav500_priv *priv, const u8 *mac)
+{
+	unsigned long lf;
+	int i, rssi = 0;
+
+	spin_lock_irqsave(&priv->mgmt_log_lock, lf);
+	for (i = 0; i < ARRAY_SIZE(priv->heard); i++)
+		if (wav500_ether_addr_equal(priv->heard[i].mac, mac))
+			rssi = priv->heard[i].rssi_dbm;
+	spin_unlock_irqrestore(&priv->mgmt_log_lock, lf);
+	return rssi;
+}
+
 static void wav500_sta_touch_rssi(struct wav500_priv *priv, const u8 *mac,
 				  s8 rssi_dbm)
 {
@@ -1569,7 +1606,10 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 				for (a = 1; a < 4; a++)
 					if ((s8)buf[0x50 + a] > rssi)
 						rssi = (s8)buf[0x50 + a];
-				rssi_dbm = clamp_t(int, (int)rssi - 65, -128, 0);
+				rssi_dbm = clamp_t(int, (int)rssi - WAV500_RSSI_OFFSET, -128, 0);
+				if (flen >= 16)
+					wav500_note_heard(priv, buf + WAV500_BSS_RX_HDR_LEN,
+							  (s8)rssi_dbm);
 				if (flen >= 16)
 					wav500_sta_touch_rssi(priv,
 							      buf + WAV500_BSS_RX_HDR_LEN + 10,

@@ -1348,6 +1348,38 @@ MODULE_PARM_DESC(vht_2g,
 #define vht_2g	false
 #endif
 
+/*
+ * How long a frame the firmware may make by packing several into one (A-MSDU).
+ * For an HT station it keeps to 3839 or 4095, but once it has found out by trial
+ * that the station understands 256-QAM (its "QAMplus", on by itself) it goes up
+ * to its general limit of 11454, more than the station said it takes. The stock
+ * driver sets that limit to 3072, two full frames, on every start.
+ */
+static uint max_mpdu_2g = 3072;
+module_param(max_mpdu_2g, uint, 0644);
+MODULE_PARM_DESC(max_mpdu_2g,
+		 "Longest frame in bytes on 2.4 GHz, read when an access point starts (3072)");
+
+void wav500_umi_set_max_mpdu(struct wav500_priv *priv)
+{
+	u32 len = clamp(READ_ONCE(max_mpdu_2g), 2304U, 11454U);
+	u8 req[4] = { };
+	u8 rsp[4] = { };
+	int ret;
+
+	/* no QAMplus on 5 GHz: there the stations' own limits hold */
+	if (priv->is_5ghz)
+		return;
+	put_unaligned_le32(len, req);
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_MAX_MPDU_REQ, 0,
+				      req, sizeof(req), rsp, sizeof(rsp), 5000);
+	if (ret)
+		dev_warn(&priv->pdev->dev, "UMI MAX_MPDU(%u) failed: %d\n",
+			 len, ret);
+	else
+		dev_info(&priv->pdev->dev, "UMI MAX_MPDU(%u) cfm: ok\n", len);
+}
+
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -1773,8 +1805,6 @@ struct wav500_phy_status {
 		u8 reserved;
 	} sta[WAV500_MAX_SID];
 } __packed;
-
-#define WAV500_RSSI_OFFSET	65
 
 /* Where the rates for sending are in the statistics of the one firmware this
  * was read from: [station][bandwidth], but the bandwidth itself [station].
@@ -2387,6 +2417,19 @@ int wav500_umi_stop_sid(struct wav500_priv *priv, u8 vap_id, u16 sid)
 	return rsp[2] ? -EIO : 0;
 }
 
+/*
+ * The firmware lowers the rate of a station that does not answer, for whatever
+ * reason, down to the slowest one it was given. For an HT station on 2.4 GHz that
+ * was 802.11b, a trap: no A-MPDU there, but two frames in one, 12 ms on the air
+ * at 2 Mbit/s and 24 ms at 1. An iPhone answered next to none of them, though it
+ * was a metre away, and without an answer the rate does not rise: 0.1 Mbit/s for
+ * minutes, against 10 and more at the slowest HT rates. HT MCS 0 is the end now.
+ */
+static bool ht_11b;
+module_param(ht_11b, bool, 0644);
+MODULE_PARM_DESC(ht_11b,
+		 "Let the firmware send at 802.11b rates to HT stations, read when a station joins (N)");
+
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params)
 {
@@ -2400,7 +2443,7 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	 * (hw_vap_id, hw_sid) lookup and sta->authorized.
 	 */
 	u8 flags = 0x06;
-	int ret;
+	int ret, rssi;
 
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
 		flags |= 0x08; /* bit 3 = MFP */
@@ -2434,11 +2477,22 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	if (params && params->link_sta_params.supported_rates &&
 	    params->link_sta_params.supported_rates_len) {
 		size_t n = min_t(size_t, params->link_sta_params.supported_rates_len, 32);
-		size_t i;
+		bool no_11b = !priv->is_5ghz && !READ_ONCE(ht_11b) &&
+			      params->link_sta_params.ht_capa;
+		size_t i, k = 0;
 
-		for (i = 0; i < n; i++)
-			req[16 + i] = params->link_sta_params.supported_rates[i] & 0x7f;
-		req[0x3d] = (u8)n;
+		for (i = 0; i < n; i++) {
+			u8 r = params->link_sta_params.supported_rates[i] & 0x7f;
+
+			/* 1, 2, 5.5 and 11 Mbit/s */
+			if (no_11b && (r == 2 || r == 4 || r == 11 || r == 22))
+				continue;
+			req[16 + k++] = r;
+		}
+		if (!k)	/* it knows no other: then these */
+			for (; k < n; k++)
+				req[16 + k] = params->link_sta_params.supported_rates[k] & 0x7f;
+		req[0x3d] = (u8)k;
 	} else if (priv->is_5ghz) {
 		static const u8 r5[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
 
@@ -2484,7 +2538,11 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		memcpy(&req[0x44], &vht->supp_mcs, 8);
 	}
 	req[0x3e] = flags;
-	req[0x3f] = 0;
+	/* The signal it was heard with: the firmware chooses the first rate by
+	 * it. 0 would mean -WAV500_RSSI_OFFSET dBm.
+	 */
+	rssi = wav500_heard_rssi(priv, mac);
+	req[0x3f] = rssi ? (u8)(s8)(rssi + WAV500_RSSI_OFFSET) : 0;
 
 	wav500_umi_hexdump(priv, "STA_ADD", req, sizeof(req));
 
@@ -2494,10 +2552,10 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		dev_err(dev, "UMI STA_ADD(sid=%u %pM) failed: %d\n", sid, mac, ret);
 		return ret;
 	}
-	dev_info(dev, "UMI STA_ADD(vap=%u sid=%u %pM flags=0x%02x aid=%u li=%d) cfm: st=%u\n",
+	dev_info(dev, "UMI STA_ADD(vap=%u sid=%u %pM flags=0x%02x aid=%u li=%d %d dBm) cfm: st=%u\n",
 		 vap_id, sid, mac, flags,
 		 (params && params->aid) ? params->aid : (unsigned)(sid + 1),
-		 params ? params->listen_interval : -1000, rsp[3]);
+		 params ? params->listen_interval : -1000, rssi, rsp[3]);
 	return rsp[3] ? -EIO : 0;
 }
 

@@ -697,6 +697,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	wav500_umi_set_wmm_default(priv, vif->vap_id);
+	wav500_umi_set_max_mpdu(priv);
 	ret = wav500_umi_set_bss(priv, vif->vap_id);
 	if (ret)
 		goto err_rollback;

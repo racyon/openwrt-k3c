@@ -218,6 +218,9 @@ struct wav500_chi {
 	u16 stats_table_size;
 };
 
+/* the firmware gives and takes signals as dBm + this */
+#define WAV500_RSSI_OFFSET	65
+
 struct wav500_priv {
 	/* statistics of the firmware: a buffer that stays, so that a late answer
 	 * never lands in freed memory
@@ -385,6 +388,13 @@ struct wav500_priv {
 	struct wav500_mgmt_evt mgmt_log[WAV500_MGMT_LOG_N];
 	u32 mgmt_log_head;
 	spinlock_t mgmt_log_lock;
+
+	/* who was heard joining lately and how strong, under mgmt_log_lock */
+	struct {
+		u8 mac[ETH_ALEN];
+		s8 rssi_dbm;
+	} heard[8];
+	u8 heard_next;
 	struct work_struct poll_work;
 	u16 poll_sid;
 	u8 poll_vap;
@@ -477,6 +487,8 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 			   const u8 *bssid, const u8 *ssid, size_t ssid_len,
 			   u16 beacon_int);
+int wav500_heard_rssi(struct wav500_priv *priv, const u8 *mac);
+void wav500_umi_set_max_mpdu(struct wav500_priv *priv);
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id);
 void wav500_umi_set_bf_auto(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_set_tpc_default(struct wav500_priv *priv);
