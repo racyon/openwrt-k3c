@@ -1,0 +1,1723 @@
+From: racy <racyon@gmail.com>
+Date: Sun, 27 Dec 2026 21:00:00 +0900
+Subject: [PATCH] net: lantiq: xrx500-cbm: checksums, TSO, receive without copy
+
+The conduits copied every frame twice, once with each checksum computed by the
+processor, and cut large TCP frames in software. That limited what the router
+itself can send and receive (file sharing, speed tests, a proxy) to one core.
+
+Transmit: let the packet MAC fill in the TCP and UDP checksums (PMAC header
+bytes 0 and 1), take frames in fragments, and give large TCP frames to the
+segmentation engine (TOE), new in xrx500-tso.c.
+
+Receive: use the check that the switch has made of the checksums, and pass a
+frame up in the buffer it arrived in, from a page pool. The engine writes it at
+a byte offset of two, so that the IP header is aligned.
+
+Switches: xrx500_cbm.tso, .tx_csum, .rx_csum, .rx_copybreak=2048 (copy every
+frame). Counters: /sys/module/xrx500_cbm/parameters/accel_stats.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/arch/mips/boot/dts/intel-mips/xrx500.dtsi
++++ b/arch/mips/boot/dts/intel-mips/xrx500.dtsi
+@@ -406,6 +406,24 @@
+ 	};
+ 
+ 	/*
++	 * TCP segmentation engine. The conduit driver looks it up; it stays
++	 * disabled so that no platform device is created. One interrupt for each
++	 * of its four command ports: the vendor tree's numbers less 8.
++	 */
++	toe: toe@a2000000 {
++		compatible = "lantiq,toe-xrx500";
++		reg = <0xa2000000 0x20000>;
++		clocks = <&cgu GCLK_TOE>;
++		clock-names = "toe";
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 72 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 73 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 74 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 75 IRQ_TYPE_LEVEL_HIGH>;
++		status = "disabled";
++	};
++
++	/*
+ 	 * Copy engine block; the UMT message units live inside it. Nothing
+ 	 * binds it: it is described so that a module can find the registers,
+ 	 * clocks and interrupts. It stays disabled so that no platform device,
+--- a/drivers/net/ethernet/lantiq/Kconfig
++++ b/drivers/net/ethernet/lantiq/Kconfig
+@@ -43,6 +43,7 @@
+ config INTEL_XRX500_CBM_CONDUIT
+ 	bool "xRX500 buffer-manager conduit network device"
+ 	depends on INTEL_XRX500_BM
++	select PAGE_POOL
+ 	default n
+ 	help
+ 	  Conduit network device for the xRX500 central buffer manager: one
+--- a/drivers/net/ethernet/lantiq/Makefile
++++ b/drivers/net/ethernet/lantiq/Makefile
+@@ -19,4 +19,4 @@
+ # The buffer-manager conduit netdev. Built in, never a module: its transmit
+ # path calls MIPS cache maintenance which is not exported to modules.
+ #
+-obj-$(CONFIG_INTEL_XRX500_CBM_CONDUIT) += xrx500-cbm.o xrx500-mcast.o
++obj-$(CONFIG_INTEL_XRX500_CBM_CONDUIT) += xrx500-cbm.o xrx500-mcast.o xrx500-tso.o
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -37,6 +37,7 @@
+ 
+ #include "hdma.h"
+ #include "hdma_regs.h"
++#include "../xrx500-tso.h"
+ #include <linux/xrx500_dc.h>
+ 
+ /*
+@@ -2144,6 +2145,46 @@
+ }
+ EXPORT_SYMBOL_GPL(hdma_ig192_toe_dma3_reset);
+ 
++/*
++ * One channel of the segmentation engine: stopped, reset, pointed at its @num
++ * descriptors at @desc, which are in the engine's own memory, and started. The
++ * engine counts descriptors as the channel does. Both start at 0 after a reset,
++ * so call this only between a reset of the engine and its first job.
++ */
++int ltq_dma3_chan_start(u32 chan, u32 desc, u32 num)
++{
++	struct dma_ctrl *pctrl = &ltq_dma_controller[DMA3];
++	unsigned long flags;
++	u32 cctrl;
++	int i, err = 0;
++
++	if (!pctrl->membase || chan >= pctrl->chans)
++		return -ENODEV;
++
++	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
++	ltq_dma_w32(pctrl, chan, DMA_CS);
++	cctrl = ltq_dma_r32(pctrl, DMA_CCTRL) &
++		~(DMA_CCTRL_ON | DMA_CCTRL_RST);
++	ltq_dma_w32(pctrl, cctrl, DMA_CCTRL);
++	for (i = 0; i < 1000 &&
++	     (ltq_dma_r32(pctrl, DMA_CCTRL) & DMA_CCTRL_ON); i++)
++		udelay(1);
++	ltq_dma_w32(pctrl, cctrl | DMA_CCTRL_RST, DMA_CCTRL);
++	for (i = 0; i < 1000 &&
++	     (ltq_dma_r32(pctrl, DMA_CCTRL) & DMA_CCTRL_RST); i++)
++		udelay(1);
++	if (ltq_dma_r32(pctrl, DMA_CCTRL) & (DMA_CCTRL_ON | DMA_CCTRL_RST)) {
++		err = -ETIMEDOUT;
++	} else {
++		ltq_dma_w32(pctrl, desc, DMA_CDBA);
++		ltq_dma_w32(pctrl, num, DMA_CDLEN);
++		ltq_dma_w32(pctrl, cctrl | DMA_CCTRL_ON, DMA_CCTRL);
++	}
++	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
++
++	return err;
++}
++
+ int hdma_port_enable(int port_id)
+ {
+ 	const struct port7_chan_desc *tbl;
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -69,10 +69,16 @@
+ #include <net/ip6_route.h>
+ #include <net/ip6_tunnel.h>
+ #include <net/neighbour.h>
++#include <net/page_pool/helpers.h>
+ #include <net/pkt_cls.h>
+ #include <net/rtnetlink.h>
+ 
+ #include <linux/gswip_xrx500_rt.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
++#include <net/ip.h>
++
++#include "xrx500-tso.h"
+ 
+ #include <linux/rcupdate.h>
+ #include <linux/xrx500_dc.h>
+@@ -421,12 +427,10 @@
+ /* Wire format */
+ 
+ /*
+- * Eight-byte switch header prepended to a transmitted frame. The tagging
+- * driver writes it; the conduit needs only its length, to size the segment
+- * and the minimum frame, and to know that the frame it is handed already
+- * carries it.
++ * Eight-byte switch header prepended to a transmitted frame (PMAC_TX_HDR_LEN,
++ * xrx500-tso.h). The tagging driver writes it. The conduit adds the class, and
++ * the request to fill in the checksums, for which the first two bytes are.
+  */
+-#define PMAC_TX_HDR_LEN			8
+ 
+ /*
+  * The switch discards a frame whose Ethernet part is below the minimum
+@@ -459,6 +463,16 @@
+  */
+ #define PMAC_RX_HDR_LEN			8
+ #define PMAC_RX_SPPID_NUM		16
++/*
++ * Byte 0: the switch has checked the IP and TCP or UDP checksums of the frame
++ * whose IP header is at the offset in bits 5..0, and byte 1 says of what kind it
++ * is (as in the other direction). The bit does not say that they were right:
++ * that is bit 19 of descriptor word 1. Not set for fragments and for UDP without
++ * a checksum.
++ */
++#define PMAC_RX0_CHECKED		BIT(6)
++#define PMAC_RX0_IP_OFF			GENMASK(5, 0)
++#define CBM_RXD_DW1_CSUM_BAD		BIT(19)
+ 
+ /* Receive DMA ring */
+ 
+@@ -552,6 +566,7 @@
+  * @polls:      restart-poll invocations.
+  * @noport:     frames offered without a port, which is every frame that did
+  *              not come from a switch port's own network device.
++ * @csum:       frames whose checksum the switch fills in.
+  *
+  * @pops minus @rollbacks is the number of segments handed to the hardware. On
+  * a healthy path that difference grows without bound while the manager's own
+@@ -567,6 +582,7 @@
+ 	u64 wakes;
+ 	u64 polls;
+ 	u64 noport;
++	u64 csum;
+ };
+ 
+ /**
+@@ -578,6 +594,9 @@
+  * @wraps:       times consumption passed the end of the ring.
+  * @malformed:   descriptors whose length or delimiters made no sense.
+  * @drop_noskb:  frames dropped because no socket buffer was available.
++ * @copied:      frames copied out of their ring buffer.
++ * @csum_ok:     frames whose checksums the switch found right.
++ * @csum_bad:    ... and wrong: the stack looks at them itself.
+  */
+ struct xrx500_cbm_rx_stats {
+ 	u64 polls;
+@@ -587,12 +606,23 @@
+ 	u64 wraps;
+ 	u64 malformed;
+ 	u64 drop_noskb;
++	u64 copied;
++	u64 csum_ok;
++	u64 csum_bad;
+ };
+ 
++/*
++ * A ring buffer is half a page of the pool: room in front for the headers the
++ * stack adds, what the engine writes, and the end of a socket buffer, so that
++ * the frame goes up without a copy.
++ */
++#define XRX500_CBM_RX_FRAG		2048U
++#define XRX500_CBM_RX_PAD		NET_SKB_PAD
++
+ /**
+  * struct xrx500_cbm_rx_buf - one ring buffer.
+- * @va:  page-fragment base.
+- * @dma: streaming mapping of the frame area inside it.
++ * @va:  start of the page fragment.
++ * @dma: address of the frame area, %XRX500_CBM_RX_PAD into it.
+  */
+ struct xrx500_cbm_rx_buf {
+ 	void *va;
+@@ -606,6 +636,7 @@
+  * @ring_pa:   bus address of the ring, which is what the engine is given.
+  * @ring_len:  descriptors in the ring.
+  * @buf:       one entry per descriptor.
++ * @pool:      where the buffers come from and go back to.
+  * @next:      descriptor consumption resumes here.
+  * @buf_len:   bytes of a ring buffer the engine may write.
+  * @boff:      byte offset requested of the engine inside a ring buffer.
+@@ -622,6 +653,7 @@
+ 	dma_addr_t ring_pa;
+ 	unsigned int ring_len;
+ 	struct xrx500_cbm_rx_buf *buf;
++	struct page_pool *pool;
+ 	unsigned int next;
+ 	unsigned int buf_len;
+ 	unsigned int boff;
+@@ -685,6 +717,7 @@
+ 	unsigned int eg_num;
+ 
+ 	struct timer_list restart;
++	struct xrx500_tso *tso;
+ 
+ 	struct xrx500_cbm_stats stats;
+ 	unsigned int force_empty;
+@@ -774,10 +807,30 @@
+  * reads back the offset the engine reports either way, so any value here is
+  * safe.
+  */
+-static unsigned int rx_boff;
++static unsigned int rx_boff = NET_IP_ALIGN;
+ module_param(rx_boff, uint, 0644);
+ MODULE_PARM_DESC(rx_boff, "byte offset requested of the receive engine");
+ 
++/*
++ * A frame up to this length is copied into a socket buffer of its own, which
++ * is cheaper than another ring buffer and keeps less memory busy. 2048: all.
++ */
++static unsigned int rx_copybreak = 256;
++module_param(rx_copybreak, uint, 0644);
++MODULE_PARM_DESC(rx_copybreak, "longest received frame to copy (2048: every one)");
++
++static bool rx_csum = true;
++module_param(rx_csum, bool, 0644);
++MODULE_PARM_DESC(rx_csum, "use the switch's check of received checksums");
++
++static bool tx_csum = true;
++module_param(tx_csum, bool, 0644);
++MODULE_PARM_DESC(tx_csum, "let the switch fill in checksums");
++
++static bool tso = true;
++module_param(tso, bool, 0644);
++MODULE_PARM_DESC(tso, "let the segmentation engine cut large TCP frames");
++
+ /* Give up consuming the ring after this many malformed descriptors (0 = never). */
+ static unsigned int rx_errcap = 0;
+ module_param(rx_errcap, uint, 0644);
+@@ -1610,6 +1663,9 @@
+  */
+ #define XRX500_CBM_RESTART_WATERMARK	8
+ 
++/* What the segmentation engine leaves in the pool for everything else */
++#define XRX500_CBM_TSO_RESERVE		512
++
+ static void xrx500_cbm_restart(struct timer_list *t)
+ {
+ 	struct xrx500_cbm *priv = timer_container_of(priv, t, restart);
+@@ -1733,6 +1789,132 @@
+ 	return GSWIP_XRX500_RT_TC_UP_NORMAL;
+ }
+ 
++/*
++ * Can the switch fill in the checksums of this frame? It was tried with an IPv4
++ * header without options and an IPv6 header without extensions, TCP and UDP,
++ * with and without one VLAN tag. skb->data is the switch header.
++ */
++static bool xrx500_cbm_csum_fits(const struct sk_buff *skb)
++{
++	int noff = skb_network_offset(skb);
++	int toff = skb_checksum_start_offset(skb);
++	u8 proto;
++
++	if (skb->encapsulation ||
++	    (noff != PMAC_TX_HDR_LEN + ETH_HLEN &&
++	     noff != PMAC_TX_HDR_LEN + VLAN_ETH_HLEN) ||
++	    toff < noff + (int)sizeof(struct iphdr) ||
++	    (int)skb_headlen(skb) < toff + (int)sizeof(struct udphdr))
++		return false;
++
++	if (ip_hdr(skb)->version == 4) {
++		if (toff != noff + (int)sizeof(struct iphdr) ||
++		    ip_hdr(skb)->ihl != 5 || ip_is_fragment(ip_hdr(skb)))
++			return false;
++		proto = ip_hdr(skb)->protocol;
++	} else if (ip_hdr(skb)->version == 6) {
++		if (toff != noff + (int)sizeof(struct ipv6hdr))
++			return false;
++		proto = ipv6_hdr(skb)->nexthdr;
++	} else {
++		return false;
++	}
++
++	return (proto == IPPROTO_TCP &&
++		skb->csum_offset == offsetof(struct tcphdr, check)) ||
++	       (proto == IPPROTO_UDP &&
++		skb->csum_offset == offsetof(struct udphdr, check));
++}
++
++/* @frame is the copy in the segment. The switch wants the fields to be 0. */
++static void xrx500_cbm_csum_request(const struct sk_buff *skb, u8 *frame)
++{
++	int noff = skb_network_offset(skb);
++	int toff = skb_checksum_start_offset(skb);
++	bool v6 = toff - noff == sizeof(struct ipv6hdr);
++	bool udp = skb->csum_offset == offsetof(struct udphdr, check);
++
++	frame[0] = PMAC_TX0_CSUM | noff;
++	frame[1] = ((toff - noff) / 4) << PMAC_TX1_IP_WORDS |
++		   (v6 ? PMAC_TX1_IPV6 : 0) | (udp ? PMAC_TX1_UDP : 0);
++	if (!v6)
++		put_unaligned_be16(0, frame + noff +
++				   offsetof(struct iphdr, check));
++	put_unaligned_be16(0, frame + toff + skb->csum_offset);
++}
++
++/* What is refused here the stack does itself, before the frame gets to us */
++static netdev_features_t xrx500_cbm_features_check(struct sk_buff *skb,
++						   struct net_device *ndev,
++						   netdev_features_t features)
++{
++	struct xrx500_cbm *priv = netdev_priv(ndev);
++
++	if (skb->ip_summed == CHECKSUM_PARTIAL &&
++	    (!READ_ONCE(tx_csum) || !xrx500_cbm_csum_fits(skb)))
++		return features & ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
++
++	if (skb_is_gso(skb) &&
++	    (!READ_ONCE(tso) || !xrx500_tso_ready(priv->tso) ||
++	     !xrx500_tso_fits(skb)))
++		features &= ~NETIF_F_GSO_MASK;
++
++	return features;
++}
++
++static u32 xrx500_cbm_tx_dw1(const struct xrx500_cbm_egress *eg)
++{
++	return ((eg->dp_port << CBM_TXD_DW1_EP_SHIFT) & CBM_TXD_DW1_EP_MASK) |
++	       (CBM_TXD_DW1_COLOR_GREEN << CBM_TXD_DW1_COLOR_SHIFT);
++}
++
++/*
++ * The pool is too empty, for everything or (@txq) for a large frame: the release
++ * poll opens the queues again. Under xrx500_cbm_tx_lock.
++ */
++static void xrx500_cbm_tx_wait(struct xrx500_cbm *priv,
++			       struct netdev_queue *txq)
++{
++	priv->stats.stops++;
++	if (txq)
++		netif_tx_stop_queue(txq);
++	else
++		netif_tx_stop_all_queues(priv->ndev);
++	if (!READ_ONCE(priv->closing))
++		mod_timer(&priv->restart, jiffies + XRX500_CBM_RESTART_DELAY);
++}
++
++/* A frame for the segmentation engine, which takes its segments by itself */
++static netdev_tx_t xrx500_cbm_xmit_tso(struct xrx500_cbm *priv,
++				       const struct xrx500_cbm_egress *eg,
++				       struct sk_buff *skb, u16 queue)
++{
++	struct netdev_queue *txq = netdev_get_tx_queue(priv->ndev, queue);
++	u32 segs = skb->len / skb_shinfo(skb)->gso_size + 1;
++	u8 class = 0;
++
++	if (xrx500_cbm_free_segs(priv) < segs + XRX500_CBM_TSO_RESERVE) {
++		scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock)
++			xrx500_cbm_tx_wait(priv, txq);
++		return NETDEV_TX_BUSY;
++	}
++	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN)
++		class = xrx500_cbm_tx_class(skb);
++
++	switch (xrx500_tso_xmit(priv->tso, skb, txq, xrx500_cbm_tx_dw1(eg),
++				class)) {
++	case 0:
++		return NETDEV_TX_OK;
++	case -EBUSY:
++		return NETDEV_TX_BUSY;
++	default:
++		/* it broke after the feature check; TCP sends this again */
++		dev_kfree_skb_any(skb);
++		dev_core_stats_tx_dropped_inc(priv->ndev);
++		return NETDEV_TX_OK;
++	}
++}
++
+ static netdev_tx_t xrx500_cbm_xmit(struct sk_buff *skb,
+ 				   struct net_device *ndev)
+ {
+@@ -1742,10 +1924,11 @@
+ 	u32 seg_pa = 0;
+ 	u32 data_pa;
+ 	u32 total;
+-	u32 dw1, dw3;
++	u32 dw3;
+ 	u32 desc;
+ 	u32 pid;
+ 	u16 queue;
++	bool csum;
+ 	u8 *buf;
+ 
+ 	/*
+@@ -1770,16 +1953,23 @@
+ 	}
+ 	eg = &priv->eg[queue - 1];
+ 
+-	if (skb_linearize(skb))
+-		goto drop;
+-
+-	if (skb->len < XRX500_CBM_MIN_FRAME &&
+-	    skb_padto(skb, XRX500_CBM_MIN_FRAME))
+-		goto drop_nofree;
+-	if (skb->len < XRX500_CBM_MIN_FRAME)
+-		skb_put(skb, XRX500_CBM_MIN_FRAME - skb->len);
++	if (skb_is_gso(skb)) {
++		if (!xrx500_tso_ready(priv->tso) || !xrx500_tso_fits(skb))
++			goto drop;
++		return xrx500_cbm_xmit_tso(priv, eg, skb, queue);
++	}
++	/* not past the frame that the segmentation engine has of this queue */
++	if (xrx500_tso_holds(priv->tso, netdev_get_tx_queue(ndev, queue)))
++		return NETDEV_TX_BUSY;
++
++	csum = skb->ip_summed == CHECKSUM_PARTIAL;
++	if (csum && !xrx500_cbm_csum_fits(skb)) {
++		if (skb_checksum_help(skb))
++			goto drop;
++		csum = false;
++	}
+ 
+-	total = skb->len;
++	total = max_t(u32, skb->len, XRX500_CBM_MIN_FRAME);
+ 	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE)
+ 		goto drop;
+ 
+@@ -1804,11 +1994,7 @@
+ 		 * frame is simply dropped.
+ 		 */
+ 		if (!seg_pa) {
+-			priv->stats.stops++;
+-			netif_tx_stop_all_queues(ndev);
+-			if (!READ_ONCE(priv->closing))
+-				mod_timer(&priv->restart,
+-					  jiffies + XRX500_CBM_RESTART_DELAY);
++			xrx500_cbm_tx_wait(priv, NULL);
+ 			spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
+ 			return NETDEV_TX_BUSY;
+ 		}
+@@ -1816,7 +2002,18 @@
+ 		goto drop;
+ 	}
+ 
+-	memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
++	if (skb_copy_bits(skb, 0, buf + XRX500_CBM_TX_OFFSET, skb->len)) {
++		xrx500_cbm_seg_put(priv, pid, seg_pa);
++		spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
++		goto drop;
++	}
++	if (total > skb->len)
++		memset(buf + XRX500_CBM_TX_OFFSET + skb->len, 0,
++		       total - skb->len);
++	if (csum) {
++		xrx500_cbm_csum_request(skb, buf + XRX500_CBM_TX_OFFSET);
++		priv->stats.csum++;
++	}
+ 	/* the low half of byte 2 of the switch header, which the tagger left 0 */
+ 	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN)
+ 		buf[XRX500_CBM_TX_OFFSET + 2] |= xrx500_cbm_tx_class(skb);
+@@ -1830,22 +2027,19 @@
+ 
+ 	data_pa = seg_pa + XRX500_CBM_TX_OFFSET;
+ 
+-	dw1 = ((eg->dp_port << CBM_TXD_DW1_EP_SHIFT) &
+-	       CBM_TXD_DW1_EP_MASK) |
+-	      (CBM_TXD_DW1_COLOR_GREEN << CBM_TXD_DW1_COLOR_SHIFT);
+ 	dw3 = CBM_TXD_DW3_SOP | CBM_TXD_DW3_EOP |
+ 	      ((data_pa & 0x7) << CBM_TXD_DW3_BYTE_OFF_SHIFT) |
+ 	      (total & CBM_TXD_DW3_LEN_MASK);
+ 
+ 	desc = eqm_cpu_off(pid, CBM_EQM_IGP_DESC0);
+ 	cbm_w32(priv->eqm, desc + 0x0, 0);
+-	cbm_w32(priv->eqm, desc + 0x4, dw1);
++	cbm_w32(priv->eqm, desc + 0x4, xrx500_cbm_tx_dw1(eg));
+ 	cbm_w32(priv->eqm, desc + 0x8, data_pa & ~0x7U);
+ 	wmb();  /* publish the descriptor body before the commit word */
+ 	cbm_w32(priv->eqm, desc + 0xC, dw3);
+ 	wmb();  /* make the commit globally visible */
+ 
+-	dev_sw_netstats_tx_add(ndev, 1, skb->len);
++	dev_sw_netstats_tx_add(ndev, 1, total);
+ 	spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
+ 
+ 	dev_consume_skb_any(skb);
+@@ -1853,7 +2047,6 @@
+ 
+ drop:
+ 	dev_kfree_skb_any(skb);
+-drop_nofree:
+ 	dev_core_stats_tx_dropped_inc(ndev);
+ 	return NETDEV_TX_OK;
+ }
+@@ -2094,12 +2287,11 @@
+  * @idx:  descriptor index, which is also the ring buffer index.
+  * @d:    the descriptor, already read out of the ring and checked.
+  *
+- * The frame is copied into a socket buffer rather than handed up on the ring
+- * buffer itself. The switch header is eight bytes and the engine addresses
+- * memory in eight-byte units, so a frame's Ethernet header can be aligned
+- * for the engine or aligned for the network layer, but not for both; on this
+- * architecture an unaligned network header is a fault rather than a slowdown,
+- * so the copy is what makes the alignment right.
++ * A long frame goes up in its ring buffer, and the descriptor gets another one.
++ * The engine writes it at a byte offset of two (rx_boff), which puts the network
++ * header behind the switch header and the Ethernet header on a word boundary: on
++ * this architecture an unaligned one is a fault. A short frame is copied, and so
++ * is every frame if there is no other buffer, or with another offset.
+  *
+  * The frame is handed up with the switch header still in front of it: the
+  * tagging driver reads the source port out of it and pulls it, and the helper
+@@ -2107,6 +2299,72 @@
+  * first six bytes behind it, which is the offset that driver expects to find
+  * it at. The source port is decoded here only to be counted.
+  */
++static int xrx500_cbm_rx_buf_get(struct xrx500_cbm_rx *rx,
++				 struct xrx500_cbm_rx_buf *buf)
++{
++	unsigned int off;
++	struct page *page;
++
++	page = page_pool_dev_alloc_frag(rx->pool, &off, XRX500_CBM_RX_FRAG);
++	if (!page)
++		return -ENOMEM;
++	buf->va = page_address(page) + off;
++	buf->dma = page_pool_get_dma_addr(page) + off + XRX500_CBM_RX_PAD;
++	return 0;
++}
++
++/* The frame in its ring buffer, and a new buffer in the ring; or NULL */
++static struct sk_buff *xrx500_cbm_rx_build(struct xrx500_cbm_rx *rx,
++					   struct xrx500_cbm_rx_buf *buf,
++					   u32 boff, u32 len)
++{
++	struct xrx500_cbm_rx_buf fresh;
++	struct sk_buff *skb;
++
++	if (xrx500_cbm_rx_buf_get(rx, &fresh))
++		return NULL;
++	skb = napi_build_skb(buf->va, XRX500_CBM_RX_FRAG);
++	if (!skb) {
++		page_pool_free_va(rx->pool, fresh.va, true);
++		return NULL;
++	}
++	skb_mark_for_recycle(skb);
++	skb_reserve(skb, XRX500_CBM_RX_PAD + boff);
++	__skb_put(skb, len);
++	*buf = fresh;
++	return skb;
++}
++
++/*
++ * Did the switch find the checksums right, and are they the ones the stack looks
++ * at first? @frame starts with the switch header.
++ */
++static bool xrx500_cbm_rx_csum(struct xrx500_cbm_rx *rx, const u8 *frame,
++			       u32 len, u32 dw1)
++{
++	u32 off = PMAC_RX_HDR_LEN + FIELD_GET(PMAC_RX0_IP_OFF, frame[0]);
++	const u8 *ip = frame + off;
++	bool v6 = frame[1] & PMAC_TX1_IPV6;
++	u8 proto;
++
++	if (!(frame[0] & PMAC_RX0_CHECKED) ||
++	    (off != PMAC_RX_HDR_LEN + ETH_HLEN &&
++	     off != PMAC_RX_HDR_LEN + VLAN_ETH_HLEN) ||
++	    len < off + sizeof(struct ipv6hdr) ||
++	    get_unaligned_be16(ip - 2) != (v6 ? ETH_P_IPV6 : ETH_P_IP))
++		return false;
++	proto = v6 ? ip[offsetof(struct ipv6hdr, nexthdr)] :
++		     ip[offsetof(struct iphdr, protocol)];
++	if (proto != (frame[1] & PMAC_TX1_UDP ? IPPROTO_UDP : IPPROTO_TCP))
++		return false;
++	if (dw1 & CBM_RXD_DW1_CSUM_BAD) {
++		rx->stats.csum_bad++;
++		return false;
++	}
++	rx->stats.csum_ok++;
++	return true;
++}
++
+ static void xrx500_cbm_rx_one(struct xrx500_cbm *priv, unsigned int idx,
+ 			      const struct xrx500_cbm_rxd *d)
+ {
+@@ -2115,8 +2373,9 @@
+ 	u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d->ctl);
+ 	u32 boff = FIELD_GET(CBM_RXD_CTL_BOFF, d->ctl);
+ 	struct net_device *ndev = priv->ndev;
+-	struct sk_buff *skb;
++	struct sk_buff *skb = NULL;
+ 	const u8 *frame;
++	bool csum;
+ 	u32 sppid;
+ 
+ 	/*
+@@ -2131,7 +2390,7 @@
+ 	dma_sync_single_range_for_cpu(priv->dev, buf->dma, 0, boff + len,
+ 				      DMA_FROM_DEVICE);
+ 
+-	frame = (const u8 *)buf->va + boff;
++	frame = (const u8 *)buf->va + XRX500_CBM_RX_PAD + boff;
+ 	rx->stats.bytes += len;
+ 
+ 	sppid = frame[2] >> 4;
+@@ -2146,14 +2405,22 @@
+ 	    priv == xrx500_cbm_conduit[1] && xrx500_cbm_conduit[0])
+ 		ndev = xrx500_cbm_conduit[0]->ndev;
+ 
+-	skb = napi_alloc_skb(&rx->napi, len);
++	csum = READ_ONCE(rx_csum) && xrx500_cbm_rx_csum(rx, frame, len, d->dw1);
++
++	if (len > READ_ONCE(rx_copybreak) && boff == NET_IP_ALIGN)
++		skb = xrx500_cbm_rx_build(rx, buf, boff, len);
+ 	if (!skb) {
+-		rx->stats.drop_noskb++;
+-		dev_core_stats_rx_dropped_inc(ndev);
+-		return;
++		skb = napi_alloc_skb(&rx->napi, len);
++		if (!skb) {
++			rx->stats.drop_noskb++;
++			dev_core_stats_rx_dropped_inc(ndev);
++			return;
++		}
++		memcpy(skb_put(skb, len), frame, len);
++		rx->stats.copied++;
+ 	}
+-
+-	memcpy(skb_put(skb, len), frame, len);
++	if (csum)
++		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
+ 	if (unlikely(READ_ONCE(xrx500_wlan_rx_mask) & BIT(sppid)) &&
+ 	    xrx500_wlan_rx(priv, skb, sppid, d)) {
+@@ -2228,10 +2495,10 @@
+ 		}
+ 
+ 		/*
+-		 * The buffer goes back to a device that does not snoop the
+-		 * caches, so it is handed over here rather than where the
+-		 * frame is consumed: a descriptor this driver rejected is
+-		 * rearmed too, and that path never looked at the buffer.
++		 * The buffer, the same or a new one, goes to a device that does
++		 * not snoop the caches, so it is handed over here rather than
++		 * where the frame is consumed: a descriptor this driver
++		 * rejected is rearmed too.
+ 		 */
+ 		dma_sync_single_range_for_device(priv->dev, rx->buf[idx].dma, 0,
+ 						 rx->buf_len, DMA_FROM_DEVICE);
+@@ -2282,16 +2549,16 @@
+ 	unsigned int i;
+ 
+ 	if (rx->buf) {
+-		for (i = 0; i < rx->ring_len; i++) {
+-			if (!rx->buf[i].va)
+-				continue;
+-			dma_unmap_single(priv->dev, rx->buf[i].dma,
+-					 rx->buf_len, DMA_FROM_DEVICE);
+-			kfree(rx->buf[i].va);
+-		}
++		for (i = 0; i < rx->ring_len; i++)
++			if (rx->buf[i].va)
++				page_pool_free_va(rx->pool, rx->buf[i].va,
++						  false);
+ 		kfree(rx->buf);
+ 		rx->buf = NULL;
+ 	}
++	/* what the stack still holds comes back to it later */
++	page_pool_destroy(rx->pool);
++	rx->pool = NULL;
+ 
+ 	if (rx->ring) {
+ 		dma_free_coherent(priv->dev,
+@@ -2308,8 +2575,8 @@
+  * The coherent allocator is what the ring has to come from: on this platform
+  * it returns an uncached mapping and refuses any page the uncached window
+  * does not reach, which is exactly the constraint a descriptor ring is under.
+- * The frame buffers have no such constraint and are ordinary allocations
+- * mapped for the device, so they may live anywhere in memory.
++ * The frame buffers have no such constraint: they are halves of pages of a pool,
++ * which keeps the pages mapped, and may live anywhere in memory.
+  *
+  * Return: 0 on success, negative errno otherwise.
+  */
+@@ -2318,8 +2585,23 @@
+ 	struct xrx500_cbm_rx *rx = &priv->rx;
+ 	unsigned int len = READ_ONCE(rx_ring_size);
+ 	unsigned int boff = READ_ONCE(rx_boff);
++	struct page_pool_params pool = {
++		.flags = PP_FLAG_DMA_MAP,	/* the ring syncs what it uses */
++		.nid = NUMA_NO_NODE,
++		.dev = priv->dev,
++		.napi = &rx->napi,
++		.netdev = priv->ndev,
++		.dma_dir = DMA_FROM_DEVICE,
++	};
+ 	unsigned int i;
+ 
++	BUILD_BUG_ON(PAGE_SIZE < 2 * XRX500_CBM_RX_FRAG);
++	BUILD_BUG_ON(!IS_ALIGNED(XRX500_CBM_RX_PAD, L1_CACHE_BYTES));
++	BUILD_BUG_ON(XRX500_CBM_RX_PAD +
++		     ALIGN(PMAC_RX_HDR_LEN + VLAN_ETH_FRAME_LEN + ETH_FCS_LEN +
++			   FIELD_MAX(CBM_RXD_CTL_BOFF), L1_CACHE_BYTES) >
++		     SKB_WITH_OVERHEAD(XRX500_CBM_RX_FRAG));
++
+ 	/* Both are writable, so each is sampled once and then validated. */
+ 	if (len < CBM_RX_RING_MIN || len > CBM_RX_RING_MAX) {
+ 		netdev_err(priv->ndev, "receive ring size %u out of range\n",
+@@ -2361,27 +2643,26 @@
+ 	if (!rx->ring)
+ 		return -ENOMEM;
+ 
++	pool.pool_size = rx->ring_len;
++	rx->pool = page_pool_create(&pool);
++	if (IS_ERR(rx->pool)) {
++		rx->pool = NULL;
++		goto err;
++	}
++
+ 	rx->buf = kcalloc(rx->ring_len, sizeof(*rx->buf), GFP_KERNEL);
+ 	if (!rx->buf)
+ 		goto err;
+ 
+ 	for (i = 0; i < rx->ring_len; i++) {
++		if (xrx500_cbm_rx_buf_get(rx, &rx->buf[i]))
++			goto err;
+ 		/*
+-		 * A slab allocation of this size is aligned to a cache line
+-		 * and occupies whole lines, which is what a buffer mapped for
+-		 * a device that does not snoop the caches has to be.
++		 * The device does not snoop the caches. The frame area starts
++		 * on a cache line, and what shares its last one is not in use.
+ 		 */
+-		rx->buf[i].va = kmalloc(rx->buf_len, GFP_KERNEL);
+-		if (!rx->buf[i].va)
+-			goto err;
+-
+-		rx->buf[i].dma = dma_map_single(priv->dev, rx->buf[i].va,
+-						rx->buf_len, DMA_FROM_DEVICE);
+-		if (dma_mapping_error(priv->dev, rx->buf[i].dma)) {
+-			kfree(rx->buf[i].va);
+-			rx->buf[i].va = NULL;
+-			goto err;
+-		}
++		dma_sync_single_range_for_device(priv->dev, rx->buf[i].dma, 0,
++						 rx->buf_len, DMA_FROM_DEVICE);
+ 
+ 		xrx500_cbm_rxd_arm(&rx->ring[i], rx->buf[i].dma, rx->boff,
+ 				   rx->buf_len - rx->boff);
+@@ -2539,7 +2820,8 @@
+ 	ltq_dma_chan_desc_free(priv->rx_chan);
+ 
+ 	for (i = 0; i < rx->ring_len; i++)
+-		xrx500_cbm_rxd_arm(&rx->ring[i], rx->buf[i].dma, rx->boff,
++		/* no byte offset: the frames only pass through this memory */
++		xrx500_cbm_rxd_arm(&rx->ring[i], rx->buf[i].dma, 0,
+ 				   rx->buf_len);
+ 
+ 	ret = ltq_dma_chan_desc_cfg(priv->rx_chan, rx->ring_pa, rx->ring_len);
+@@ -2614,6 +2896,7 @@
+ 		napi_schedule(&priv->rx.napi);
+ 	}
+ 
++	xrx500_tso_open(priv->tso);
+ 	netif_tx_start_all_queues(ndev);
+ 	/*
+ 	 * The conduit's link is the switch's CPU port, which has no
+@@ -2632,6 +2915,8 @@
+ 	WRITE_ONCE(priv->closing, true);
+ 	netif_carrier_off(ndev);
+ 	netif_tx_disable(ndev);
++	xrx500_tso_close(priv->tso);
++	netif_tx_disable(ndev);		/* a job that ended just now woke them */
+ 
+ 	/*
+ 	 * The release poll rearms itself, and it cannot be shut down here:
+@@ -4185,6 +4470,7 @@
+ 	.ndo_stop = xrx500_cbm_stop,
+ 	.ndo_start_xmit = xrx500_cbm_xmit,
+ 	.ndo_select_queue = xrx500_cbm_select_queue,
++	.ndo_features_check = xrx500_cbm_features_check,
+ 	.ndo_setup_tc = xrx500_cbm_setup_tc,
+ 	.ndo_set_mac_address = eth_mac_addr,
+ 	.ndo_validate_addr = eth_validate_addr,
+@@ -4192,6 +4478,39 @@
+ 
+ /* Parameter callbacks */
+ 
++static int xrx500_cbm_accel_get(char *buf, const struct kernel_param *kp)
++{
++	struct xrx500_tso_stats s;
++	unsigned int i;
++	int n = 0;
++
++	guard(spinlock_irqsave)(&xrx500_cbm_tx_lock);
++	for (i = 0; i < ARRAY_SIZE(xrx500_cbm_conduit); i++) {
++		const struct xrx500_cbm *priv = xrx500_cbm_conduit[i];
++
++		if (!priv)
++			continue;
++		xrx500_tso_get_stats(priv->tso, &s);
++		n += scnprintf(buf + n, PAGE_SIZE - n,
++			       "%s: tso %s jobs=%llu segs=%llu bytes=%llu busy=%u errors=%u late=%u; tx csum=%llu stops=%llu free=%u; rx frames=%llu copied=%llu csum_ok=%llu csum_bad=%llu nomem=%llu\n",
++			       netdev_name(priv->ndev), s.dead ? "off" : "on",
++			       s.jobs, s.segs, s.bytes, s.busy, s.errors,
++			       s.late, priv->stats.csum, priv->stats.stops,
++			       cbm_r32(priv->fsqm[0], FSQM_OFSC) &
++			       FSQM_OFSC_MASK,
++			       priv->rx.stats.delivered, priv->rx.stats.copied,
++			       priv->rx.stats.csum_ok, priv->rx.stats.csum_bad,
++			       priv->rx.stats.drop_noskb);
++	}
++	return n;
++}
++
++static const struct kernel_param_ops xrx500_cbm_accel_ops = {
++	.get = xrx500_cbm_accel_get,
++};
++module_param_cb(accel_stats, &xrx500_cbm_accel_ops, NULL, 0444);
++MODULE_PARM_DESC(accel_stats, "checksums, segmentation engine and receive buffers");
++
+ static int xrx500_cbm_set_force_empty(const char *val,
+ 				      const struct kernel_param *kp)
+ {
+@@ -4573,6 +4892,17 @@
+ 	ndev->ethtool_ops = &xrx500_cbm_ethtool_ops;
+ 	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 	ndev->needed_headroom = 0;
++	/*
++	 * The ports of the switch take the features for frames with a VLAN tag
++	 * for their own, so what is here is what TCP sees. Large frames are
++	 * worth it even without the engine: they are cut here instead of at the
++	 * port, after everything else has been done once for all of it.
++	 */
++	ndev->hw_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
++			    NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_TSO_ECN |
++			    NETIF_F_TSO_MANGLEID;
++	ndev->features |= ndev->hw_features;
++	ndev->vlan_features = ndev->hw_features;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = XRX500_CBM_MAX_MTU;
+ 	ndev->mtu = ETH_DATA_LEN;
+@@ -4581,12 +4911,14 @@
+ 	netif_carrier_off(ndev);
+ 
+ 	xrx500_cbm_conduit[index] = priv;
++	priv->tso = xrx500_tso_get(ndev, dev, index);
+ 
+ 	ret = register_netdev(ndev);
+ 	if (ret) {
+ 		dev_err(dev, "register_netdev: %d\n", ret);
+ 		scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock)
+ 			xrx500_cbm_conduit[index] = NULL;
++		xrx500_tso_put(priv->tso);
+ 		goto err_qidt;
+ 	}
+ 
+@@ -4632,6 +4964,7 @@
+ 	}
+ 	rtnl_unlock();
+ 	xrx500_cbm_relay_cancel();
++	xrx500_tso_put(priv->tso);
+ 
+ 	/*
+ 	 * The completion callback is held by the receive controller's driver,
+--- /dev/null
++++ b/drivers/net/ethernet/lantiq/xrx500-tso.c
+@@ -0,0 +1,749 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * TCP segmentation engine (TOE) of the xRX500, for the conduits.
++ *
++ * The engine reads one large TCP frame from memory, cuts it into segments and
++ * puts them into buffer manager segments itself, which it enqueues through
++ * enqueue port 9. The checksums are left to the packet MAC, as for any other
++ * frame: the switch header in front of the frame asks for them, and the engine
++ * copies that header to each segment.
++ *
++ * Seen on the device (there is no manual):
++ *  - A frame may be given in pieces, at any alignment. The engine first collects
++ *    them in a buffer (word 4 of the command). The command queue took 16 pieces
++ *    without a wait.
++ *  - It numbers the segments and sets the lengths. CWR goes out in the first
++ *    segment only, but PSH and FIN in all of them, and the IP identification is
++ *    the same in all of them. So the last segment is a job of its own when it
++ *    has to carry a flag, and only frames that must not be fragmented are taken.
++ *  - The engine and its DMA channels both count descriptors. Reset one without
++ *    the other and it stands still. They are reset together, once, here.
++ *  - The completion interrupt needs its bit set in INT_EN and clear in INT_MASK.
++ *  - The result register is empty after it has been read once, and a job does not
++ *    end before the result of the one in front of it has been read. So each job
++ *    has its interrupt, also the first of two.
++ *
++ * One job per command port at a time. The transmit queue it came from is stopped
++ * meanwhile: that keeps the order, and TCP sees when its data is really gone.
++ */
++
++#include <linux/bits.h>
++#include <linux/cleanup.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/tcp.h>
++#include <linux/timer.h>
++#include <linux/xrx500_dc.h>
++#include <net/ip.h>
++
++#include "xrx500-tso.h"
++
++/* Command registers of a port */
++#define TOE_CMD(p, w)		((p) * 0x20 + (w) * 4)
++#define  TOE_CMD0_SPHY		BIT(31)		/* addresses are physical */
++#define  TOE_CMD0_DPHY		BIT(30)
++#define  TOE_CMD0_IE		BIT(29)
++#define  TOE_CMD0_GATHER	BIT(25)
++#define  TOE_CMD0_LAST		BIT(24)
++#define  TOE_CMD0_CHUNK		(2U << 20)	/* the vendor's choice */
++#define  TOE_CMD5_TIRQ		BIT(30)
++#define  TOE_CMD5_FREE		BIT(31)		/* the port takes a command */
++#define TOE_RES1(p)		(0x104 + (p) * 0x20)
++#define  TOE_RES1_DONE		BIT(31)
++#define  TOE_RES1_ERR		(BIT(30) | BIT(29))
++#define TOE_GCTRL		0x200
++#define  TOE_GCTRL_EN		BIT(0)
++#define  TOE_GCTRL_PORT(p)	BIT(1 + (p))
++#define  TOE_GCTRL_RST		BIT(16)
++#define  TOE_GCTRL_RESET	0x00040000U	/* what it reads after a reset */
++#define  TOE_GCTRL_ENDI_W	BIT(19)
++#define TOE_HDR_BASE0		0x220
++#define TOE_HDR_BASE1		0x224
++#define TOE_INT_MASK		0x1044
++#define TOE_INT_EN		0x1048
++#define TOE_INT_STAT		0x104c		/* 3..0: ports; 16: any */
++#define  TOE_INT_ANY		BIT(16)
++#define TOE_ERR_STAT		0x1054
++#define TOE_ERR_EN		0x1058
++
++/* The engine's own memory for the headers, as the vendor's driver sets it */
++#define TOE_HDR_MEM0		0x1f806000
++#define TOE_HDR_MEM1		0x1f807000
++
++/* Enqueue port 9 and its two buffer descriptors, set up by the buffer manager */
++#define EQM_TSO			0x19000
++#define  EQM_TSO_ON		BIT(0)
++#define DESC_TSO		0x4000
++
++#define TSO_PORTS		2
++/*
++ * Two copies of the header. Each starts 2 bytes into its slot, so that the IP
++ * header behind 8 + 14 bytes is aligned.
++ */
++#define TSO_HDR_SLOT		160
++#define TSO_HDR_OFF		2
++#define TSO_HDR_MAX		128
++#define TSO_GATHER		SZ_64K		/* collects a frame */
++#define TSO_GATHER_TAIL		SZ_4K		/* and its last segment */
++#define TSO_MSS_MIN		512		/* 536 was the smallest tried */
++#define TSO_TIMEOUT		(2 * HZ)	/* 64 KiB take 0.4 ms */
++#define TSO_FREE_WAIT_US	5000		/* for room for a command */
++#define TSO_ERRORS_MAX		16
++
++struct tso_piece {
++	dma_addr_t dma;
++	u32 len;
++};
++
++struct xrx500_tso {
++	struct net_device *ndev;
++	struct device *dev;
++	unsigned int port;
++	int irq;
++
++	spinlock_t lock;		/* skb, running, parts, open, dead, st */
++	struct sk_buff *skb;		/* the engine's, or about to be */
++	struct netdev_queue *txq;	/* where it came from */
++	bool running;			/* the commands are being written */
++	unsigned int parts;		/* results still to come */
++	bool bad;			/* one of them was an error */
++	bool open;
++	bool dead;			/* no more jobs until the next boot */
++
++	unsigned int pieces;
++	struct tso_piece piece[MAX_SKB_FRAGS + 1];
++	u8 *hdr;			/* two headers */
++	dma_addr_t hdr_dma;
++	void *gather;			/* the processor never looks into it */
++	dma_addr_t gather_dma;
++
++	unsigned long deadline;
++	struct timer_list timer;
++	struct xrx500_tso_stats st;
++};
++
++static void __iomem *toe;
++static DEFINE_MUTEX(toe_lock);		/* the start-up */
++static int toe_failed;
++
++/* DMA channels of the first two command ports, and their descriptors */
++static const struct {
++	u8 chan, num;
++	u32 desc;
++} toe_chans[] = {
++	{ 4, 2, 0xa2010600 },  { 5, 2, 0xa2010620 },
++	{ 0, 2, 0xa2014800 },  { 1, 2, 0xa2014820 },
++	{ 2, 2, 0xa2014840 },  { 3, 2, 0xa2014860 },
++	{ 8, 1, 0xa2015800 },  { 9, 1, 0xa2015810 },
++	{ 10, 1, 0xa2015820 }, { 11, 1, 0xa2015830 },
++	{ 6, 2, 0xa2010700 },  { 7, 2, 0xa2010720 },
++	{ 30, 2, 0xa2014900 }, { 31, 2, 0xa2014920 },
++	{ 32, 2, 0xa2014940 }, { 33, 2, 0xa2014960 },
++	{ 38, 1, 0xa2015900 }, { 39, 1, 0xa2015910 },
++	{ 40, 1, 0xa2015920 }, { 41, 1, 0xa2015930 },
++};
++
++static u32 toe_r(u32 reg)
++{
++	return __raw_readl(toe + reg);
++}
++
++static void toe_w(u32 val, u32 reg)
++{
++	__raw_writel(val, toe + reg);
++}
++
++/* ---- a job ---- */
++
++static void tso_unmap(struct xrx500_tso *t)
++{
++	unsigned int i;
++
++	for (i = 0; i < t->pieces; i++)
++		dma_unmap_page(t->dev, t->piece[i].dma, t->piece[i].len,
++			       DMA_TO_DEVICE);
++	t->pieces = 0;
++}
++
++/* the payload, without the header of @hl bytes */
++static int tso_map(struct xrx500_tso *t, const struct sk_buff *skb, u32 hl)
++{
++	const struct skb_shared_info *si = skb_shinfo(skb);
++	u32 head = skb_headlen(skb) - hl;
++	struct tso_piece *p = t->piece;
++	unsigned int i;
++
++	t->pieces = 0;
++	if (head) {
++		p->dma = dma_map_single(t->dev, skb->data + hl, head,
++					DMA_TO_DEVICE);
++		if (dma_mapping_error(t->dev, p->dma))
++			return -ENOMEM;
++		p->len = head;
++		t->pieces++;
++		p++;
++	}
++	for (i = 0; i < si->nr_frags; i++) {
++		const skb_frag_t *f = &si->frags[i];
++
++		if (!skb_frag_size(f))
++			continue;
++		p->dma = skb_frag_dma_map(t->dev, f, 0, skb_frag_size(f),
++					  DMA_TO_DEVICE);
++		if (dma_mapping_error(t->dev, p->dma)) {
++			tso_unmap(t);
++			return -ENOMEM;
++		}
++		p->len = skb_frag_size(f);
++		t->pieces++;
++		p++;
++	}
++	return 0;
++}
++
++struct tso_job {
++	u32 dw1, mss;
++	dma_addr_t gather;
++};
++
++static bool tso_command(struct xrx500_tso *t, const struct tso_job *j,
++			dma_addr_t addr, u32 len, bool last)
++{
++	u32 c0 = TOE_CMD0_SPHY | TOE_CMD0_DPHY | TOE_CMD0_GATHER |
++		 TOE_CMD0_CHUNK | len;
++	u32 c5 = j->mss;
++	unsigned int i;
++
++	for (i = 0; !(toe_r(TOE_CMD(t->port, 5)) & TOE_CMD5_FREE); i++) {
++		if (i == TSO_FREE_WAIT_US)
++			return false;
++		udelay(1);
++	}
++	if (last) {
++		c0 |= TOE_CMD0_LAST | TOE_CMD0_IE;
++		c5 |= TOE_CMD5_TIRQ;
++	}
++	toe_w(c0, TOE_CMD(t->port, 0));
++	toe_w(addr, TOE_CMD(t->port, 1));
++	toe_w(0, TOE_CMD(t->port, 2));
++	toe_w(j->dw1, TOE_CMD(t->port, 3));
++	toe_w(j->gather, TOE_CMD(t->port, 4));
++	wmb();	/* the last word starts it */
++	toe_w(c5, TOE_CMD(t->port, 5));
++	wmb();	/* one command after the other */
++	return true;
++}
++
++/* the header at @hdr, then the payload bytes from..to */
++static bool tso_job(struct xrx500_tso *t, const struct tso_job *j,
++		    dma_addr_t hdr, u32 hl, u32 from, u32 to)
++{
++	const unsigned int pieces = t->pieces;	/* the end of the job clears it */
++	u32 pos = 0, a, b;
++	unsigned int i;
++
++	if (!tso_command(t, j, hdr, hl, false))
++		return false;
++	for (i = 0; i < pieces && pos < to; i++) {
++		const struct tso_piece p = t->piece[i];
++
++		a = max(from, pos);
++		b = min(to, pos + p.len);
++		if (a < b && !tso_command(t, j, p.dma + (a - pos), b - a,
++					  b == to))
++			return false;
++		pos += p.len;
++	}
++	return true;
++}
++
++/* what a header needs besides the bytes of the frame */
++static struct tcphdr *tso_header(u8 *h, u32 noff, u32 toff, u32 l4len)
++{
++	bool v6 = toff - noff == sizeof(struct ipv6hdr);
++	struct tcphdr *th = (struct tcphdr *)(h + toff);
++
++	h[0] = PMAC_TX0_CSUM | noff;
++	h[1] = ((toff - noff) / 4) << PMAC_TX1_IP_WORDS |
++	       (v6 ? PMAC_TX1_IPV6 : 0);
++	if (v6) {
++		((struct ipv6hdr *)(h + noff))->payload_len = htons(l4len);
++	} else {
++		((struct iphdr *)(h + noff))->tot_len =
++			htons(toff - noff + l4len);
++		((struct iphdr *)(h + noff))->check = 0;
++	}
++	th->check = 0;
++	return th;
++}
++
++/*
++ * Under the lock: the job is over, or will never be. Queues run in the order in
++ * which they are woken, so the one that just had the engine is the last.
++ */
++static void tso_release(struct xrx500_tso *t)
++{
++	unsigned int n = t->ndev->real_num_tx_queues;
++	unsigned int had = t->txq - t->ndev->_tx;
++	unsigned int i;
++
++	t->running = false;
++	WRITE_ONCE(t->skb, NULL);
++	if (!t->open)
++		return;
++	for (i = 1; i <= n; i++)
++		netif_tx_wake_queue(netdev_get_tx_queue(t->ndev,
++							(had + i) % n));
++}
++
++/*
++ * Under the lock. The engine may still read the frame and write to the buffer:
++ * neither is freed.
++ */
++static void tso_die(struct xrx500_tso *t, const char *why)
++{
++	netdev_err(t->ndev,
++		   "segmentation engine: %s; the processor cuts from now on (command %08x result %08x status %08x errors %08x)\n",
++		   why, toe_r(TOE_CMD(t->port, 5)), toe_r(TOE_RES1(t->port)),
++		   toe_r(TOE_INT_STAT), toe_r(TOE_ERR_STAT));
++	WRITE_ONCE(t->dead, true);
++	t->st.dead = true;
++	tso_release(t);
++}
++
++/* Under the lock, for a job that runs: take a result. True if there was one */
++static bool tso_result(struct xrx500_tso *t)
++{
++	u32 res = toe_r(TOE_RES1(t->port));	/* gone with this */
++	struct sk_buff *skb = t->skb;
++
++	if (!(res & (TOE_RES1_DONE | TOE_RES1_ERR)))
++		return false;
++	if (res & TOE_RES1_ERR)
++		t->bad = true;
++	if (--t->parts)
++		return true;
++
++	tso_unmap(t);
++	if (t->bad) {
++		t->st.errors++;
++		dev_kfree_skb_irq(skb);
++	} else {
++		dev_consume_skb_irq(skb);
++	}
++	if (t->st.errors >= TSO_ERRORS_MAX)
++		tso_die(t, "too many errors");
++	else
++		tso_release(t);
++	return true;
++}
++
++static irqreturn_t tso_irq(int irq, void *ctx)
++{
++	struct xrx500_tso *t = ctx;
++
++	if (!(toe_r(TOE_INT_STAT) & BIT(t->port)))
++		return IRQ_NONE;
++	toe_w(BIT(t->port) | TOE_INT_ANY, TOE_INT_STAT);
++	wmb();	/* acknowledge before the next job can end */
++	toe_r(TOE_INT_STAT);	/* the line has dropped when this returns */
++
++	spin_lock(&t->lock);
++	if (t->running)
++		tso_result(t);
++	spin_unlock(&t->lock);
++	return IRQ_HANDLED;
++}
++
++static void tso_timer(struct timer_list *timer)
++{
++	struct xrx500_tso *t = timer_container_of(t, timer, timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&t->lock, flags);
++	if (t->running) {
++		if (time_before(jiffies, t->deadline)) {
++			mod_timer(&t->timer, t->deadline);
++		} else if (tso_result(t)) {
++			t->st.late++;
++			t->deadline = jiffies + TSO_TIMEOUT;
++			mod_timer(&t->timer, t->deadline);
++		} else {
++			tso_die(t, "a job did not end");
++		}
++	}
++	spin_unlock_irqrestore(&t->lock, flags);
++}
++
++bool xrx500_tso_ready(const struct xrx500_tso *t)
++{
++	return t && !READ_ONCE(t->dead);
++}
++
++bool xrx500_tso_fits(const struct sk_buff *skb)
++{
++	const struct skb_shared_info *si = skb_shinfo(skb);
++	int noff = skb_network_offset(skb), toff;
++	const struct tcphdr *th;
++	u32 hl, len;
++
++	if (skb->ip_summed != CHECKSUM_PARTIAL || skb->encapsulation)
++		return false;
++	toff = skb_checksum_start_offset(skb);
++	if (noff != PMAC_TX_HDR_LEN + ETH_HLEN &&
++	    noff != PMAC_TX_HDR_LEN + VLAN_ETH_HLEN)
++		return false;
++	if ((int)skb_headlen(skb) < toff + (int)sizeof(*th))
++		return false;
++
++	if (si->gso_type & SKB_GSO_TCPV4) {
++		const struct iphdr *iph = (void *)(skb->data + noff);
++
++		if (toff != noff + (int)sizeof(*iph) || iph->version != 4 ||
++		    iph->ihl != 5 || iph->protocol != IPPROTO_TCP ||
++		    !(iph->frag_off & htons(IP_DF)))
++			return false;
++	} else if (si->gso_type & SKB_GSO_TCPV6) {
++		const struct ipv6hdr *ip6h = (void *)(skb->data + noff);
++
++		if (toff != noff + (int)sizeof(*ip6h) || ip6h->version != 6 ||
++		    ip6h->nexthdr != IPPROTO_TCP)
++			return false;
++	} else {
++		return false;
++	}
++
++	th = (void *)(skb->data + toff);
++	hl = toff + th->doff * 4;
++	if (th->doff < 5 || th->syn || th->rst || th->urg ||
++	    hl > TSO_HDR_MAX || hl > skb_headlen(skb))
++		return false;
++	if (si->gso_size < TSO_MSS_MIN ||
++	    hl + si->gso_size > PMAC_TX_HDR_LEN + VLAN_ETH_FRAME_LEN)
++		return false;
++	if (skb->len > TSO_GATHER || skb->len <= hl + si->gso_size)
++		return false;
++	/* nothing pads a short last segment, and the switch drops it */
++	len = (skb->len - hl - 1) % si->gso_size + 1;
++	return hl - PMAC_TX_HDR_LEN + len >= ETH_ZLEN;
++}
++
++bool xrx500_tso_holds(struct xrx500_tso *t, struct netdev_queue *txq)
++{
++	unsigned long flags;
++	bool holds;
++
++	if (!t || !READ_ONCE(t->skb) || READ_ONCE(t->txq) != txq)
++		return false;
++	spin_lock_irqsave(&t->lock, flags);
++	holds = t->skb && t->txq == txq;
++	if (holds)
++		netif_tx_stop_queue(txq);	/* the end of the job wakes it */
++	spin_unlock_irqrestore(&t->lock, flags);
++	return holds;
++}
++
++int xrx500_tso_xmit(struct xrx500_tso *t, struct sk_buff *skb,
++		    struct netdev_queue *txq, u32 dw1, u8 class)
++{
++	struct tso_job j = { .dw1 = dw1, .mss = skb_shinfo(skb)->gso_size };
++	u32 noff = skb_network_offset(skb), toff, hl, len, cut, segs;
++	u8 *h = t->hdr + TSO_HDR_OFF, *h2 = h + TSO_HDR_SLOT;
++	const u32 frame = skb->len;
++	unsigned long flags;
++	struct tcphdr *th;
++	bool split, ok;
++	int err;
++
++	spin_lock_irqsave(&t->lock, flags);
++	if (t->dead || !t->open) {
++		spin_unlock_irqrestore(&t->lock, flags);
++		return -ENODEV;
++	}
++	netif_tx_stop_queue(txq);	/* the end of the job wakes it */
++	if (t->skb) {
++		t->st.busy++;
++		spin_unlock_irqrestore(&t->lock, flags);
++		return -EBUSY;
++	}
++	/* from here on the port is this caller's, until it says running */
++	WRITE_ONCE(t->txq, txq);
++	WRITE_ONCE(t->skb, skb);
++	spin_unlock_irqrestore(&t->lock, flags);
++
++	toff = skb_checksum_start_offset(skb);
++	hl = toff + ((struct tcphdr *)(skb->data + toff))->doff * 4;
++	len = frame - hl;
++	segs = DIV_ROUND_UP(len, j.mss);
++	cut = (segs - 1) * j.mss;
++
++	err = tso_map(t, skb, hl);
++	if (err) {
++		spin_lock_irqsave(&t->lock, flags);
++		tso_release(t);
++		spin_unlock_irqrestore(&t->lock, flags);
++		return err;
++	}
++
++	memcpy(h, skb->data, hl);
++	h[2] |= class;
++	th = (struct tcphdr *)(h + toff);
++	split = th->psh || th->fin;
++	if (split) {
++		memcpy(h2, h, hl);
++		th = tso_header(h, noff, toff, hl - toff + cut);
++		th->psh = 0;
++		th->fin = 0;
++		th = tso_header(h2, noff, toff, hl - toff + len - cut);
++		th->seq = htonl(ntohl(th->seq) + cut);
++		th->cwr = 0;
++	} else {
++		tso_header(h, noff, toff, hl - toff + len);
++	}
++	dma_sync_single_for_device(t->dev, t->hdr_dma, 2 * TSO_HDR_SLOT,
++				   DMA_TO_DEVICE);
++
++	spin_lock_irqsave(&t->lock, flags);
++	t->running = true;
++	t->parts = split ? 2 : 1;
++	t->bad = false;
++	t->deadline = jiffies + TSO_TIMEOUT;
++	t->st.jobs++;
++	t->st.segs += segs;
++	t->st.bytes += len;
++	spin_unlock_irqrestore(&t->lock, flags);
++	if (!timer_pending(&t->timer))
++		mod_timer(&t->timer, t->deadline);
++
++	j.gather = t->gather_dma;
++	ok = tso_job(t, &j, t->hdr_dma + TSO_HDR_OFF, hl, 0, split ? cut : len);
++	if (ok && split) {
++		j.gather = t->gather_dma + TSO_GATHER;
++		ok = tso_job(t, &j, t->hdr_dma + TSO_HDR_SLOT + TSO_HDR_OFF, hl,
++			     cut, len);
++	}
++	/* the skb may be gone by now */
++	if (!ok) {
++		spin_lock_irqsave(&t->lock, flags);
++		if (!t->dead)
++			tso_die(t, "it takes no more commands");
++		spin_unlock_irqrestore(&t->lock, flags);
++		return 0;
++	}
++	dev_sw_netstats_tx_add(t->ndev, segs, frame + (segs - 1) * hl);
++	return 0;
++}
++
++void xrx500_tso_open(struct xrx500_tso *t)
++{
++	if (!t)
++		return;
++	spin_lock_irq(&t->lock);
++	t->open = true;
++	spin_unlock_irq(&t->lock);
++}
++
++/* No transmitter runs any more or will: wait for the job, or for its timer */
++void xrx500_tso_close(struct xrx500_tso *t)
++{
++	unsigned int i;
++
++	if (!t)
++		return;
++	spin_lock_irq(&t->lock);
++	t->open = false;
++	spin_unlock_irq(&t->lock);
++	for (i = 0; i < 250 && READ_ONCE(t->skb); i++)
++		msleep(10);
++	timer_delete_sync(&t->timer);
++}
++
++void xrx500_tso_get_stats(struct xrx500_tso *t, struct xrx500_tso_stats *s)
++{
++	unsigned long flags;
++
++	if (!t) {
++		memset(s, 0, sizeof(*s));
++		s->dead = true;
++		return;
++	}
++	spin_lock_irqsave(&t->lock, flags);
++	*s = t->st;
++	spin_unlock_irqrestore(&t->lock, flags);
++}
++
++/* ---- setup ---- */
++
++/*
++ * Once, before the first job of any port. Not again after a failure: channels
++ * that were started by then stay on, and the descriptors that are looked at
++ * here must not be read while a channel uses them.
++ */
++static int toe_start(struct device *dev, struct device_node *np)
++{
++	const u32 want = TOE_GCTRL_RESET | TOE_GCTRL_EN | TOE_GCTRL_PORT(0) |
++			 TOE_GCTRL_PORT(1) | TOE_GCTRL_ENDI_W;
++	struct clk *clk;
++	unsigned int i;
++	u32 eqm;
++	int err;
++
++	if (toe)
++		return 0;
++	if (!g_cbm_eqm_base || !g_cbm_dma_desc_base)
++		return -ENODEV;
++	/* without its two buffers the engine would wait for ever */
++	eqm = __raw_readl(g_cbm_eqm_base + EQM_TSO);
++	if (!(eqm & EQM_TSO_ON) ||
++	    !(__raw_readl(g_cbm_dma_desc_base + DESC_TSO + 0x08) & BIT(31)) ||
++	    !(__raw_readl(g_cbm_dma_desc_base + DESC_TSO + 0x18) & BIT(31))) {
++		dev_warn(dev, "segmentation engine: enqueue port 9 is not set up (%08x)\n",
++			 eqm);
++		return -ENODEV;
++	}
++
++	clk = of_clk_get_by_name(np, "toe");
++	if (IS_ERR(clk))
++		return PTR_ERR(clk);
++	err = clk_prepare_enable(clk);	/* for good */
++	clk_put(clk);
++	if (err)
++		return err;
++	toe = of_iomap(np, 0);
++	if (!toe)
++		return -ENOMEM;
++
++	toe_w(toe_r(TOE_GCTRL) | TOE_GCTRL_RST, TOE_GCTRL);
++	wmb();	/* the reset is on its way before the wait */
++	udelay(50);
++	toe_w(TOE_GCTRL_RESET, TOE_GCTRL);
++	wmb();	/* out of reset before its channels start */
++	for (i = 0; i < ARRAY_SIZE(toe_chans); i++) {
++		err = ltq_dma3_chan_start(toe_chans[i].chan, toe_chans[i].desc,
++					  toe_chans[i].num);
++		if (err) {
++			dev_warn(dev, "segmentation engine: DMA channel %u: %d\n",
++				 toe_chans[i].chan, err);
++			goto unmap;
++		}
++	}
++	toe_w(toe_r(TOE_GCTRL) | TOE_GCTRL_EN, TOE_GCTRL);
++	toe_w(TOE_HDR_MEM0, TOE_HDR_BASE0);
++	toe_w(TOE_HDR_MEM1, TOE_HDR_BASE1);
++	toe_w(want, TOE_GCTRL);
++	toe_w(~0U, TOE_INT_STAT);
++	toe_w(0, TOE_INT_MASK);
++	toe_w(GENMASK(TSO_PORTS - 1, 0), TOE_ERR_EN);
++	toe_w(GENMASK(TSO_PORTS - 1, 0), TOE_INT_EN);
++	wmb();	/* all of it before the first job */
++	if (toe_r(TOE_GCTRL) != want) {
++		dev_warn(dev, "segmentation engine: control reads %08x\n",
++			 toe_r(TOE_GCTRL));
++		err = -EIO;
++		goto unmap;
++	}
++	return 0;
++
++unmap:
++	toe_w(TOE_GCTRL_RESET, TOE_GCTRL);
++	iounmap(toe);
++	toe = NULL;
++	return err;
++}
++
++struct xrx500_tso *xrx500_tso_get(struct net_device *ndev, struct device *dev,
++				  unsigned int port)
++{
++	struct device_node *np;
++	struct xrx500_tso *t;
++	int err;
++
++	BUILD_BUG_ON(TSO_HDR_OFF + TSO_HDR_MAX > TSO_HDR_SLOT);
++
++	if (port >= TSO_PORTS)
++		return NULL;
++	np = of_find_compatible_node(NULL, NULL, "lantiq,toe-xrx500");
++	if (!np)
++		return NULL;
++	t = kzalloc(sizeof(*t), GFP_KERNEL);
++	if (!t)
++		goto put;
++	t->ndev = ndev;
++	t->dev = dev;
++	t->port = port;
++	spin_lock_init(&t->lock);
++	timer_setup(&t->timer, tso_timer, 0);
++
++	err = -ENOMEM;
++	t->hdr = kzalloc(2 * TSO_HDR_SLOT, GFP_KERNEL);
++	if (!t->hdr)
++		goto free;
++	t->gather = dma_alloc_coherent(dev, TSO_GATHER + TSO_GATHER_TAIL,
++				       &t->gather_dma, GFP_KERNEL);
++	if (!t->gather)
++		goto free;
++	t->hdr_dma = dma_map_single(dev, t->hdr, 2 * TSO_HDR_SLOT,
++				    DMA_TO_DEVICE);
++	if (dma_mapping_error(dev, t->hdr_dma))
++		goto free;
++
++	scoped_guard(mutex, &toe_lock) {
++		if (!toe_failed)
++			toe_failed = toe_start(dev, np);
++		err = toe_failed;
++	}
++	if (err)
++		goto unmap;
++	t->irq = of_irq_get(np, port);
++	err = t->irq > 0 ? request_irq(t->irq, tso_irq, 0, "xrx500-tso", t) :
++			   -ENXIO;
++	if (err)
++		goto unmap;
++	of_node_put(np);
++	dev_info(dev, "segmentation engine: port %u, interrupt %d\n", port,
++		 t->irq);
++	return t;
++
++unmap:
++	dma_unmap_single(dev, t->hdr_dma, 2 * TSO_HDR_SLOT, DMA_TO_DEVICE);
++free:
++	dev_warn(dev, "segmentation engine not used: %d\n", err);
++	if (t->gather)
++		dma_free_coherent(dev, TSO_GATHER + TSO_GATHER_TAIL, t->gather,
++				  t->gather_dma);
++	kfree(t->hdr);
++	kfree(t);
++put:
++	of_node_put(np);
++	return NULL;
++}
++
++void xrx500_tso_put(struct xrx500_tso *t)
++{
++	if (!t)
++		return;
++	free_irq(t->irq, t);
++	timer_shutdown_sync(&t->timer);
++	if (t->dead)
++		return;		/* the engine may still use all of it */
++	dma_unmap_single(t->dev, t->hdr_dma, 2 * TSO_HDR_SLOT, DMA_TO_DEVICE);
++	dma_free_coherent(t->dev, TSO_GATHER + TSO_GATHER_TAIL, t->gather,
++			  t->gather_dma);
++	kfree(t->hdr);
++	kfree(t);
++}
+--- /dev/null
++++ b/drivers/net/ethernet/lantiq/xrx500-tso.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* TCP segmentation engine (TOE) of the xRX500, see xrx500-tso.c */
++#ifndef _XRX500_TSO_H
++#define _XRX500_TSO_H
++
++#include <linux/bits.h>
++#include <linux/types.h>
++
++struct device;
++struct net_device;
++struct netdev_queue;
++struct sk_buff;
++struct xrx500_tso;
++
++/* The switch header in front of a frame, and what asks for checksums in it */
++#define PMAC_TX_HDR_LEN			8
++#define PMAC_TX0_CSUM			0x80	/* byte 0; 5..0: IP header offset */
++#define PMAC_TX1_IP_WORDS		3	/* byte 1, shift: IP header length */
++#define PMAC_TX1_IPV6			BIT(1)
++#define PMAC_TX1_UDP			BIT(0)
++
++struct xrx500_tso_stats {
++	u64 jobs, segs, bytes;
++	u32 busy;		/* offered while the engine worked */
++	u32 errors;		/* the engine reported one */
++	u32 late;		/* finished, but the interrupt did not come */
++	bool dead;
++};
++
++/* One command port of the engine for one conduit; NULL if it cannot be used */
++struct xrx500_tso *xrx500_tso_get(struct net_device *ndev, struct device *dev,
++				  unsigned int port);
++void xrx500_tso_put(struct xrx500_tso *t);
++
++/* The conduit goes up or down. Process context. */
++void xrx500_tso_open(struct xrx500_tso *t);
++void xrx500_tso_close(struct xrx500_tso *t);
++
++bool xrx500_tso_ready(const struct xrx500_tso *t);
++/* Can the engine cut this frame? skb->data is the switch header. */
++bool xrx500_tso_fits(const struct sk_buff *skb);
++/*
++ * True, and @txq stopped, while the engine works on a frame of @txq: a frame
++ * behind it must not overtake it.
++ */
++bool xrx500_tso_holds(struct xrx500_tso *t, struct netdev_queue *txq);
++/*
++ * 0: taken, @txq is stopped until the engine is done. -EBUSY: working on
++ * another one, @txq is stopped as well. Anything else: the skb is still the
++ * caller's and will not work here.
++ */
++int xrx500_tso_xmit(struct xrx500_tso *t, struct sk_buff *skb,
++		    struct netdev_queue *txq, u32 dw1, u8 class);
++void xrx500_tso_get_stats(struct xrx500_tso *t, struct xrx500_tso_stats *s);
++
++/* dma/hdma.c: a channel of the engine's DMA controller, reset and started */
++int ltq_dma3_chan_start(u32 chan, u32 desc, u32 num);
++
++#endif
