@@ -158,7 +158,7 @@ struct dc_rx_stats {
 /* one row of the switch's classification (flow) table, see "hardware routing" */
 #define DC_PCE_KEYS		16
 #define DC_PCE_VALS		10
-#define DC_RT_ROWS		2
+#define DC_RT_ROWS		4	/* IPv4 and IPv6, TCP and UDP */
 
 struct dc_pce_row {
 	u16 key[DC_PCE_KEYS];
@@ -185,6 +185,7 @@ struct wav500_dc_rxe {
 	u8 route;		/* where our rules are, 0 nowhere; mib_lock */
 	u8 route_fid;		/* dc_l2: their domain instead of 0; mib_lock */
 	struct dc_pce_row rt_saved[DC_RT_ROWS];	/* what those rows held */
+	u8 rt_rows;		/* how many are in; mib_lock */
 
 	spinlock_t chan_lock;	/* chan_on and off */
 	bool chan_on;
@@ -924,6 +925,7 @@ static void dc_rx_restore(struct wav500_dc_rxe *x)
  * into domain 0, which nothing learns into.
  */
 #define DC_RT_SRC_ROW		32	/* port 2: TCP, then UDP */
+#define DC_RT_SRC_ROW6		46	/* the same for IPv6 */
 #define DC_RT_SRC_PORT		2
 /* the flow table, as lantiq_gswip_xrx500.c has it */
 #define DC_PCE_TBL_FLOW		0x0f
@@ -934,10 +936,22 @@ static void dc_rx_restore(struct wav500_dc_rxe *x)
 
 #define DC_RT_MODES		3	/* 0 none, 1 and 2 */
 
-/* the first row of the mode's two; mode 2 only on slot 1 */
-static unsigned int dc_rt_first(const struct wav500_dc_rxe *x, u8 mode)
+/*
+ * Row @i of the mode's: two for IPv4, then two for IPv6, which mode 2 does not
+ * have. Mode 2 only on slot 1.
+ */
+static unsigned int dc_rt_row(const struct wav500_dc_rxe *x, u8 mode,
+			      unsigned int i)
 {
-	return mode == 2 ? 6 : x->slot->rt_row;
+	if (i >= 2)
+		return x->slot->rt_row6 + i - 2;
+	return (mode == 2 ? 6 : x->slot->rt_row) + i;
+}
+
+/* the switch driver's row it is made from */
+static unsigned int dc_rt_src(unsigned int i)
+{
+	return i >= 2 ? DC_RT_SRC_ROW6 + i - 2 : DC_RT_SRC_ROW + i;
 }
 
 /* the switch driver's data of the macro that routes: the WAN port's */
@@ -1049,8 +1063,8 @@ static int dc_rt_clear(struct wav500_dc_rxe *x, struct gswip_priv *g)
 	struct dc_pce_row r;
 	int err, ret = 0;
 
-	for (i = 0; i < DC_RT_ROWS; i++) {
-		row = dc_rt_first(x, x->route) + i;
+	for (i = 0; i < x->rt_rows; i++) {
+		row = dc_rt_row(x, x->route, i);
 		err = dc_pce_read(g, row, &r);
 		if (!err && (!r.valid || dc_pce_port(&r) == x->slot->ep))
 			err = dc_pce_write(g, row, &x->rt_saved[i]);
@@ -1065,22 +1079,27 @@ static int dc_rt_clear(struct wav500_dc_rxe *x, struct gswip_priv *g)
 static int dc_rt_add(struct wav500_dc_rxe *x, struct gswip_priv *g, u8 mode)
 {
 	struct dc_pce_row src[DC_RT_ROWS], got;
-	unsigned int i, row;
+	unsigned int i, row, rows = mode == 2 ? 2 : DC_RT_ROWS;
 	int err;
 
 	/* everything is checked before the first write */
-	for (i = 0; i < DC_RT_ROWS; i++) {
-		err = dc_pce_read(g, DC_RT_SRC_ROW + i, &src[i]);
+	for (i = 0; i < rows; i++) {
+		err = dc_pce_read(g, dc_rt_src(i), &src[i]);
 		if (err)
 			return err;
+		/* a switch driver that does not route IPv6 */
+		if (i == 2 && !src[i].valid) {
+			rows = 2;
+			break;
+		}
 		if (!src[i].valid || dc_pce_port(&src[i]) != DC_RT_SRC_PORT ||
 		    (src[i].val[9] & DC_PCE_VAL9_RT) != DC_PCE_VAL9_RT ||
 		    FIELD_GET(DC_PCE_VAL2_FID, src[i].val[2])) {
 			rx_err(x, "route: row %u is not port 2's routing rule (is hardware flow offload on?)",
-			       DC_RT_SRC_ROW + i);
+			       dc_rt_src(i));
 			return -ENODATA;
 		}
-		row = dc_rt_first(x, mode) + i;
+		row = dc_rt_row(x, mode, i);
 		err = dc_pce_read(g, row, &x->rt_saved[i]);
 		if (err)
 			return err;
@@ -1093,8 +1112,9 @@ static int dc_rt_add(struct wav500_dc_rxe *x, struct gswip_priv *g, u8 mode)
 		}
 	}
 	x->route = mode;	/* from here on there is something to undo */
-	for (i = 0; i < DC_RT_ROWS; i++) {
-		row = dc_rt_first(x, mode) + i;
+	x->rt_rows = rows;
+	for (i = 0; i < rows; i++) {
+		row = dc_rt_row(x, mode, i);
 		src[i].key[0] &= ~DC_PCE_KEY0_PORT;
 		src[i].key[0] |= FIELD_PREP(DC_PCE_KEY0_PORT, x->slot->ep);
 		/* the source's domain is 0, checked above */
@@ -1210,7 +1230,7 @@ int wav500_dc_r_port_fid(struct gswip_priv *g, u8 port, u8 *fid)
  */
 int wav500_dc_rxe_route_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 {
-	u8 rows[] = { 4, 36, 6, 7, 0, DC_RT_SRC_ROW, 0, 0 };
+	u8 rows[] = { 4, 36, 6, 7, 0, DC_RT_SRC_ROW, 0, 0, 0, 0 };
 	struct gswip_priv *g;
 	struct dc_pce_row r;
 	unsigned int i;
@@ -1221,6 +1241,8 @@ int wav500_dc_rxe_route_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 	rows[4] = x->slot->ep;
 	rows[6] = x->slot->rt_row;
 	rows[7] = x->slot->rt_row + 1;
+	rows[8] = x->slot->rt_row6;
+	rows[9] = x->slot->rt_row6 + 1;
 	mutex_lock(&x->mib_lock);
 	n = scnprintf(buf, size, "route=%u\n", x->route);
 	g = dc_rt_switch();

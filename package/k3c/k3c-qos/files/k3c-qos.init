@@ -1,0 +1,73 @@
+#!/bin/sh /etc/rc.common
+# Phicomm K3C: the queues and rate limits of the switch (/etc/config/k3c-qos) and
+# the kinds of hardware offload (offload_* in /etc/config/k3c, default on).
+
+USE_PROCD=1
+# after the firewall (19), which brings up the offload
+START=21
+
+PAR=${PAR:-/sys/module/xrx500_cbm/parameters}
+NFT=${NFT:-nft}
+RULES=${RULES:-/usr/share/k3c-qos/classes.nft}
+
+log() { logger -t k3c-qos "$*"; }
+
+sqm_on() { uci -q show sqm | grep -q "\.enabled='1'"; }
+
+qos_off() {
+	echo off > $PAR/qos
+	$NFT delete table inet k3c_qos 2>/dev/null
+	return 0
+}
+
+start_service() {
+	local enabled upload download bulk_mb state o
+
+	[ -e $PAR/qos ] || return 0
+
+	for o in ipv6 pppoe vlan dslite; do
+		state=$(uci -q get k3c.global.offload_$o || echo 1)
+		[ "$state" = 0 ] && state=N || state=Y
+		[ "$(cat $PAR/offload_$o)" = $state ] || echo $state > $PAR/offload_$o
+	done
+
+	config_load k3c-qos
+	config_get_bool enabled global enabled 0
+	config_get upload global upload 0
+	config_get download global download 0
+	config_get bulk_mb global bulk_mb 10
+
+	if [ "$enabled" = 0 ]; then
+		qos_off
+		return 0
+	fi
+	if sqm_on; then
+		log "not started: SQM is on, and only one of the two can shape"
+		qos_off
+		return 0
+	fi
+	if ! echo "$upload $download $bulk_mb" > $PAR/qos; then
+		log "bad limits: upload $upload download $download bulk_mb $bulk_mb"
+		qos_off
+		return 1
+	fi
+	$NFT -f $RULES || log "the class rules did not load: every connection is normal"
+	state=$(cat $PAR/qos)
+	case "$state" in
+	error*) log "the switch did not take it: $state" ;;
+	*) log "on: up/down kbit/s and bulk after MiB: $state" ;;
+	esac
+}
+
+stop_service() {
+	[ -e $PAR/qos ] || return 0
+	qos_off
+}
+
+reload_service() {
+	start_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger k3c-qos k3c sqm
+}

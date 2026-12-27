@@ -19,6 +19,7 @@ struct wav500_dc_hw {
 	u8 ep;		/* datapath endpoint; also the port of GSWIP-R */
 	u8 chan;	/* DMA1TX channel, which is also its class */
 	u8 rt_row;	/* the first of its two upload rules (mode 1) */
+	u8 rt_row6;	/* the same for IPv6 */
 	bool umt;	/* the copy engine's UMT unit 0 may ring for it */
 };
 

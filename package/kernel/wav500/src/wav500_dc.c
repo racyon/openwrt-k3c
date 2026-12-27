@@ -162,10 +162,10 @@
 #define DC_SBIN(hw)		(DC_SBID(hw) << 3)
 const struct wav500_dc_hw wav500_dc_hws[DC_SLOTS] = {
 	{ .slot = 1, .port = 4, .qid = 32, .ep = DC_SLOT_EP(0), .chan = 7,
-	  .rt_row = 40, .umt = true },
+	  .rt_row = 40, .rt_row6 = 56, .umt = true },
 	/* second radio; UMT unit 1 is left alone: the CPU rings for receive */
 	{ .slot = 2, .port = 24, .qid = 38, .ep = DC_SLOT_EP(1), .chan = 8,
-	  .rt_row = 42, .umt = false },
+	  .rt_row = 42, .rt_row6 = 58, .umt = false },
 };
 
 /*

@@ -1,0 +1,1774 @@
+From: racy <racyon@gmail.com>
+Date: Sun, 27 Dec 2026 15:00:00 +0900
+Subject: [PATCH] net: dsa: lantiq_gswip: xrx500: IPv6, PPPoE, VLAN, DS-Lite, QoS
+
+Teach the routing-session tables what the engine can do beyond IPv4 NAPT, and
+set up three classes of queues with a rate limit for each direction. The macro
+has 64 source MAC addresses, not 256: a session with a higher row sent frames
+from 00:00:00:00:00:00.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/include/linux/gswip_xrx500_rt.h	2026-12-26 15:09:44
++++ b/include/linux/gswip_xrx500_rt.h	2026-12-27 14:57:50
+@@ -8,6 +8,7 @@
+ #define __LINUX_GSWIP_XRX500_RT_H
+ 
+ #include <linux/errno.h>
++#include <linux/in6.h>
+ #include <linux/types.h>
+ 
+ /*
+@@ -17,6 +18,29 @@
+ #define GSWIP_XRX500_RT_EXT_ID_TCP	0
+ #define GSWIP_XRX500_RT_EXT_ID_UDP	100
+ 
++/* The switch port of the WAN socket, the only one where frames are wrapped */
++#define GSWIP_XRX500_RT_PORT_WAN	15
++
++/* What a session is to its queues while QoS is on */
++enum gswip_xrx500_rt_class {
++	GSWIP_XRX500_RT_CLASS_NORMAL,
++	GSWIP_XRX500_RT_CLASS_BULK,
++	GSWIP_XRX500_RT_CLASS_URGENT,
++	GSWIP_XRX500_RT_CLASSES,
++};
++
++/* The class field of a frame sent to the WAN port, for each of the above.
++ * Frames of the processor carry the first one unless told otherwise.
++ */
++#define GSWIP_XRX500_RT_TC_UP_NORMAL	0
++#define GSWIP_XRX500_RT_TC_UP_BULK	3
++#define GSWIP_XRX500_RT_TC_UP_URGENT	5
++
++enum gswip_xrx500_rt_tunnel {
++	GSWIP_XRX500_RT_TUNNEL_NONE,
++	GSWIP_XRX500_RT_TUNNEL_DSLITE,	/* IPv4 in IPv6 */
++};
++
+ /**
+  * struct gswip_xrx500_rt_flow - one NAPT session the conduit hands the module
+  * @saddr/@daddr/@nat_addr: addresses to match and the rewrite address, host order
+@@ -26,7 +50,8 @@
+  * @mtu: egress MTU
+  * @smac/@dmac: source and destination MAC to write on a hit
+  * @ext_id: protocol discriminator that goes into the session key
+- * @upstream: rewrite the source (SNAT) rather than the destination (DNAT)
++ * @upstream: to the WAN port. Rewrites the source (SNAT) rather than the
++ *	destination (DNAT)
+  */
+ struct gswip_xrx500_rt_flow {
+ 	u32 saddr, daddr, nat_addr;
+@@ -42,14 +67,45 @@
+ 	u32 ext[4];
+ 	/* Leave addresses and ports alone, as for a multicast stream */
+ 	bool route_only;
++
++	/* Everything below is about frames that are more than IPv4 in Ethernet
++	 * on the WAN side. All zero means what it was before these existed.
++	 * @upstream tells which way the wrapping goes: on if it is set, off
++	 * otherwise.
++	 */
++	bool ipv6;			/* match @saddr6, @daddr6; route_only */
++	struct in6_addr saddr6, daddr6;
++	bool pppoe;
++	u16 pppoe_sid;			/* upstream only, host order */
++	bool vlan_pop;			/* downstream: arrives tagged */
++	u16 vlan_push;			/* upstream: C-VLAN to send in, or 0 */
++	u8 tunnel;			/* enum gswip_xrx500_rt_tunnel */
++	u8 tun_hops;			/* upstream: the outer header */
++	struct in6_addr tun_saddr, tun_daddr;
++	u8 qos_class;			/* enum gswip_xrx500_rt_class */
+ };
+ 
+ /**
++ * struct gswip_xrx500_rt_qos - the queues of the routing macro
++ * @on: three classes per port, or the layout the driver found
++ * @up_kbit: what the WAN port may send, 0 for no limit
++ * @down_kbit: what sessions may send to all other ports together, 0: no limit
++ */
++struct gswip_xrx500_rt_qos {
++	bool on;
++	u32 up_kbit;
++	u32 down_kbit;
++};
++
++/**
+  * struct gswip_xrx500_rt_ops - what the routing module offers the conduit
+  * @session_add: install a session, return a handle (>= 0) or a negative errno
+  * @session_del: remove a session by its handle
+  * @session_stats: read a session byte count (32 bits, wraps) and hit flag
+  * @enable: arm or disarm the routing engine
++ * @session_class: move a session to the queues of another class
++ * @qos: set up the queues; may sleep for some 50 ms. Sessions keep the class
++ *	they have: tell @session_class again for each after it
+  *
+  * @ctx is the module's own state, passed back on every call.
+  */
+@@ -59,6 +115,8 @@
+ 	int (*session_stats)(void *ctx, unsigned int handle,
+ 			     u64 *bytes, bool *hit);
+ 	int (*enable)(void *ctx, bool on);
++	int (*session_class)(void *ctx, unsigned int handle, u8 qos_class);
++	int (*qos)(void *ctx, const struct gswip_xrx500_rt_qos *cfg);
+ };
+ 
+ #if IS_ENABLED(CONFIG_INTEL_XRX500_CBM_CONDUIT)
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h	2026-12-26 15:09:44
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.h	2026-12-27 15:00:29
+@@ -17,6 +17,7 @@
+  * @fid: forwarding domain the rule assigns, as the port's own rule would
+  * @ext_id: protocol discriminator that goes into the session key
+  * @path: accelerator processing-path selector, 0 to 3
++ * @inner: look up the addresses inside a tunnel, not those around it
+  * @valid: write the rule, or clear the slot
+  */
+ struct gswip_xrx500_rt_rule {
+@@ -25,6 +26,7 @@
+ 	u16 fid;
+ 	u8 ext_id;
+ 	u8 path;
++	bool inner;
+ 	bool valid;
+ };
+ 
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c	2026-12-26 15:09:44
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c	2026-12-27 15:15:15
+@@ -128,6 +128,7 @@
+ #define GSWIP_XRX500_PCE_FLOW_VAL8_PATH		GENMASK(2, 1)
+ #define GSWIP_XRX500_PCE_FLOW_VAL8_PATH_EN	BIT(0)
+ #define GSWIP_XRX500_PCE_FLOW_VAL9_EXT_ID	GENMASK(15, 8)
++#define GSWIP_XRX500_PCE_FLOW_VAL9_RT_INNER	BIT(2)
+ #define GSWIP_XRX500_PCE_FLOW_VAL9_RT_ACCEL	BIT(1)
+ #define GSWIP_XRX500_PCE_FLOW_VAL9_RT_CTRL	BIT(0)
+ 
+@@ -778,6 +779,9 @@
+  * header, which names the processor port for all three, so a malformed frame
+  * cannot claim to have arrived from a front port. A frame the packet MAC finds
+  * broken is dropped rather than handed to the switch.
++ *
++ * The channel of the external port takes the class from the frame, too: only the
++ * network device can tell which of the processor's frames are urgent.
+  *
+  * The default map is only reached by a frame whose own header does not enable
+  * one. It has to name the port the channel serves, and it can: the network
+@@ -811,6 +815,8 @@
+ 		 */
+ 		if (model->routing && chan == 0)
+ 			val[4] &= ~GSWIP_XRX500_PMAC_IG_SPID_DEFAULT;
++		if (model->routing && chan == GSWIP_XRX500_RT_PORT_WAN)
++			val[4] &= ~GSWIP_XRX500_PMAC_IG_CLASS_DEFAULT;
+ 		if (!model->routing && (BIT(chan) & GSWIP_XRX500_FRONT_PORTS))
+ 			val[4] |= GSWIP_XRX500_PMAC_IG_PMAP_ENA |
+ 				  GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT;
+@@ -1081,6 +1087,7 @@
+ 					    rt->path);
+ 		val[9] = FIELD_PREP(GSWIP_XRX500_PCE_FLOW_VAL9_EXT_ID,
+ 				    rt->ext_id) |
++			 (rt->inner ? GSWIP_XRX500_PCE_FLOW_VAL9_RT_INNER : 0) |
+ 			 GSWIP_XRX500_PCE_FLOW_VAL9_RT_ACCEL |
+ 			 GSWIP_XRX500_PCE_FLOW_VAL9_RT_CTRL;
+ 	}
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c	2026-12-26 15:09:44
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c	2026-12-27 15:59:09
+@@ -17,14 +17,18 @@
+ #include <linux/bitfield.h>
+ #include <linux/bitmap.h>
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/etherdevice.h>
+ #include <linux/inet.h>
++#include <linux/ipv6.h>
++#include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
++#include <net/ipv6.h>
+ 
+ #include "lantiq_gswip.h"
+ #include "lantiq_gswip_xrx500_rt.h"
+@@ -47,6 +51,8 @@
+ #define RT_TABLE_SESSION		0
+ #define RT_TABLE_IP			1
+ #define RT_TABLE_MAC			2
++#define RT_TABLE_PPPOE			3
++#define RT_TABLE_TUNNEL			4
+ #define RT_TABLE_MTU			6
+ 
+ #define RT_OP_READ			0
+@@ -56,10 +62,23 @@
+ 
+ #define RT_SESSIONS			4096
+ #define RT_IPS				2048
++/* An IPv6 address takes four rows that start at a multiple of four. */
++#define RT_IP6_ROWS			4
++#define RT_IP6S				(RT_IPS / RT_IP6_ROWS)
+ #define RT_MACS				512
+-/* The source-MAC index has eight bits in the session row. */
+-#define RT_SMACS			256
++/* The source-MAC index has eight bits in the session row, but the macro has
++ * only this many source addresses (capability register 0x17): a frame sent with
++ * a higher row leaves with a source address of zero.
++ */
++#define RT_SMACS			64
++#define RT_PPPOES			16
++#define RT_TUNNELS			16
++/* The outer header of a tunnel: rows times values */
++#define RT_TUNNEL_ROWS			5
++#define RT_TUNNEL_VALS			4
+ #define RT_MTUS				8
++/* In the address table: this row starts an IPv6 address */
++#define RT_IP_VAL8_IPV6			0x8000
+ /* The engine gives up on a search chain after this many rows. */
+ #define RT_CHAIN_MAX			15
+ 
+@@ -67,11 +86,18 @@
+ #define RT_VAL1_SUBIF			GENMASK(15, 3)
+ #define RT_VAL4_SMAC			GENMASK(15, 8)
+ #define RT_VAL4_MTU			GENMASK(2, 0)
++#define RT_VAL6_TUNNEL			GENMASK(11, 8)
++#define RT_VAL6_PPPOE			GENMASK(3, 0)
+ #define RT_VAL7_RTP_NONE		0x3F00
++#define RT_VAL9_TC			GENMASK(11, 8)
+ #define RT_VAL12_UPSTREAM		BIT(0)
++#define RT_VAL12_PPPOE			BIT(1)
+ #define RT_VAL12_MODE			GENMASK(3, 2)
+ #define  RT_MODE_ROUTE			1
+ #define  RT_MODE_NAPT			3
++#define RT_VAL12_TUNNEL			GENMASK(5, 4)
++#define  RT_TUNNEL_DSLITE		2
++#define RT_VAL12_TC			BIT(9)	/* give the frame class RT_VAL9_TC */
+ #define RT_VAL12_TTL			BIT(12)
+ #define RT_VAL12_HIT			BIT(15)
+ 
+@@ -85,8 +111,16 @@
+ #define RT_PCE_TBL_FLAGS		0x18
+ #define RT_FLAGS_ROW_TCP		0
+ #define RT_FLAGS_ROW_UDP		2
+-#define RT_FLAGS_ROWS			4
++#define RT_FLAGS_ROW_TCP6		4
++#define RT_FLAGS_ROW_UDP6		6
++#define RT_FLAGS_ROW_DSLITE_TCP		8
++#define RT_FLAGS_ROW_DSLITE_UDP		10
++#define RT_FLAGS_ROWS			12
+ 
++/* Bits 12 to 14 belong to what is inside a tunnel. */
++#define RT_FLAG_HI_BIT14		BIT(14)
++#define RT_FLAG_HI_INNER_UDP		BIT(13)
++#define RT_FLAG_HI_BIT12		BIT(12)
+ #define RT_FLAG_HI_FRAGMENT		BIT(10)
+ #define RT_FLAG_HI_IPV6_EXT		BIT(8)
+ #define RT_FLAG_HI_IPV4_OPTS		BIT(7)
+@@ -101,12 +135,45 @@
+ 	 RT_FLAG_HI_UDP | RT_FLAG_HI_TCP | RT_FLAG_HI_NO_ROUTE | \
+ 	 RT_FLAG_HI_INNER_V6 | RT_FLAG_HI_INNER_V4 | RT_FLAG_HI_OUTER_V6)
+ 
++/* IPv4 in IPv6 */
++#define RT_FLAG_HI_DSLITE		(RT_FLAG_HI_INNER_V4 | RT_FLAG_HI_OUTER_V6)
++#define RT_FLAG_HI_DSLITE_CARE \
++	(RT_FLAG_HI_BIT14 | RT_FLAG_HI_BIT12 | RT_FLAG_HI_FRAGMENT | \
++	 RT_FLAG_HI_IPV6_EXT | RT_FLAG_HI_NO_ROUTE | RT_FLAG_HI_INNER_V4 | \
++	 RT_FLAG_HI_OUTER_V6)
++
+ #define RT_FLAG_LO_OUTER_V4		BIT(15)
+ #define RT_FLAG_LO_GRE			BIT(3)
+ #define RT_FLAG_LO_CAPWAP		BIT(2)
+ #define RT_FLAG_LO_CARE \
+ 	(RT_FLAG_LO_OUTER_V4 | RT_FLAG_LO_GRE | RT_FLAG_LO_CAPWAP)
++#define RT_FLAG_LO_DSLITE_CARE		(RT_FLAG_LO_GRE | RT_FLAG_LO_CAPWAP)
+ 
++static const struct {
++	u16 lo, lo_care, hi, hi_care;
++} rt_flags[RT_FLAGS_ROWS / 2] = {
++	[RT_FLAGS_ROW_TCP / 2] = {
++		RT_FLAG_LO_OUTER_V4, RT_FLAG_LO_CARE,
++		RT_FLAG_HI_TCP, RT_FLAG_HI_CARE },
++	[RT_FLAGS_ROW_UDP / 2] = {
++		RT_FLAG_LO_OUTER_V4, RT_FLAG_LO_CARE,
++		RT_FLAG_HI_UDP, RT_FLAG_HI_CARE },
++	[RT_FLAGS_ROW_TCP6 / 2] = {
++		0, RT_FLAG_LO_CARE,
++		RT_FLAG_HI_TCP | RT_FLAG_HI_OUTER_V6, RT_FLAG_HI_CARE },
++	[RT_FLAGS_ROW_UDP6 / 2] = {
++		0, RT_FLAG_LO_CARE,
++		RT_FLAG_HI_UDP | RT_FLAG_HI_OUTER_V6, RT_FLAG_HI_CARE },
++	[RT_FLAGS_ROW_DSLITE_TCP / 2] = {
++		0, RT_FLAG_LO_DSLITE_CARE,
++		RT_FLAG_HI_TCP | RT_FLAG_HI_DSLITE,
++		RT_FLAG_HI_DSLITE_CARE | RT_FLAG_HI_IPV4_OPTS | RT_FLAG_HI_TCP },
++	[RT_FLAGS_ROW_DSLITE_UDP / 2] = {
++		0, RT_FLAG_LO_DSLITE_CARE,
++		RT_FLAG_HI_INNER_UDP | RT_FLAG_HI_DSLITE,
++		RT_FLAG_HI_DSLITE_CARE | RT_FLAG_HI_INNER_UDP },
++};
++
+ /* Only one rule acts on a frame, and the external port's own rule sits in the
+  * slot of its number, 15. The routing rules therefore have to come earlier.
+  * Slots are named after ports, and this macro has no port 1 or 2 in use.
+@@ -120,11 +187,70 @@
+  * learns into: a frame the engine does not route goes to the processor, never
+  * straight to a station learned on the external port.
+  */
++#define RT_PORT_CPU			0
+ #define RT_PORT_EXT			15
+ #define RT_PORT_FRONT_FIRST		2
+ #define RT_PORT_FRONT_LAST		5
+ #define RT_RULE_SLOT_FRONT		32
++/* Rows 40 to 43 belong to the WLAN driver, and so do 56 to 59. */
++#define RT_RULE_SLOT_EXT6		44
++#define RT_RULE_SLOT_FRONT6		46
++#define RT_RULE_SLOT_DSLITE		54
+ 
++/* Egress VLAN treatment: a row per port and value of sub-interface bits 11:8,
++ * once the port's register names its first row.
++ */
++#define RT_PCE_TBL_EGVLAN		0x1e
++#define RT_EGVLAN_CTRL(p)		(0x541 + 0x10 * (p))
++#define  RT_EGVLAN_CTRL_EN		BIT(15)
++#define RT_EGVLAN_ROW(p, i)		((p) << 4 | (i))
++#define  RT_EGVLAN_VAL0_KEEP		1
++#define  RT_EGVLAN_VAL0_REMOVE		5
++#define  RT_EGVLAN_VAL1_ALL		4
++#define  RT_EGVLAN_VAL1_VID		GENMASK(15, 4)
++#define  RT_EGVLAN_VAL1_CTAG		8
++#define RT_VLANS			16
++#define RT_SUBIF_EGVLAN			GENMASK(11, 8)
++/* where a tagged frame can go once its tag is off: the jacks and the WLANs */
++#define RT_PORTS_STRIP			(GENMASK(5, 2) | GENMASK(9, 8))
++
++/* Queues, see rt_qos_on() */
++#define RT_PCE_TBL_QMAP			0x11
++#define  RT_QMAP_BYPASS			BIT(8)
++#define RT_QMAPS			512
++#define RT_QUEUES			32
++#define RT_TCS				16
++#define RT_BM_TBL_WEIGHT		0x8
++#define  RT_WEIGHT_STRICT		0xffff
++#define RT_BM_TBL_WRED			0x9
++#define  RT_WRED_GREEN(q)		((q) << 3 | 1)
++#define RT_BM_TBL_QPORT			0xe
++#define RT_QSHAPER(q)			(0x101 + 2 * (q))
++#define  RT_QSHAPER_EN			BIT(7)
++#define RT_SHAPER_CTRL(i)		(0x140 + 5 * (i))
++#define RT_SHAPER_CBS(i)		(0x141 + 5 * (i))
++#define RT_SHAPER_IBS(i)		(0x142 + 5 * (i))
++#define RT_SHAPER_EXP(i)		(0x143 + 5 * (i))
++#define RT_SHAPER_MANT(i)		(0x144 + 5 * (i))
++#define RT_SHAPER_UP			0
++#define RT_SHAPER_DOWN			1
++
++/* The class field of a frame. The low three bits are what the WLAN firmware
++ * takes for its own priority, so downstream they name best effort and video.
++ * Eight and up tells frames of sessions from those of the processor and of the
++ * bridge, which the download limit is not for.
++ */
++static const u8 rt_tc[2][GSWIP_XRX500_RT_CLASSES] = {
++	{ 8, 11, 13 },
++	{ GSWIP_XRX500_RT_TC_UP_NORMAL, GSWIP_XRX500_RT_TC_UP_BULK,
++	  GSWIP_XRX500_RT_TC_UP_URGENT },
++};
++
++static uint qos_queue_ms = 10;
++module_param(qos_queue_ms, uint, 0644);
++MODULE_PARM_DESC(qos_queue_ms,
++		 "QoS: queue length as time at the set rate; from the next setting on");
++
+ struct rt_row {
+ 	u16 key[RT_KEYS];
+ 	u16 val[RT_VALS];
+@@ -147,6 +273,8 @@
+  * @ext_id: protocol discriminator
+  * @upstream: rewrite the source rather than the destination
+  * @route_only: rewrite the MAC addresses and the TTL only
++ * @flow: the caller's description, for all that is not plain IPv4; NULL if
++ *	there is nothing else
+  */
+ struct rt_session {
+ 	u32 saddr, daddr, nat_addr;
+@@ -156,6 +284,7 @@
+ 	u8 ext_id;
+ 	bool upstream;
+ 	bool route_only;
++	const struct gswip_xrx500_rt_flow *flow;
+ };
+ 
+ /* Shadow of one session row. Rows form chains through a next pointer that the
+@@ -169,6 +298,10 @@
+ 	u16 hash;
+ 	u16 starts;
+ 	u16 dip, sip, nip, smac, dmac, mtu;
++	/* rows of the tables for wrapping; row 0 is never handed out */
++	u8 pppoe, tunnel, vlan;
++	u8 qos_class;
++	bool ipv6;
+ 	bool valid;
+ };
+ 
+@@ -177,6 +310,31 @@
+ 	u16 ref;
+ };
+ 
++struct rt_ip6 {
++	struct in6_addr addr;
++	u16 ref;
++};
++
++/* a PPPoE session or a VLAN */
++struct rt_id {
++	u16 id;
++	u16 ref;
++};
++
++struct rt_tunnel {
++	struct in6_addr saddr, daddr;
++	u8 hops;
++	u16 ref;
++};
++
++/* How the driver found the queues, one copy for as long as QoS is on */
++struct rt_queues {
++	u8 qmap[RT_QMAPS];
++	u16 qport[RT_QUEUES];
++	u16 weight[RT_QUEUES];
++	u16 wred[RT_QUEUES][2];
++};
++
+ struct rt_mac {
+ 	u8 addr[ETH_ALEN];
+ 	u16 ref;
+@@ -199,9 +357,18 @@
+ 	u8 path;
+ 	DECLARE_BITMAP(linked, RT_SESSIONS);
+ 	struct rt_node node[RT_SESSIONS];
++	/* An address table row is in use if either says so. */
+ 	struct rt_ip ip[RT_IPS];
++	struct rt_ip6 ip6[RT_IP6S];
+ 	struct rt_mac mac[RT_MACS];
+ 	struct rt_mtu mtu[RT_MTUS];
++	struct rt_id pppoe[RT_PPPOES];
++	struct rt_id vlan[RT_VLANS];
++	struct rt_tunnel tunnel[RT_TUNNELS];
++	bool vlan_on;
++	bool qos_again;		/* a reset took the queues while QoS was on */
++	struct gswip_xrx500_rt_qos qos;
++	struct rt_queues saved;
+ };
+ 
+ static int rt_wait(struct gswip_priv *priv, unsigned int reg)
+@@ -279,31 +446,50 @@
+ 	return word;
+ }
+ 
+-static int rt_flag_row_write(struct gswip_xrx500_rt *rt, u16 row, u16 want,
+-			     u16 care, bool valid)
++/* One row of a classification table that has no helper in the switch driver */
++static int rt_pce_access(struct gswip_xrx500_rt *rt, u8 table, u16 index,
++			 bool keyform, bool write, struct rt_row *row)
+ {
+ 	struct gswip_priv *priv = rt->priv;
+ 	unsigned int i;
++	u32 tmp;
+ 	int err;
+ 
+ 	mutex_lock(&priv->pce_table_lock);
+ 
+ 	err = rt_wait(priv, GSWIP_PCE_TBL_CTRL);
++	if (!err)
++		err = rt_wait(priv, RT_TBL_CTRL);
+ 	if (err)
+ 		goto out;
+ 
+-	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, row);
+-	for (i = 0; i < RT_KEYS; i++)
+-		regmap_write(priv->gswip, RT_REG_KEY(i),
+-			     valid && i < 4 ? rt_flag_word(want, care, i) : 0);
+-	regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+-	for (i = 0; i < RT_VALS; i++)
+-		regmap_write(priv->gswip, RT_REG_VAL(i), 0);
++	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, index);
++	if (write) {
++		for (i = 0; i < RT_KEYS; i++)
++			regmap_write(priv->gswip, RT_REG_KEY(i), row->key[i]);
++		regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
++		for (i = 0; i < RT_VALS; i++)
++			regmap_write(priv->gswip, RT_REG_VAL(i), row->val[i]);
++	}
+ 	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+-		     GSWIP_PCE_TBL_CTRL_BAS | GSWIP_PCE_TBL_CTRL_KEYFORM |
+-		     (valid ? GSWIP_PCE_TBL_CTRL_VLD : 0) |
+-		     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR | RT_PCE_TBL_FLAGS);
++		     GSWIP_PCE_TBL_CTRL_BAS |
++		     (keyform ? GSWIP_PCE_TBL_CTRL_KEYFORM : 0) |
++		     (write && row->valid ? GSWIP_PCE_TBL_CTRL_VLD : 0) |
++		     (write ? GSWIP_PCE_TBL_CTRL_OPMOD_ADWR :
++			      GSWIP_PCE_TBL_CTRL_OPMOD_ADRD) | table);
+ 	err = rt_wait(priv, GSWIP_PCE_TBL_CTRL);
++	if (!err && !write) {
++		for (i = 0; i < RT_KEYS; i++) {
++			regmap_read(priv->gswip, RT_REG_KEY(i), &tmp);
++			row->key[i] = tmp;
++		}
++		for (i = 0; i < RT_VALS; i++) {
++			regmap_read(priv->gswip, RT_REG_VAL(i), &tmp);
++			row->val[i] = tmp;
++		}
++		regmap_read(priv->gswip, GSWIP_PCE_TBL_CTRL, &tmp);
++		row->valid = tmp & GSWIP_PCE_TBL_CTRL_VLD;
++	}
+ 
+ 	/* The common table helper keeps the bits it does not own, and the key
+ 	 * format is one of them, so it must not be left set.
+@@ -315,14 +501,74 @@
+ 	return err;
+ }
+ 
++static int rt_flag_row_write(struct gswip_xrx500_rt *rt, u16 index, u16 want,
++			     u16 care, bool valid)
++{
++	struct rt_row row = { .valid = valid };
++	unsigned int i;
++
++	for (i = 0; valid && i < 4; i++)
++		row.key[i] = rt_flag_word(want, care, i);
++
++	return rt_pce_access(rt, RT_PCE_TBL_FLAGS, index, true, true, &row);
++}
++
++/* One entry of a buffer manager table */
++static int rt_bm_access(struct gswip_xrx500_rt *rt, u8 table, u16 index,
++			bool write, u16 val[2])
++{
++	struct gswip_priv *priv = rt->priv;
++	unsigned int i;
++	u32 tmp;
++	int err;
++
++	mutex_lock(&priv->bm_ram_lock);
++
++	err = rt_wait(priv, GSWIP_BM_RAM_CTRL);
++	if (err)
++		goto out;
++
++	for (i = 0; write && i < 2; i++)
++		regmap_write(priv->gswip, GSWIP_BM_RAM_VAL(i), val[i]);
++	regmap_write(priv->gswip, GSWIP_BM_RAM_ADDR, index);
++	regmap_write(priv->gswip, GSWIP_BM_RAM_CTRL,
++		     GSWIP_BM_RAM_CTRL_BAS |
++		     (write ? GSWIP_BM_RAM_CTRL_OPMOD : 0) | table);
++	err = rt_wait(priv, GSWIP_BM_RAM_CTRL);
++	for (i = 0; !err && !write && i < 2; i++) {
++		regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(i), &tmp);
++		val[i] = tmp;
++	}
++	regmap_write(priv->gswip, GSWIP_BM_RAM_CTRL, 0);
++out:
++	mutex_unlock(&priv->bm_ram_lock);
++
++	return err;
++}
++
++static bool rt_session_is6(const struct rt_session *s)
++{
++	return s->flow && s->flow->ipv6;
++}
++
++/* An IPv6 address enters the hash as the XOR of its four words. */
++static u32 rt_fold6(const struct in6_addr *a)
++{
++	return ntohl(a->s6_addr32[0] ^ a->s6_addr32[1] ^ a->s6_addr32[2] ^
++		     a->s6_addr32[3]);
++}
++
+ /* CRC-16 with polynomial 0x1021 and a zero seed, of which the engine keeps the
+  * low twelve bits.
+  */
+ static u16 rt_hash(const struct rt_session *s)
+ {
++	bool v6 = rt_session_is6(s);
++	u32 saddr = v6 ? rt_fold6(&s->flow->saddr6) : s->saddr;
++	u32 daddr = v6 ? rt_fold6(&s->flow->daddr6) : s->daddr;
+ 	u8 data[13] = {
+-		s->saddr >> 24, s->saddr >> 16, s->saddr >> 8, s->saddr,
+-		s->daddr >> 24, s->daddr >> 16, s->daddr >> 8, s->daddr,
++		saddr >> 24, saddr >> 16, saddr >> 8, saddr,
++		daddr >> 24, daddr >> 16, daddr >> 8, daddr,
+ 		s->sport >> 8, s->sport, s->dport >> 8, s->dport, s->ext_id,
+ 	};
+ 	unsigned int i, bit;
+@@ -344,7 +590,7 @@
+ 
+ 	for (i = 0; i < RT_IPS; i++) {
+ 		if (!rt->ip[i].ref) {
+-			if (slot < 0)
++			if (slot < 0 && !rt->ip6[i / RT_IP6_ROWS].ref)
+ 				slot = i;
+ 		} else if (rt->ip[i].addr == addr) {
+ 			rt->ip[i].ref++;
+@@ -364,7 +610,55 @@
+ 	return slot;
+ }
+ 
+-/* Row 0 stands for "leave the address alone" and is never handed out. */
++static bool rt_ip6_free(const struct gswip_xrx500_rt *rt, int block)
++{
++	int i;
++
++	for (i = 0; i < RT_IP6_ROWS; i++)
++		if (rt->ip[block * RT_IP6_ROWS + i].ref)
++			return false;
++
++	return !rt->ip6[block].ref;
++}
++
++/* From the end of the table, as IPv4 addresses fill it from the start.
++ * Returns the first of the address's rows.
++ */
++static int rt_ip6_get(struct gswip_xrx500_rt *rt, const struct in6_addr *addr)
++{
++	struct rt_row row = { .val = { [8] = RT_IP_VAL8_IPV6 } };
++	int i, slot = -ENOSPC, err;
++
++	for (i = RT_IP6S - 1; i >= 0; i--) {
++		if (rt->ip6[i].ref) {
++			if (!ipv6_addr_equal(&rt->ip6[i].addr, addr))
++				continue;
++			rt->ip6[i].ref++;
++			return i * RT_IP6_ROWS;
++		}
++		if (slot < 0 && rt_ip6_free(rt, i))
++			slot = i;
++	}
++	if (slot < 0)
++		return slot;
++
++	for (i = 0; i < 8; i++)
++		row.val[i] = ntohs(addr->s6_addr16[7 - i]);
++	err = rt_row_access(rt, RT_TABLE_IP, slot * RT_IP6_ROWS, RT_OP_WRITE,
++			    &row);
++	if (err)
++		return err;
++
++	rt->ip6[slot].addr = *addr;
++	rt->ip6[slot].ref = 1;
++
++	return slot * RT_IP6_ROWS;
++}
++
++/* Row 0 stands for "leave the address alone" and is never handed out. Source
++ * addresses have to be in a row below @limit; destination ones, for which it is
++ * RT_MACS, stay out of those as long as they can.
++ */
+ static int rt_mac_get(struct gswip_xrx500_rt *rt, const u8 *addr, int limit)
+ {
+ 	struct rt_row row = { .val = {
+@@ -375,7 +669,7 @@
+ 
+ 	for (i = 1; i < limit; i++) {
+ 		if (!rt->mac[i].ref) {
+-			if (slot < 0)
++			if (slot < 0 && (limit == RT_SMACS || i >= RT_SMACS))
+ 				slot = i;
+ 		} else if (ether_addr_equal_unaligned(rt->mac[i].addr, addr)) {
+ 			rt->mac[i].ref++;
+@@ -423,15 +717,289 @@
+ 	return slot;
+ }
+ 
++/* The entry of @tbl that is or becomes @id's. *@new: its row is to be written,
++ * and the reference dropped if that fails.
++ */
++static int rt_id_get(struct rt_id *tbl, int size, u16 id, bool *new)
++{
++	int i, slot = -ENOSPC;
++
++	*new = false;
++	for (i = 1; i < size; i++) {
++		if (!tbl[i].ref) {
++			if (slot < 0)
++				slot = i;
++		} else if (tbl[i].id == id) {
++			tbl[i].ref++;
++			return i;
++		}
++	}
++	if (slot > 0) {
++		tbl[slot].id = id;
++		tbl[slot].ref = 1;
++		*new = true;
++	}
++
++	return slot;
++}
++
++static int rt_pppoe_get(struct gswip_xrx500_rt *rt, u16 sid)
++{
++	struct rt_row row = { .val = { sid } };
++	int slot, err;
++	bool new;
++
++	slot = rt_id_get(rt->pppoe, RT_PPPOES, sid, &new);
++	if (slot < 0 || !new)
++		return slot;
++
++	err = rt_row_access(rt, RT_TABLE_PPPOE, slot, RT_OP_WRITE, &row);
++	if (err) {
++		rt->pppoe[slot].ref--;
++		return err;
++	}
++
++	return slot;
++}
++
++static int rt_egvlan_write(struct gswip_xrx500_rt *rt, unsigned int port,
++			   unsigned int i, u16 val0, u16 val1)
++{
++	struct rt_row row = { .val = { val0, val1 } };
++
++	return rt_pce_access(rt, RT_PCE_TBL_EGVLAN, RT_EGVLAN_ROW(port, i),
++			     false, true, &row);
++}
++
++static int rt_vlan_get(struct gswip_xrx500_rt *rt, u16 vid)
++{
++	int slot, err;
++	bool new;
++
++	slot = rt_id_get(rt->vlan, RT_VLANS, vid, &new);
++	if (slot < 0 || !new)
++		return slot;
++
++	err = rt_egvlan_write(rt, RT_PORT_EXT, slot, RT_EGVLAN_VAL0_KEEP,
++			      FIELD_PREP(RT_EGVLAN_VAL1_VID, vid) |
++			      RT_EGVLAN_VAL1_CTAG);
++	if (err) {
++		rt->vlan[slot].ref--;
++		return err;
++	}
++
++	return slot;
++}
++
++/* Tags on the external port: let the parser see them, and take them off where
++ * routed frames leave. On its own the port treats a tag as payload, and then a
++ * frame that arrives tagged is not one the engine can read.
++ *
++ * With the tag seen but the port's own VLAN still ruling (VSR), the processor
++ * would get tagged frames with that VLAN's number in place of theirs. Row 0 of
++ * the external port leaves frames as they are, so what the processor sends goes
++ * out as before.
++ *
++ * So do all rows of the processor's port. Without them a tagged frame that no
++ * routing rule matches, an ARP reply or PPPoE discovery, comes to the processor
++ * with the tag taken off, and a VLAN device on the port never sees it.
++ */
++static void rt_vlan_ext(struct gswip_xrx500_rt *rt, bool on)
++{
++	struct regmap *map = rt->priv->gswip;
++	u32 vctrl = 0;
++
++	/* These two bits are the bridge code's as well, which writes them when the
++	 * port joins or leaves a bridge. In one that filters by VLAN both are
++	 * clear, and stay so.
++	 */
++	regmap_read(map, GSWIP_PCE_VCTRL(RT_PORT_EXT), &vctrl);
++	if (vctrl & GSWIP_PCE_VCTRL_VIMR)
++		return;
++
++	regmap_update_bits(map, GSWIP_PCE_VCTRL(RT_PORT_EXT),
++			   GSWIP_PCE_VCTRL_VSR, on ? 0 : GSWIP_PCE_VCTRL_VSR);
++	regmap_update_bits(map, GSWIP_PCE_PCTRL_0p(RT_PORT_EXT),
++			   GSWIP_PCE_PCTRL_0_TVM,
++			   on ? 0 : GSWIP_PCE_PCTRL_0_TVM);
++}
++
++static int rt_vlan_mode(struct gswip_xrx500_rt *rt, bool on)
++{
++	struct regmap *map = rt->priv->gswip;
++	unsigned long ports = RT_PORTS_STRIP;
++	unsigned int port, i;
++	int err = 0;
++
++	if (on == rt->vlan_on) {
++		if (on)
++			rt_vlan_ext(rt, true);
++		return 0;
++	}
++
++	if (!on) {
++		rt_vlan_ext(rt, false);
++		regmap_write(map, RT_EGVLAN_CTRL(RT_PORT_CPU), 0);
++		regmap_write(map, RT_EGVLAN_CTRL(RT_PORT_EXT), 0);
++		for_each_set_bit(port, &ports, 16)
++			regmap_write(map, RT_EGVLAN_CTRL(port), 0);
++		rt->vlan_on = false;
++		return 0;
++	}
++
++	err = rt_egvlan_write(rt, RT_PORT_EXT, 0, RT_EGVLAN_VAL0_KEEP, 0);
++	for (i = 0; !err && i < RT_VLANS; i++)
++		err = rt_egvlan_write(rt, RT_PORT_CPU, i, RT_EGVLAN_VAL0_KEEP,
++				      0);
++	for_each_set_bit(port, &ports, 16)
++		for (i = 0; !err && i < RT_VLANS; i++)
++			err = rt_egvlan_write(rt, port, i,
++					      RT_EGVLAN_VAL0_REMOVE,
++					      RT_EGVLAN_VAL1_ALL);
++	if (err)
++		return err;
++
++	for_each_set_bit(port, &ports, 16)
++		regmap_write(map, RT_EGVLAN_CTRL(port),
++			     RT_EGVLAN_CTRL_EN | RT_EGVLAN_ROW(port, 0));
++	regmap_write(map, RT_EGVLAN_CTRL(RT_PORT_EXT),
++		     RT_EGVLAN_CTRL_EN | RT_EGVLAN_ROW(RT_PORT_EXT, 0));
++	regmap_write(map, RT_EGVLAN_CTRL(RT_PORT_CPU),
++		     RT_EGVLAN_CTRL_EN | RT_EGVLAN_ROW(RT_PORT_CPU, 0));
++	rt_vlan_ext(rt, true);
++	rt->vlan_on = true;
++
++	return 0;
++}
++
++static int rt_tunnel_get(struct gswip_xrx500_rt *rt,
++			 const struct gswip_xrx500_rt_flow *flow)
++{
++	struct ipv6hdr hdr = {
++		.version = 6, .nexthdr = IPPROTO_IPIP,
++		.hop_limit = flow->tun_hops,
++		.saddr = flow->tun_saddr, .daddr = flow->tun_daddr,
++	};
++	const u8 *byte = (const u8 *)&hdr;
++	struct rt_tunnel *t;
++	int i, j, slot = -ENOSPC, err;
++
++	BUILD_BUG_ON(sizeof(hdr) != RT_TUNNEL_ROWS * RT_TUNNEL_VALS * 2);
++
++	for (i = 1; i < RT_TUNNELS; i++) {
++		t = &rt->tunnel[i];
++		if (!t->ref) {
++			if (slot < 0)
++				slot = i;
++		} else if (t->hops == flow->tun_hops &&
++			   ipv6_addr_equal(&t->saddr, &flow->tun_saddr) &&
++			   ipv6_addr_equal(&t->daddr, &flow->tun_daddr)) {
++			t->ref++;
++			return i;
++		}
++	}
++	if (slot < 0)
++		return slot;
++
++	/* The header as it goes out, two bytes a value, the first one low. The
++	 * engine fills in the length.
++	 */
++	for (i = 0; i < RT_TUNNEL_ROWS; i++) {
++		struct rt_row row = { };
++
++		for (j = 0; j < RT_TUNNEL_VALS; j++, byte += 2)
++			row.val[j] = byte[0] | byte[1] << 8;
++		err = rt_row_access(rt, RT_TABLE_TUNNEL,
++				    slot * RT_TUNNEL_ROWS + i, RT_OP_WRITE,
++				    &row);
++		if (err)
++			return err;
++	}
++
++	t = &rt->tunnel[slot];
++	t->saddr = flow->tun_saddr;
++	t->daddr = flow->tun_daddr;
++	t->hops = flow->tun_hops;
++	t->ref = 1;
++
++	return slot;
++}
++
++static void rt_ip_put(struct gswip_xrx500_rt *rt, bool ipv6, u16 row)
++{
++	if (ipv6)
++		rt->ip6[row / RT_IP6_ROWS].ref--;
++	else
++		rt->ip[row].ref--;
++}
++
++static void rt_node_put_wrap(struct gswip_xrx500_rt *rt, struct rt_node *n)
++{
++	if (n->pppoe)
++		rt->pppoe[n->pppoe].ref--;
++	if (n->vlan)
++		rt->vlan[n->vlan].ref--;
++	if (n->tunnel)
++		rt->tunnel[n->tunnel].ref--;
++	n->pppoe = 0;
++	n->vlan = 0;
++	n->tunnel = 0;
++}
++
++/* What wraps the frame, on the way out or on the way in */
++static int rt_node_get_wrap(struct gswip_xrx500_rt *rt, struct rt_node *n,
++			    const struct rt_session *s)
++{
++	const struct gswip_xrx500_rt_flow *flow = s->flow;
++	int ret = 0;
++
++	n->pppoe = 0;
++	n->vlan = 0;
++	n->tunnel = 0;
++	if (!flow)
++		return 0;
++
++	if (flow->vlan_pop || flow->vlan_push)
++		ret = rt_vlan_mode(rt, true);
++	if (ret || !s->upstream)
++		return ret;
++
++	if (flow->pppoe) {
++		ret = rt_pppoe_get(rt, flow->pppoe_sid);
++		if (ret < 0)
++			goto err;
++		n->pppoe = ret;
++	}
++	if (flow->vlan_push) {
++		ret = rt_vlan_get(rt, flow->vlan_push);
++		if (ret < 0)
++			goto err;
++		n->vlan = ret;
++	}
++	if (flow->tunnel) {
++		ret = rt_tunnel_get(rt, flow);
++		if (ret < 0)
++			goto err;
++		n->tunnel = ret;
++	}
++
++	return 0;
++err:
++	rt_node_put_wrap(rt, n);
++
++	return ret;
++}
++
+ /* A row nobody refers to is not reached, so its contents may stay. */
+ static void rt_node_put_refs(struct gswip_xrx500_rt *rt, struct rt_node *n)
+ {
+-	rt->ip[n->dip].ref--;
+-	rt->ip[n->sip].ref--;
+-	rt->ip[n->nip].ref--;
++	rt_ip_put(rt, n->ipv6, n->dip);
++	rt_ip_put(rt, n->ipv6, n->sip);
++	rt_ip_put(rt, n->ipv6, n->nip);
+ 	rt->mac[n->smac].ref--;
+ 	rt->mac[n->dmac].ref--;
+ 	rt->mtu[n->mtu].ref--;
++	rt_node_put_wrap(rt, n);
+ }
+ 
+ static int rt_node_get_refs(struct gswip_xrx500_rt *rt, struct rt_node *n,
+@@ -439,17 +1007,23 @@
+ {
+ 	int ret;
+ 
+-	ret = rt_ip_get(rt, s->daddr);
++	n->ipv6 = rt_session_is6(s);
++
++	ret = n->ipv6 ? rt_ip6_get(rt, &s->flow->daddr6) :
++			rt_ip_get(rt, s->daddr);
+ 	if (ret < 0)
+ 		return ret;
+ 	n->dip = ret;
+ 
+-	ret = rt_ip_get(rt, s->saddr);
++	ret = n->ipv6 ? rt_ip6_get(rt, &s->flow->saddr6) :
++			rt_ip_get(rt, s->saddr);
+ 	if (ret < 0)
+ 		goto err_dip;
+ 	n->sip = ret;
+ 
+-	ret = rt_ip_get(rt, s->nat_addr);
++	/* not used for IPv6, which is routed only */
++	ret = n->ipv6 ? rt_ip6_get(rt, &s->flow->daddr6) :
++			rt_ip_get(rt, s->nat_addr);
+ 	if (ret < 0)
+ 		goto err_sip;
+ 	n->nip = ret;
+@@ -469,18 +1043,24 @@
+ 		goto err_dmac;
+ 	n->mtu = ret;
+ 
++	ret = rt_node_get_wrap(rt, n, s);
++	if (ret)
++		goto err_mtu;
++
+ 	return 0;
+ 
++err_mtu:
++	rt->mtu[n->mtu].ref--;
+ err_dmac:
+ 	rt->mac[n->dmac].ref--;
+ err_smac:
+ 	rt->mac[n->smac].ref--;
+ err_nip:
+-	rt->ip[n->nip].ref--;
++	rt_ip_put(rt, n->ipv6, n->nip);
+ err_sip:
+-	rt->ip[n->sip].ref--;
++	rt_ip_put(rt, n->ipv6, n->sip);
+ err_dip:
+-	rt->ip[n->dip].ref--;
++	rt_ip_put(rt, n->ipv6, n->dip);
+ 
+ 	return ret;
+ }
+@@ -530,10 +1110,28 @@
+ 	return err;
+ }
+ 
++/* The two words that send a session's frames to the queues of its class */
++static void rt_row_class(struct gswip_xrx500_rt *rt, u8 qos_class,
++			 struct rt_row *row)
++{
++	bool upstream = row->val[12] & RT_VAL12_UPSTREAM;
++	u8 tc = rt->qos.on ? rt_tc[upstream][qos_class] : 0;
++
++	row->val[9] &= ~RT_VAL9_TC;
++	row->val[9] |= FIELD_PREP(RT_VAL9_TC, tc);
++	row->val[12] &= ~RT_VAL12_TC;
++	if (tc)
++		row->val[12] |= RT_VAL12_TC;
++}
++
+ static void rt_session_row(struct gswip_xrx500_rt *rt, u16 index,
+ 			   const struct rt_session *s, struct rt_row *row)
+ {
+ 	const struct rt_node *n = &rt->node[index];
++	u16 subif = s->subif | FIELD_PREP(RT_SUBIF_EGVLAN, n->vlan);
++	bool pppoe = s->flow && s->flow->pppoe;
++	bool dslite = s->flow &&
++		      s->flow->tunnel == GSWIP_XRX500_RT_TUNNEL_DSLITE;
+ 
+ 	*row = (struct rt_row) {
+ 		.key = {
+@@ -546,20 +1144,26 @@
+ 		},
+ 		.val = {
+ 			[0] = s->ports,
+-			[1] = FIELD_PREP(RT_VAL1_SUBIF, s->subif),
++			[1] = FIELD_PREP(RT_VAL1_SUBIF, subif),
+ 			[2] = n->nip,
+ 			[3] = s->nat_port,
+ 			[4] = FIELD_PREP(RT_VAL4_SMAC, n->smac) |
+ 			      FIELD_PREP(RT_VAL4_MTU, n->mtu),
+ 			[5] = n->dmac,
++			[6] = FIELD_PREP(RT_VAL6_PPPOE, n->pppoe) |
++			      FIELD_PREP(RT_VAL6_TUNNEL, n->tunnel),
+ 			[7] = RT_VAL7_RTP_NONE,
+ 			[12] = (s->upstream ? RT_VAL12_UPSTREAM : 0) |
++			       (pppoe ? RT_VAL12_PPPOE : 0) |
++			       FIELD_PREP(RT_VAL12_TUNNEL,
++					  dslite ? RT_TUNNEL_DSLITE : 0) |
+ 			       FIELD_PREP(RT_VAL12_MODE, s->route_only ?
+ 					  RT_MODE_ROUTE : RT_MODE_NAPT) |
+ 			       RT_VAL12_TTL,
+ 		},
+ 		.valid = true,
+ 	};
++	rt_row_class(rt, n->qos_class, row);
+ }
+ 
+ static bool rt_session_matches(struct gswip_xrx500_rt *rt, u16 index,
+@@ -568,9 +1172,18 @@
+ 	const struct rt_node *n = &rt->node[index];
+ 	struct rt_row row;
+ 
+-	if (!n->valid || rt->ip[n->dip].addr != s->daddr ||
+-	    rt->ip[n->sip].addr != s->saddr)
++	if (!n->valid || n->ipv6 != rt_session_is6(s))
+ 		return false;
++	if (n->ipv6) {
++		if (!ipv6_addr_equal(&rt->ip6[n->dip / RT_IP6_ROWS].addr,
++				     &s->flow->daddr6) ||
++		    !ipv6_addr_equal(&rt->ip6[n->sip / RT_IP6_ROWS].addr,
++				     &s->flow->saddr6))
++			return false;
++	} else if (rt->ip[n->dip].addr != s->daddr ||
++		   rt->ip[n->sip].addr != s->saddr) {
++		return false;
++	}
+ 
+ 	*err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_READ, &row);
+ 
+@@ -615,6 +1228,9 @@
+ 	if (err)
+ 		return err;
+ 
++	n->qos_class = s->flow && s->flow->qos_class < GSWIP_XRX500_RT_CLASSES ?
++		       s->flow->qos_class : GSWIP_XRX500_RT_CLASS_NORMAL;
++
+ 	/* The row is complete before anything points at it. */
+ 	rt_session_row(rt, index, s, &row);
+ 	err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_WRITE, &row);
+@@ -669,14 +1285,45 @@
+ 	return err;
+ }
+ 
++/* The byte count goes back as it was read, so it can only miss what passes in
++ * between, and is never below what an earlier reader saw.
++ */
++static int rt_session_class(struct gswip_xrx500_rt *rt, unsigned int index,
++			    u8 qos_class)
++{
++	struct rt_row row;
++	int err;
++
++	if (index >= RT_SESSIONS || !rt->node[index].valid)
++		return -ENOENT;
++	if (qos_class >= GSWIP_XRX500_RT_CLASSES)
++		return -EINVAL;
++
++	err = rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_READ, &row);
++	if (err)
++		return err;
++
++	rt->node[index].qos_class = qos_class;
++	rt_row_class(rt, qos_class, &row);
++	row.key[4] |= RT_KEY4_VALID;
++	row.key[5] = rt_next_ptr(rt, index);
++	row.valid = true;
++
++	return rt_row_access(rt, RT_TABLE_SESSION, index, RT_OP_WRITE, &row);
++}
++
+ static void rt_shadow_clear(struct gswip_xrx500_rt *rt)
+ {
+ 	unsigned int i;
+ 
+ 	memset(rt->node, 0, sizeof(rt->node));
+ 	memset(rt->ip, 0, sizeof(rt->ip));
++	memset(rt->ip6, 0, sizeof(rt->ip6));
+ 	memset(rt->mac, 0, sizeof(rt->mac));
+ 	memset(rt->mtu, 0, sizeof(rt->mtu));
++	memset(rt->pppoe, 0, sizeof(rt->pppoe));
++	memset(rt->vlan, 0, sizeof(rt->vlan));
++	memset(rt->tunnel, 0, sizeof(rt->tunnel));
+ 	bitmap_zero(rt->linked, RT_SESSIONS);
+ 	for (i = 0; i < RT_SESSIONS; i++) {
+ 		rt->node[i].next = -1;
+@@ -702,19 +1349,21 @@
+ 	return 0;
+ }
+ 
+-/* The TCP and the UDP rule of one port, in two adjacent slots. */
++/* The TCP and the UDP rule of one port, in two adjacent slots. Their rows of
++ * the flag table follow each other the same way.
++ */
+ static int rt_rule_pair_write(struct gswip_xrx500_rt *rt, unsigned int slot,
+-			      struct gswip_xrx500_rt_rule *rule)
++			      u8 flags, struct gswip_xrx500_rt_rule *rule)
+ {
+ 	int err, err2;
+ 
+-	rule->flags = RT_FLAGS_ROW_TCP;
++	rule->flags = flags;
+ 	rule->ext_id = RT_EXT_ID_TCP;
+ 	err = rt->rule_write(rt->priv, slot, rule);
+ 	if (err && rule->valid)
+ 		return err;
+ 
+-	rule->flags = RT_FLAGS_ROW_UDP;
++	rule->flags = flags + 2;
+ 	rule->ext_id = RT_EXT_ID_UDP;
+ 	err2 = rt->rule_write(rt->priv, slot + 1, rule);
+ 
+@@ -729,20 +1378,38 @@
+ 		.path = rt->path,
+ 		.valid = valid,
+ 	};
+-	unsigned int port, slot = RT_RULE_SLOT_FRONT;
++	unsigned int port, slot = 0;
+ 	int err, ret;
+ 
+-	ret = rt_rule_pair_write(rt, RT_RULE_SLOT_TCP, &rule);
++	ret = rt_rule_pair_write(rt, RT_RULE_SLOT_TCP, RT_FLAGS_ROW_TCP, &rule);
+ 	if (ret && valid)
+ 		return ret;
++	err = rt_rule_pair_write(rt, RT_RULE_SLOT_EXT6, RT_FLAGS_ROW_TCP6,
++				 &rule);
++	if (err && valid)
++		return err;
++	ret = ret ?: err;
++	rule.inner = true;
++	err = rt_rule_pair_write(rt, RT_RULE_SLOT_DSLITE,
++				 RT_FLAGS_ROW_DSLITE_TCP, &rule);
++	if (err && valid)
++		return err;
++	ret = ret ?: err;
++	rule.inner = false;
+ 
+ 	rule.fid = 0;
+ 	for (port = RT_PORT_FRONT_FIRST; port <= RT_PORT_FRONT_LAST; port++) {
+ 		rule.port = port;
+-		err = rt_rule_pair_write(rt, slot, &rule);
++		err = rt_rule_pair_write(rt, RT_RULE_SLOT_FRONT + slot,
++					 RT_FLAGS_ROW_TCP, &rule);
+ 		if (err && valid)
+ 			return err;
+ 		ret = ret ?: err;
++		err = rt_rule_pair_write(rt, RT_RULE_SLOT_FRONT6 + slot,
++					 RT_FLAGS_ROW_TCP6, &rule);
++		if (err && valid)
++			return err;
++		ret = ret ?: err;
+ 		slot += 2;
+ 	}
+ 
+@@ -766,12 +1433,17 @@
+ 	}
+ 
+ 	rt->enabled = false;
++	rt_vlan_mode(rt, false);
+ 
+ 	return rt_sessions_clear(rt);
+ }
+ 
++static int rt_qos_set(struct gswip_xrx500_rt *rt,
++		      const struct gswip_xrx500_rt_qos *cfg);
++
+ static int rt_enable(struct gswip_xrx500_rt *rt)
+ {
++	unsigned int i;
+ 	int err;
+ 
+ 	err = rt_sessions_clear(rt);
+@@ -784,19 +1456,14 @@
+ 	if (err)
+ 		return err;
+ 
+-	err = rt_flag_row_write(rt, RT_FLAGS_ROW_TCP, RT_FLAG_LO_OUTER_V4,
+-				RT_FLAG_LO_CARE, true);
+-	if (!err)
+-		err = rt_flag_row_write(rt, RT_FLAGS_ROW_TCP + 1,
+-					RT_FLAG_HI_TCP, RT_FLAG_HI_CARE, true);
+-	if (!err)
+-		err = rt_flag_row_write(rt, RT_FLAGS_ROW_UDP,
+-					RT_FLAG_LO_OUTER_V4, RT_FLAG_LO_CARE,
+-					true);
++	for (i = 0; !err && i < ARRAY_SIZE(rt_flags); i++) {
++		err = rt_flag_row_write(rt, 2 * i, rt_flags[i].lo,
++					rt_flags[i].lo_care, true);
++		if (!err)
++			err = rt_flag_row_write(rt, 2 * i + 1, rt_flags[i].hi,
++						rt_flags[i].hi_care, true);
++	}
+ 	if (!err)
+-		err = rt_flag_row_write(rt, RT_FLAGS_ROW_UDP + 1,
+-					RT_FLAG_HI_UDP, RT_FLAG_HI_CARE, true);
+-	if (!err)
+ 		err = rt_rules_write(rt, true);
+ 	if (err) {
+ 		rt_disable(rt);
+@@ -805,9 +1472,322 @@
+ 
+ 	rt->enabled = true;
+ 
++	if (rt->qos_again) {
++		struct gswip_xrx500_rt_qos cfg = rt->qos;
++
++		cfg.on = true;
++		if (rt_qos_set(rt, &cfg))
++			dev_warn(rt->priv->dev, "QoS is off after the reset\n");
++	}
++
+ 	return 0;
+ }
+ 
++/* ---- queues ---- */
++
++/* The rate is @ibs bits every 40 ns times 2^@exp times (@mant + 1): measured, the
++ * vendor's formula leaves the one out and is 6 % low at 100 Mbit/s. The largest
++ * @ibs has the finest steps, so of two equally good settings it is taken.
++ */
++static void rt_shaper_calc(u32 kbit, unsigned int *ibs, unsigned int *exp,
++			   u32 *mant)
++{
++	static const u16 bits[] = { 8 * 8, 32 * 8, 64 * 8, 96 * 8 };
++	u32 best = U32_MAX;
++	unsigned int e;
++	int i;
++
++	*ibs = 0;
++	*exp = 15;
++	*mant = 1023;
++	for (e = 0; e < 16; e++) {
++		for (i = ARRAY_SIZE(bits) - 1; i >= 0; i--) {
++			u32 num = (bits[i] * 25000U) >> e;
++			u32 m = DIV_ROUND_CLOSEST(num, kbit);
++			u32 off;
++
++			if (m < 2 || m > 1024)
++				continue;
++			off = abs_diff(num / m, kbit);
++			if (off >= best)
++				continue;
++			best = off;
++			*ibs = i;
++			*exp = e;
++			*mant = m - 1;
++		}
++	}
++}
++
++static void rt_shaper_set(struct gswip_xrx500_rt *rt, unsigned int id, u32 kbit)
++{
++	struct regmap *map = rt->priv->gswip;
++	unsigned int ibs, exp;
++	u32 mant;
++
++	if (!kbit) {
++		regmap_write(map, RT_SHAPER_CTRL(id), 0);
++		return;
++	}
++	rt_shaper_calc(kbit, &ibs, &exp, &mant);
++	/* 12 KiB of burst, in units of 64 bytes */
++	regmap_write(map, RT_SHAPER_CBS(id), 192);
++	regmap_write(map, RT_SHAPER_IBS(id), ibs);
++	regmap_write(map, RT_SHAPER_EXP(id), exp);
++	regmap_write(map, RT_SHAPER_MANT(id), mant);
++	regmap_write(map, RT_SHAPER_CTRL(id), 1);
++}
++
++static int rt_qmap_write(struct gswip_xrx500_rt *rt, unsigned int index, u8 q)
++{
++	struct rt_row row = { .val = { q } };
++
++	return rt_pce_access(rt, RT_PCE_TBL_QMAP, index, false, true, &row);
++}
++
++static int rt_queues_save(struct gswip_xrx500_rt *rt)
++{
++	struct rt_queues *o = &rt->saved;
++	unsigned int i;
++	u16 val[2];
++	int err = 0;
++
++	for (i = 0; !err && i < RT_QMAPS; i++) {
++		struct rt_row row;
++
++		err = rt_pce_access(rt, RT_PCE_TBL_QMAP, i, false, false, &row);
++		o->qmap[i] = row.val[0];
++	}
++	for (i = 0; !err && i < RT_QUEUES; i++) {
++		err = rt_bm_access(rt, RT_BM_TBL_QPORT, i, false, val);
++		o->qport[i] = val[0];
++		if (!err)
++			err = rt_bm_access(rt, RT_BM_TBL_WEIGHT, i, false, val);
++		o->weight[i] = val[0];
++		if (!err)
++			err = rt_bm_access(rt, RT_BM_TBL_WRED, RT_WRED_GREEN(i),
++					   false, o->wred[i]);
++	}
++
++	return err;
++}
++
++/* With a limit on downloads the external port must drop, not ask for a pause.
++ * It sent 8000 pause frames a second at 200 Mbit/s: what is before it then holds
++ * all frames alike, and an urgent one is lost there with the rest (8 % were).
++ * The other ports stay as they are; for uploads the pause is what helps.
++ */
++static void rt_ext_pause(struct gswip_xrx500_rt *rt, bool on)
++{
++	regmap_update_bits(rt->priv->gswip, GSWIP_SDMA_PCTRLp(RT_PORT_EXT),
++			   GSWIP_SDMA_PCTRL_FCEN,
++			   on ? GSWIP_SDMA_PCTRL_FCEN : 0);
++}
++
++/* Put everything back. The frames in the queues have to be gone before a queue
++ * gets another port, and no new ones come once the map is back.
++ */
++static int rt_qos_off(struct gswip_xrx500_rt *rt)
++{
++	struct rt_queues *o = &rt->saved;
++	unsigned int i;
++	int err, ret = 0;
++	u16 val[2];
++
++	for (i = 0; i < RT_QMAPS; i++) {
++		err = rt_qmap_write(rt, i, o->qmap[i]);
++		ret = ret ?: err;
++	}
++	for (i = 0; i < RT_QUEUES; i++)
++		regmap_write(rt->priv->gswip, RT_QSHAPER(i), 0);
++	rt_shaper_set(rt, RT_SHAPER_UP, 0);
++	rt_shaper_set(rt, RT_SHAPER_DOWN, 0);
++	rt_ext_pause(rt, true);
++	/* Should a borrowed queue hold a frame still, it goes to a port that
++	 * nothing is at.
++	 */
++	msleep(50);
++	for (i = 0; i < RT_QUEUES; i++) {
++		val[0] = o->qport[i];
++		val[1] = 0;
++		err = rt_bm_access(rt, RT_BM_TBL_QPORT, i, true, val);
++		ret = ret ?: err;
++		val[0] = o->weight[i];
++		err = rt_bm_access(rt, RT_BM_TBL_WEIGHT, i, true, val);
++		ret = ret ?: err;
++		err = rt_bm_access(rt, RT_BM_TBL_WRED, RT_WRED_GREEN(i), true,
++				   o->wred[i]);
++		ret = ret ?: err;
++	}
++
++	return ret;
++}
++
++struct rt_queue {
++	u8 port;
++	u8 qos_class;
++	bool used;
++};
++
++/* A queue of a shaped class: how long, how heavy, which shaper */
++static int rt_queue_setup(struct gswip_xrx500_rt *rt, unsigned int q,
++			  const struct rt_queue *plan)
++{
++	bool up = plan->port == RT_PORT_EXT;
++	u32 kbit = up ? rt->qos.up_kbit : rt->qos.down_kbit;
++	u16 val[2] = { };
++	int err;
++
++	/* the port, as the vendor writes it: twice, the second time in parts */
++	val[0] = plan->port << 8 | (plan->port & 7) | (plan->port >> 3) << 4;
++	err = rt_bm_access(rt, RT_BM_TBL_QPORT, q, true, val);
++	if (err)
++		return err;
++
++	/* first the urgent ones, the rest four to one */
++	switch (plan->qos_class) {
++	case GSWIP_XRX500_RT_CLASS_URGENT:
++		val[0] = RT_WEIGHT_STRICT;
++		break;
++	case GSWIP_XRX500_RT_CLASS_BULK:
++		val[0] = 0x1800;
++		break;
++	default:
++		val[0] = 0x6000;
++		break;
++	}
++	err = rt_bm_access(rt, RT_BM_TBL_WEIGHT, q, true, val);
++	if (err)
++		return err;
++
++	/* Drop from this many segments of 256 bytes on. Between eight full size
++	 * frames, below which TCP stalls, and all that the eight bits hold.
++	 */
++	val[0] = rt->saved.wred[q][0];
++	val[1] = rt->saved.wred[q][1];
++	if (kbit) {
++		val[0] = clamp(kbit / 8 * min(qos_queue_ms, 100U) / 256, 48U,
++			       255U);
++		val[1] = val[0];
++	}
++	err = rt_bm_access(rt, RT_BM_TBL_WRED, RT_WRED_GREEN(q), true, val);
++	if (err)
++		return err;
++
++	return regmap_write(rt->priv->gswip, RT_QSHAPER(q),
++			    kbit ? RT_QSHAPER_EN | (up ? RT_SHAPER_UP :
++						    RT_SHAPER_DOWN) : 0);
++}
++
++/* Two queues belong to each of the 16 ports, for class field 0 and for the
++ * rest. Three per port are needed, and one more where frames also come from the
++ * processor or the bridge, which the limit is not for. The queues of ports that
++ * nothing uses make up for it:
++ *
++ *  WAN: 0-2 normal: its first queue; 3 bulk: its second; 4-7 urgent: one more
++ *  jacks and WLANs: 0-7 unlimited: the first; 8-10 normal: the second;
++ *	11 bulk and 12-15 urgent: one more each
++ *  processor: 8-15, a stream it is to give to stations: the second
++ */
++static int rt_qos_on(struct gswip_xrx500_rt *rt)
++{
++	static const u8 spare[] = { 1, 6, 7, 10, 11, 12, 13, 14 };
++	static const u8 down[] = { 3, 4, 5, 8, 9 };
++	struct rt_queue plan[RT_QUEUES] = { };
++	u8 map[16][RT_TCS];
++	unsigned int i, tc, port, next = 0;
++	int err = 0;
++
++	BUILD_BUG_ON(1 + 2 * ARRAY_SIZE(down) > 2 * ARRAY_SIZE(spare));
++#define RT_SPARE(n)	(2 * spare[(next + (n)) / 2] + (next + (n)) % 2)
++	for (port = 0; port < 16; port++)
++		for (tc = 0; tc < RT_TCS; tc++)
++			map[port][tc] = rt->saved.qmap[port << 4 | tc];
++
++	for (tc = 0; tc < RT_TCS; tc++) {
++		unsigned int q = 2 * RT_PORT_EXT;
++
++		if (tc == GSWIP_XRX500_RT_TC_UP_BULK)
++			q++;
++		else if (tc > GSWIP_XRX500_RT_TC_UP_BULK && tc < 8)
++			q = RT_SPARE(0);
++		map[RT_PORT_EXT][tc] = q;
++	}
++	plan[2 * RT_PORT_EXT] = (struct rt_queue)
++		{ RT_PORT_EXT, GSWIP_XRX500_RT_CLASS_NORMAL, true };
++	plan[2 * RT_PORT_EXT + 1] = (struct rt_queue)
++		{ RT_PORT_EXT, GSWIP_XRX500_RT_CLASS_BULK, true };
++	plan[RT_SPARE(0)] = (struct rt_queue)
++		{ RT_PORT_EXT, GSWIP_XRX500_RT_CLASS_URGENT, true };
++	next++;
++
++	for (i = 0; i < ARRAY_SIZE(down); i++) {
++		port = down[i];
++		for (tc = 0; tc < RT_TCS; tc++)
++			map[port][tc] = tc < 8 ? 2 * port :
++					tc < 11 ? 2 * port + 1 :
++					tc == 11 ? RT_SPARE(0) : RT_SPARE(1);
++		plan[2 * port + 1] = (struct rt_queue)
++			{ port, GSWIP_XRX500_RT_CLASS_NORMAL, true };
++		plan[map[port][11]] = (struct rt_queue)
++			{ port, GSWIP_XRX500_RT_CLASS_BULK, true };
++		plan[map[port][13]] = (struct rt_queue)
++			{ port, GSWIP_XRX500_RT_CLASS_URGENT, true };
++		next += 2;
++	}
++	for (tc = 0; tc < RT_TCS; tc++)
++		map[0][tc] = tc >= 8;
++	plan[1] = (struct rt_queue)
++		{ 0, GSWIP_XRX500_RT_CLASS_URGENT, true };
++#undef RT_SPARE
++
++	rt_shaper_set(rt, RT_SHAPER_UP, rt->qos.up_kbit);
++	rt_shaper_set(rt, RT_SHAPER_DOWN, rt->qos.down_kbit);
++	rt_ext_pause(rt, !rt->qos.down_kbit);
++	for (i = 0; !err && i < RT_QUEUES; i++)
++		if (plan[i].used)
++			err = rt_queue_setup(rt, i, &plan[i]);
++	/* the queues are ready before a frame is sent there */
++	for (i = 0; !err && i < 16 * RT_TCS; i++) {
++		err = rt_qmap_write(rt, i, map[i >> 4][i & 15]);
++		if (!err)
++			err = rt_qmap_write(rt, RT_QMAP_BYPASS | i,
++					    map[i >> 4][i & 15]);
++	}
++
++	return err;
++}
++
++static int rt_qos_set(struct gswip_xrx500_rt *rt,
++		      const struct gswip_xrx500_rt_qos *cfg)
++{
++	bool was = rt->qos.on;
++	int err;
++
++	/* No domain yet means the port has not been set up. */
++	if (!rt->fid)
++		return -EAGAIN;
++	rt->qos_again = false;
++	if (!cfg->on) {
++		rt->qos.on = false;
++		return was ? rt_qos_off(rt) : 0;
++	}
++	if (!was) {
++		err = rt_queues_save(rt);
++		if (err)
++			return err;
++	}
++
++	rt->qos = *cfg;
++	err = rt_qos_on(rt);
++	if (err) {
++		rt->qos.on = false;
++		rt_qos_off(rt);
++	}
++
++	return err;
++}
++
+ static int rt_enable_get(void *data, u64 *val)
+ {
+ 	struct gswip_xrx500_rt *rt = data;
+@@ -941,6 +1921,70 @@
+ 	return ret < 0 ? ret : len;
+ }
+ 
++static int rt_qos_show(struct seq_file *m, void *v)
++{
++	static const char * const name[] = { "normal", "bulk", "urgent" };
++	unsigned int n[2][GSWIP_XRX500_RT_CLASSES] = { };
++	struct gswip_xrx500_rt *rt = m->private;
++	unsigned int i, dir;
++
++	mutex_lock(&rt->lock);
++	seq_printf(m, "on %d up_kbit %u down_kbit %u\n", rt->qos.on,
++		   rt->qos.on ? rt->qos.up_kbit : 0,
++		   rt->qos.on ? rt->qos.down_kbit : 0);
++	for (i = 0; rt->enabled && i < RT_SESSIONS; i++) {
++		struct rt_row row;
++
++		if (!rt->node[i].valid)
++			continue;
++		if (rt_row_access(rt, RT_TABLE_SESSION, i, RT_OP_READ, &row))
++			break;
++		dir = !!(row.val[12] & RT_VAL12_UPSTREAM);
++		n[dir][rt->node[i].qos_class]++;
++	}
++	mutex_unlock(&rt->lock);
++	for (dir = 0; dir < 2; dir++)
++		for (i = 0; i < GSWIP_XRX500_RT_CLASSES; i++)
++			seq_printf(m, "%s %s %u\n", dir ? "up" : "down", name[i],
++				   n[dir][i]);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rt_qos);
++
++static void rt_session_show6(struct seq_file *m, struct gswip_xrx500_rt *rt,
++			     unsigned int i, const struct rt_row *row)
++{
++	const struct rt_node *n = &rt->node[i];
++
++	seq_printf(m, "%u: hash %u ext %u [%pI6c]:%u > [%pI6c]:%u %s ports 0x%x hit %u count %u",
++		   i, n->hash, row->key[4] & 0xff,
++		   &rt->ip6[n->sip / RT_IP6_ROWS].addr, row->key[3],
++		   &rt->ip6[n->dip / RT_IP6_ROWS].addr, row->key[2],
++		   row->val[12] & RT_VAL12_UPSTREAM ? "up" : "down",
++		   row->val[0], !!(row->val[12] & RT_VAL12_HIT),
++		   row->val[10] | (u32)row->val[11] << 16);
++}
++
++static void rt_session_show_wrap(struct seq_file *m, struct gswip_xrx500_rt *rt,
++				 const struct rt_node *n,
++				 const struct rt_row *row)
++{
++	if (n->pppoe)
++		seq_printf(m, " pppoe %u", rt->pppoe[n->pppoe].id);
++	else if (row->val[12] & RT_VAL12_PPPOE)
++		seq_puts(m, " pppoe off");
++	if (n->vlan)
++		seq_printf(m, " vlan %u", rt->vlan[n->vlan].id);
++	if (n->tunnel)
++		seq_printf(m, " tunnel %pI6c", &rt->tunnel[n->tunnel].daddr);
++	else if (FIELD_GET(RT_VAL12_TUNNEL, row->val[12]))
++		seq_puts(m, " tunnel off");
++	if (row->val[12] & RT_VAL12_TC)
++		seq_printf(m, " tc %u", (u32)FIELD_GET(RT_VAL9_TC, row->val[9]));
++	seq_putc(m, '\n');
++}
++
+ static int rt_sessions_show(struct seq_file *m, void *v)
+ {
+ 	struct gswip_xrx500_rt *rt = m->private;
+@@ -960,16 +2004,22 @@
+ 		if (err)
+ 			break;
+ 
+-		sip = cpu_to_be32(rt->ip[n->sip].addr);
+-		dip = cpu_to_be32(rt->ip[n->dip].addr);
+-		nip = cpu_to_be32(rt->ip[n->nip].addr);
+-		seq_printf(m, "%u: hash %u ext %u %pI4:%u > %pI4:%u %s %pI4:%u ports 0x%x hit %u count %u\n",
+-			   i, n->hash, row.key[4] & 0xff, &sip, row.key[3],
+-			   &dip, row.key[2],
+-			   row.val[12] & RT_VAL12_UPSTREAM ? "snat" : "dnat",
+-			   &nip, row.val[3], row.val[0],
+-			   !!(row.val[12] & RT_VAL12_HIT),
+-			   row.val[10] | (u32)row.val[11] << 16);
++		if (n->ipv6) {
++			rt_session_show6(m, rt, i, &row);
++		} else {
++			sip = cpu_to_be32(rt->ip[n->sip].addr);
++			dip = cpu_to_be32(rt->ip[n->dip].addr);
++			nip = cpu_to_be32(rt->ip[n->nip].addr);
++			seq_printf(m, "%u: hash %u ext %u %pI4:%u > %pI4:%u %s %pI4:%u ports 0x%x hit %u count %u",
++				   i, n->hash, row.key[4] & 0xff, &sip,
++				   row.key[3], &dip, row.key[2],
++				   row.val[12] & RT_VAL12_UPSTREAM ? "snat" :
++								     "dnat",
++				   &nip, row.val[3], row.val[0],
++				   !!(row.val[12] & RT_VAL12_HIT),
++				   row.val[10] | (u32)row.val[11] << 16);
++		}
++		rt_session_show_wrap(m, rt, n, &row);
+ 		seq_printf(m, "  key %*phN\n  val %*phN\n",
+ 			   (int)sizeof(row.key), row.key,
+ 			   (int)sizeof(row.val), row.val);
+@@ -1022,6 +2072,30 @@
+ static int rt_cbm_enable(void *ctx, bool on)
+ {
+ 	return rt_enable_set(ctx, on);
++}
++
++static int rt_cbm_class(void *ctx, unsigned int handle, u8 qos_class)
++{
++	struct gswip_xrx500_rt *rt = ctx;
++	int ret;
++
++	mutex_lock(&rt->lock);
++	ret = rt->enabled ? rt_session_class(rt, handle, qos_class) : -ENODEV;
++	mutex_unlock(&rt->lock);
++
++	return ret;
++}
++
++static int rt_cbm_qos(void *ctx, const struct gswip_xrx500_rt_qos *cfg)
++{
++	struct gswip_xrx500_rt *rt = ctx;
++	int ret;
++
++	mutex_lock(&rt->lock);
++	ret = rt_qos_set(rt, cfg);
++	mutex_unlock(&rt->lock);
++
++	return ret;
+ }
+ 
+ static const struct gswip_xrx500_rt_ops rt_cbm_ops = {
+@@ -1029,6 +2103,8 @@
+ 	.session_del = rt_cbm_del,
+ 	.session_stats = rt_cbm_stats,
+ 	.enable = rt_cbm_enable,
++	.session_class = rt_cbm_class,
++	.qos = rt_cbm_qos,
+ };
+ 
+ struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
+@@ -1052,6 +2128,7 @@
+ 				   &rt_enable_fops);
+ 	debugfs_create_file_unsafe("path", 0600, rt->dir, rt, &rt_path_fops);
+ 	debugfs_create_file("sessions", 0600, rt->dir, rt, &rt_sessions_fops);
++	debugfs_create_file("qos", 0400, rt->dir, rt, &rt_qos_fops);
+ 
+ 	rt->cbm_registered = !gswip_xrx500_cbm_rt_register(&rt_cbm_ops, rt);
+ 	if (!rt->cbm_registered)
+@@ -1077,6 +2154,8 @@
+ 	mutex_lock(&rt->lock);
+ 	if (rt->enabled)
+ 		rt_disable(rt);
++	if (rt->qos.on)
++		rt_qos_off(rt);
+ 	mutex_unlock(&rt->lock);
+ 
+ 	kvfree(rt);
+@@ -1096,6 +2175,9 @@
+ 
+ 	mutex_lock(&rt->lock);
+ 	rt->enabled = false;
++	rt->vlan_on = false;
++	rt->qos_again |= rt->qos.on;
++	rt->qos.on = false;
+ 	rt_shadow_clear(rt);
+ 	mutex_unlock(&rt->lock);
+ }
+@@ -1170,7 +2252,8 @@
+ 		.nat_port = flow->nat_port,
+ 		.ports = flow->ports, .subif = flow->subif, .mtu = flow->mtu,
+ 		.ext_id = flow->ext_id, .upstream = flow->upstream,
+-		.route_only = flow->route_only,
++		.route_only = flow->route_only || flow->ipv6,
++		.flow = flow,
+ 	};
+ 	int ret;
+ 

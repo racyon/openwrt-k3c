@@ -79,6 +79,27 @@ function cryptoText(st) {
 	return '사용 안 함 (소프트웨어 암호)' + (why ? ': ' + why : '');
 }
 
+var kinds = { ipv6: 'IPv6', pppoe: 'PPPoE', vlan: 'WAN VLAN', dslite: 'DS-Lite' };
+
+/* the kinds of connection the switch takes besides plain IPv4 */
+function kindsText(o) {
+	return Object.keys(kinds).map(function(k) {
+		return kinds[k] + ' ' + (o[k] == 'Y' ? '켜짐' : o[k] == 'N' ? '꺼짐' : '없음');
+	}).join(' / ');
+}
+
+function qosText(st) {
+	var q = st.qos || {}, state = q.state || '';
+	if (/^error/.test(state))
+		return '실패 (' + state + ')';
+	if (!state || state == 'off')
+		return !q.wanted ? '꺼짐' : st.sqm ? '꺼짐: SQM이 켜져 있어 함께 쓸 수 없음' : '꺼짐 (시작하지 못함, 시스템 로그의 k3c-qos 참고)';
+	var rate = function(kbit) { return +kbit ? (kbit / 1000) + ' Mbit/s' : '제한 없음'; };
+	var v = state.split(' '), n = (q.classes || '0 0 0').split(' ');
+	return '동작 중 · 보내기 ' + rate(v[0]) + ', 받기 ' + rate(v[1]) +
+		' · 가속 중인 연결: 우선 ' + n[0] + ' / 보통 ' + n[1] + ' / 대량 ' + n[2];
+}
+
 var endText = {
 	'kernel panic': '커널 패닉',
 	'watchdog': 'watchdog 재부팅',
@@ -150,6 +171,8 @@ function renderStatus(st) {
 	var o = st.offload;
 	rows.push(row('NAT 오프로드',
 		!o.sw ? '꺼짐' : (o.hw && o.flowtable_hw ? '하드웨어' : '소프트웨어')));
+	rows.push(row('IPv4 밖의 하드웨어 가속', kindsText(o)));
+	rows.push(row('하드웨어 QoS', qosText(st)));
 	rows.push(row('LAN 수신 우회(relay) / 올리기 오프로드', (o.lan_relay || '-') + ' / ' + (o.upload || '-')));
 	rows.push(row('암호 엔진(EIP97)', cryptoText(st)));
 	if (st.crypto_fails)
@@ -205,8 +228,20 @@ function renderStatus(st) {
 }
 
 return view.extend({
+	/*
+	 * One form after the other. All at once, as by default, each sends what any
+	 * of them has changed: an option is then deleted four times, and the second
+	 * time is an error that stops the save.
+	 */
+	handleSave: function(ev) {
+		var maps = document.getElementById('maincontent').querySelectorAll('.cbi-map');
+		return Array.prototype.reduce.call(maps, function(done, map) {
+			return done.then(function() { return dom.callClassMethod(map, 'save'); });
+		}, Promise.resolve());
+	},
+
 	load: function() {
-		return Promise.all([ readStatus(), uci.load('wireless') ]);
+		return Promise.all([ readStatus(), uci.load('wireless'), uci.load('k3c-qos') ]);
 	},
 
 	render: function(data) {
@@ -218,7 +253,7 @@ return view.extend({
 			});
 		}, 5);
 
-		var m1, m2, m3, s, o;
+		var m1, m2, m3, m4, s, o;
 
 		m1 = new form.Map('k3c');
 		s = m1.section(form.NamedSection, 'global', 'global', 'Wi-Fi 하드웨어 경로 (DirectConnect)');
@@ -235,6 +270,14 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		s = m1.section(form.NamedSection, 'global', 'global', 'IPv4 밖의 하드웨어 가속',
+			'하드웨어 플로 오프로드가 켜져 있을 때, 이런 연결도 스위치가 처리합니다. 인터넷이 이상하면 하나씩 꺼 보세요. 끄면 프로세서가 처리합니다.');
+		Object.keys(kinds).forEach(function(k) {
+			o = s.option(form.Flag, 'offload_' + k, kinds[k]);
+			o.default = '1';
+			o.rmempty = false;
+		});
+
 		m2 = new form.Map('firewall');
 		s = m2.section(form.TypedSection, 'defaults', 'NAT 오프로드');
 		s.anonymous = true;
@@ -242,6 +285,43 @@ return view.extend({
 		o = s.option(form.Flag, 'flow_offloading', '소프트웨어 플로 오프로드');
 		o = s.option(form.Flag, 'flow_offloading_hw', '하드웨어 플로 오프로드');
 		o.depends('flow_offloading', '1');
+
+		// saved in kbit/s, shown in Mbit/s
+		var mbit = function(name, title, text) {
+			var o = s.option(form.Value, name, title, text);
+			o.datatype = 'and(ufloat,max(1000))';
+			o.placeholder = '0';
+			o.rmempty = false;
+			o.default = '0';
+			o.cfgvalue = function(section) {
+				return String((+uci.get('k3c-qos', section, name) || 0) / 1000);
+			};
+			o.write = function(section, value) {
+				uci.set('k3c-qos', section, name, String(Math.round(value * 1000)));
+			};
+			o.validate = function(section, value) {
+				return +value == 0 || +value >= 1 || '0(제한 없음)이거나 1 이상이어야 합니다';
+			};
+			o.depends('enabled', '1');
+			o.retain = true;	// switched off: the speeds stay
+			return o;
+		};
+
+		m4 = new form.Map('k3c-qos');
+		s = m4.section(form.NamedSection, 'global', 'qos', '하드웨어 QoS',
+			'회선이 꽉 찼을 때 급한 연결을 먼저 보냅니다. 하드웨어 가속을 켠 채로 동작합니다. ' +
+			'DNS, 핑, 통화처럼 급하다고 표시된 연결은 우선, 많이 받은 연결은 대량, 나머지는 보통입니다. ' +
+			'SQM과는 함께 쓸 수 없습니다.');
+		o = s.option(form.Flag, 'enabled', '하드웨어 QoS 켜기');
+		o.rmempty = false;
+		mbit('upload', '보내기 속도 (Mbit/s)', '회선에서 실제로 나오는 속도의 90% 정도를 넣으세요. 0이면 제한하지 않습니다.');
+		mbit('download', '받기 속도 (Mbit/s)', '하드웨어가 처리하는 연결에만 걸립니다.');
+		o = s.option(form.Value, 'bulk_mb', '대량으로 보는 크기 (MB)', '한 연결이 이만큼 보내거나 받으면 대량으로 내립니다. 0이면 내리지 않습니다.');
+		o.datatype = 'range(0,1000000)';
+		o.default = '10';
+		o.rmempty = false;
+		o.depends('enabled', '1');
+		o.retain = true;
 
 		m3 = new form.Map('wireless');
 		s = m3.section(form.TypedSection, 'wifi-device', 'Wi-Fi 옵션');
@@ -257,7 +337,7 @@ return view.extend({
 		o.rmempty = false;
 		o.depends('band', '2g');
 
-		return Promise.all([ m1.render(), m2.render(), m3.render() ]).then(function(nodes) {
+		return Promise.all([ m1.render(), m2.render(), m4.render(), m3.render() ]).then(function(nodes) {
 			return E([], [
 				E('h2', {}, 'K3C: 가속과 온도'),
 				box

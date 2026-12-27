@@ -114,7 +114,7 @@ static int dc_flow_add(void *ctx, struct flow_cls_offload *cls,
 	if (flow->upstream)
 		return -ENODEV;
 	/* the conduit only offers TCP and UDP */
-	if (!f->all && (flow->saddr != ntohl(f->server) ||
+	if (!f->all && (flow->ipv6 || flow->saddr != ntohl(f->server) ||
 			flow->sport != f->port))
 		return -ENODEV;
 	if (f->proto &&
@@ -181,7 +181,10 @@ static int dc_flow_add(void *ctx, struct flow_cls_offload *cls,
 	daddr = cpu_to_be32(flow->daddr);
 	naddr = cpu_to_be32(flow->nat_addr);
 	/* many flows: the first lines only */
-	if (dc_flow_may_log(f))
+	if (flow->ipv6 && dc_flow_may_log(f))
+		dev_info(dev, "DC6: flow taken: IPv6, port %u > %u, ports 0x%x subif 0x%04x\n",
+			 flow->sport, flow->dport, flow->ports, flow->subif);
+	else if (!flow->ipv6 && dc_flow_may_log(f))
 		dev_info(dev, "DC6: flow taken: %pI4:%u > %pI4:%u, to %pI4:%u, ports 0x%x subif 0x%04x\n",
 			 &saddr, flow->sport, &daddr, flow->dport, &naddr,
 			 flow->nat_port, flow->ports, flow->subif);

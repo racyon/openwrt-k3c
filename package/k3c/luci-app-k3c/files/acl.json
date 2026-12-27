@@ -8,7 +8,7 @@
 			"ubus": {
 				"file": [ "exec" ]
 			},
-			"uci": [ "k3c", "firewall", "wireless" ]
+			"uci": [ "k3c", "k3c-qos", "firewall", "wireless" ]
 		},
 		"write": {
 			"file": {
@@ -22,7 +22,7 @@
 			"ubus": {
 				"file": [ "exec" ]
 			},
-			"uci": [ "k3c", "firewall", "wireless" ]
+			"uci": [ "k3c", "k3c-qos", "firewall", "wireless" ]
 		}
 	}
 }

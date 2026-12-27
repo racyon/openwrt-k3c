@@ -18,7 +18,7 @@ define Device/phicomm_k3c-a1
 	block-mount iw pciutils usbutils uboot-envtools \
 	tcpdump igmpproxy miniupnpd-nftables luci-app-upnp \
 	sqm-scripts luci-app-sqm \
-	luci luci-app-k3c kmod-k3c-tsensor \
+	luci luci-app-k3c k3c-qos kmod-k3c-tsensor ds-lite \
 	wireguard-tools kmod-wireguard luci-proto-wireguard \
 	openvpn-mbedtls luci-proto-openvpn kmod-ovpn-backports \
 	strongswan strongswan-minimal strongswan-swanctl luci-app-strongswan-swanctl \

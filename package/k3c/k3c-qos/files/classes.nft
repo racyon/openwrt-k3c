@@ -1,0 +1,26 @@
+# K3C hardware QoS: which connections are urgent (1:1) or bulk (1:3). All others
+# are normal, and become bulk once they have carried bulk_mb. The class goes into
+# the hardware together with the connection, so it is kept in the mark of the
+# connection (bits 28 and 29): the packet that hands it over may be an answer,
+# which does not carry the mark of the device that began.
+table inet k3c_qos
+delete table inet k3c_qos
+table inet k3c_qos {
+	chain forward {
+		type filter hook forward priority mangle; policy accept;
+		ct direction original ip dscp { ef, 44, cs5, cs6, cs7, af41, af42, af43 } ct mark set ct mark or 0x10000000
+		ct direction original ip6 dscp { ef, 44, cs5, cs6, cs7, af41, af42, af43 } ct mark set ct mark or 0x10000000
+		ct direction original meta l4proto { tcp, udp } th dport 53 ct mark set ct mark or 0x10000000
+		ct direction original ip dscp { cs1, 1 } ct mark set ct mark or 0x20000000
+		ct direction original ip6 dscp { cs1, 1 } ct mark set ct mark or 0x20000000
+		meta l4proto { icmp, ipv6-icmp } meta priority set 1:1 accept
+		ct mark and 0x10000000 != 0 meta priority set 1:1 accept
+		ct mark and 0x20000000 != 0 meta priority set 1:3
+	}
+
+	chain output {
+		type filter hook output priority mangle; policy accept;
+		meta l4proto { icmp, ipv6-icmp } meta priority set 1:1
+		meta l4proto { tcp, udp } th dport 53 meta priority set 1:1
+	}
+}

@@ -91,6 +91,18 @@ json_add_boolean hw "$(uci -q get firewall.@defaults[0].flow_offloading_hw || ec
 json_add_boolean flowtable_hw "$(nft list flowtables 2>/dev/null | grep -q 'flags offload' && echo 1 || echo 0)"
 json_add_string lan_relay "$(first $SYS/module/xrx500_cbm/parameters/lan_relay)"
 json_add_string upload "$(first $SYS/module/xrx500_cbm/parameters/upload_offload)"
+for o in ipv6 pppoe vlan dslite; do
+	json_add_string $o "$(first $SYS/module/xrx500_cbm/parameters/offload_$o)"
+done
+json_close_object
+
+# the switch's own queues: "off", "error N" or "UP DOWN BULK"; connections by
+# class, counted by their download half
+json_add_object qos
+json_add_boolean wanted "$(uci -q get k3c-qos.global.enabled || echo 0)"
+json_add_string state "$(first $SYS/module/xrx500_cbm/parameters/qos)"
+json_add_string classes "$(awk '$1 == "down" { n[$2] = $3 } END { print n["urgent"] + 0, n["normal"] + 0, n["bulk"] + 0 }' \
+	$SYS/kernel/debug/gswip-xrx500-rt/qos 2>/dev/null)"
 json_close_object
 
 # a speed limiter (SQM) turned on: it only sees what goes through the processor

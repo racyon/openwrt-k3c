@@ -1,0 +1,807 @@
+From: racy <racyon@gmail.com>
+Date: Sun, 27 Dec 2026 15:00:00 +0900
+Subject: [PATCH] net: xrx500: offload IPv6, PPPoE, WAN VLAN and DS-Lite flows, QoS
+
+Translate these flows into sessions, each kind with its own switch
+(xrx500_cbm.offload_*), and keep the sessions of a tunnel in line with the route
+to its far end. xrx500_cbm.qos sets the limits; the class comes from "meta
+priority" (1:1 urgent, 1:3 bulk) and from the bytes a flow has carried.
+
+A flow that arrives in PPPoE is now unwrapped or refused. Before, its session
+sent the PPPoE header on to the LAN, and downloads stood still.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/include/linux/xrx500_dc.h
++++ b/include/linux/xrx500_dc.h
+@@ -110,7 +110,8 @@
+  *            bound device; @dev is that device (the conduit for switch ports).
+  *            Return -ENODEV to leave it to the conduit, anything else is the
+  *            result.
+- * @flow_add: a routed IPv4 NAPT flow is about to be installed. @dsa_port is
++ * @flow_add: a routed flow, IPv4 or (@flow->ipv6) IPv6, is about to be
++ *            installed. @dsa_port is
+  *            negative if @odev is not a switch port. @flow is filled in as far
+  *            as the conduit can; a WLAN destination has to set ports, subif
+  *            and ext. Return 0 to claim it, -ENODEV if it is not yours, any
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c	2026-12-26 15:09:44
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c	2026-12-27 15:15:15
+@@ -29,7 +29,9 @@
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
++#include <linux/if_arp.h>
+ #include <linux/if_ether.h>
++#include <linux/if_pppox.h>
+ #include <linux/if_vlan.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
+@@ -64,7 +66,11 @@
+  */
+ #include <net/dsa.h>
+ #include <net/flow_offload.h>
++#include <net/ip6_route.h>
++#include <net/ip6_tunnel.h>
++#include <net/neighbour.h>
+ #include <net/pkt_cls.h>
++#include <net/rtnetlink.h>
+ 
+ #include <linux/gswip_xrx500_rt.h>
+ 
+@@ -1685,7 +1691,48 @@
+  *
+  * The descriptor is committed by its last word. Everything else - the two
+  * leading words and the data pointer - must be visible first.
++ */
++/* Whether the WAN port has queues for more than one class now */
++static bool xrx500_cbm_qos_tx;
++
++/* What a rule set with "meta priority" for a class; major 1 as for a qdisc */
++#define XRX500_CBM_PRIO_URGENT		0x10001U
++#define XRX500_CBM_PRIO_BULK		0x10003U
++
++/* Without limits: the class the default header of that channel names, which has
++ * the second queue of the port, next to the one of the forwarded frames.
++ */
++#define XRX500_CBM_TC_DEFAULT		3
++
++/* The class field for a frame of the processor to the WAN port. Address
++ * resolution and the control protocols of PPP come before any data: a line that
++ * is full must not lose its session.
+  */
++static u8 xrx500_cbm_tx_class(const struct sk_buff *skb)
++{
++	const u8 *p = skb->data + PMAC_TX_HDR_LEN + 2 * ETH_ALEN;
++	u16 proto = get_unaligned_be16(p);
++
++	if (!READ_ONCE(xrx500_cbm_qos_tx))
++		return XRX500_CBM_TC_DEFAULT;
++
++	if (skb->priority == XRX500_CBM_PRIO_URGENT)
++		return GSWIP_XRX500_RT_TC_UP_URGENT;
++	if (skb->priority == XRX500_CBM_PRIO_BULK)
++		return GSWIP_XRX500_RT_TC_UP_BULK;
++
++	if (proto == ETH_P_8021Q) {
++		p += VLAN_HLEN;
++		proto = get_unaligned_be16(p);
++	}
++	if (proto == ETH_P_ARP || proto == ETH_P_PPP_DISC ||
++	    (proto == ETH_P_PPP_SES &&
++	     get_unaligned_be16(p + 2 + sizeof(struct pppoe_hdr)) >= 0xc000))
++		return GSWIP_XRX500_RT_TC_UP_URGENT;
++
++	return GSWIP_XRX500_RT_TC_UP_NORMAL;
++}
++
+ static netdev_tx_t xrx500_cbm_xmit(struct sk_buff *skb,
+ 				   struct net_device *ndev)
+ {
+@@ -1770,6 +1817,9 @@
+ 	}
+ 
+ 	memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
++	/* the low half of byte 2 of the switch header, which the tagger left 0 */
++	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN)
++		buf[XRX500_CBM_TX_OFFSET + 2] |= xrx500_cbm_tx_class(skb);
+ 
+ 	/*
+ 	 * The segment pool is a reserved region carried with no kernel page
+@@ -2757,8 +2807,10 @@
+  * routing module's ops, which the module registers below. Modelled on
+  * drivers/net/ethernet/mediatek/mtk_ppe_offload.c.
+  *
+- * First cut: IPv4 HNAPT only, one rewrite (SNAT or DNAT) per session, no
+- * VLAN/PPPoE/bridge/IPv6. Not exercised on hardware.
++ * One rewrite (SNAT or DNAT) per session, of IPv4 only. On the WAN side a frame
++ * may also be IPv6, in PPPoE, in one C-VLAN or both, or IPv4 in an IPv6 tunnel
++ * (DS-Lite) that runs over plain Ethernet. Everything else is refused and stays
++ * with the processor.
+  * ------------------------------------------------------------------------- */
+ 
+ static DEFINE_MUTEX(xrx500_cbm_rt_lock);
+@@ -2774,8 +2826,30 @@
+ 	int owner;		/* registrant slot that claimed it, or -1 */
+ 	int iifindex;
+ 	int oifindex;
++	u8 feats;		/* BIT(enum xrx500_cbm_feat) */
++	u64 total;		/* bytes, for the class */
+ 	struct gswip_xrx500_rt_flow flow;
+ };
++
++enum xrx500_cbm_feat {
++	XRX500_CBM_FEAT_IPV6,
++	XRX500_CBM_FEAT_PPPOE,
++	XRX500_CBM_FEAT_VLAN,
++	XRX500_CBM_FEAT_DSLITE,
++	XRX500_CBM_FEATS,
++};
++
++/* Read and written under xrx500_cbm_rt_lock, but for the parameter's get */
++static bool xrx500_cbm_feat_on[XRX500_CBM_FEATS] = { true, true, true, true };
++static u32 xrx500_cbm_feat_added[XRX500_CBM_FEATS];
++static u32 xrx500_cbm_feat_refused[XRX500_CBM_FEATS];
++
++/* caller holds xrx500_cbm_rt_lock */
++static struct {
++	struct gswip_xrx500_rt_qos cfg;
++	u64 bulk_bytes;		/* from here on a session is bulk; 0: never */
++	int err;		/* of the last attempt to set it up */
++} xrx500_cbm_qos;
+ 
+ /* caller holds xrx500_cbm_rt_lock */
+ static struct xrx500_wlan *xrx500_wlan_get(int i)
+@@ -2869,6 +2943,8 @@
+ 		xrx500_cbm_flow_free(fl);
+ 	xrx500_cbm_rt_ops = NULL;
+ 	xrx500_cbm_rt_ctx = NULL;
++	WRITE_ONCE(xrx500_cbm_qos_tx, false);
++	xrx500_cbm_qos.err = -ENODEV;
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+ }
+ EXPORT_SYMBOL_GPL(gswip_xrx500_cbm_rt_unregister);
+@@ -2929,17 +3005,220 @@
+ #endif
+ }
+ 
++static bool xrx500_cbm_is_ip6tnl(const struct net_device *dev)
++{
++	return IS_BUILTIN(CONFIG_IPV6) && dev->type == ARPHRD_TUNNEL6 &&
++	       dev->rtnl_link_ops && !strcmp(dev->rtnl_link_ops->kind, "ip6tnl");
++}
++
++/* The WAN port as itself: VLANs and tunnels are only done there, and as part of
++ * a bridge its VLAN settings are the bridge's.
++ */
++static bool xrx500_cbm_is_wan(struct net_device *dev)
++{
++	return xrx500_cbm_dsa_port(dev) == GSWIP_XRX500_RT_PORT_WAN &&
++	       !netif_is_bridge_port(dev);
++}
++
++/* Where frames of an IPv4-in-IPv6 tunnel go: the outer header, the addresses of
++ * the next hop, and how much fits. The flow table knows none of it, to it the
++ * tunnel is a device without Ethernet. Process context.
++ */
++static int xrx500_cbm_tunnel_resolve(struct net_device *dev,
++				     struct gswip_xrx500_rt_flow *flow)
++{
++#if IS_BUILTIN(CONFIG_IPV6)
++	const struct ip6_tnl *t = netdev_priv(dev);
++	const struct __ip6_tnl_parm *p = &t->parms;
++	struct flowi6 fl6 = {
++		.daddr = p->raddr,
++		.saddr = p->laddr,
++		.flowi6_oif = p->link,
++		.flowi6_mark = p->fwmark,
++		.flowi6_proto = IPPROTO_IPIP,
++	};
++	struct net_device *lower;
++	struct dst_entry *dst;
++	struct neighbour *n;
++	int err = -EOPNOTSUPP;
++
++	/* MAP-E (fmrs) picks the far end by the inner address */
++	if ((p->proto && p->proto != IPPROTO_IPIP) || p->collect_md ||
++	    p->fmrs || ipv6_addr_any(&p->raddr) || ipv6_addr_any(&p->laddr) ||
++	    ipv6_addr_is_multicast(&p->raddr))
++		return err;
++
++	dst = ip6_route_output(dev_net(dev), NULL, &fl6);
++	if (dst->error) {
++		err = dst->error;
++		goto out;
++	}
++	lower = dst_dev(dst);
++	if (!xrx500_cbm_is_wan(lower) || dst_xfrm(dst))
++		goto out;
++
++	n = dst_neigh_lookup(dst, &p->raddr);
++	if (!n) {
++		err = -ENOENT;
++		goto out;
++	}
++	/* The hardware sends without the neighbour entry hearing of it: keep
++	 * it checked.
++	 */
++	neigh_event_send(n, NULL);
++	read_lock_bh(&n->lock);
++	err = n->nud_state & NUD_VALID ? 0 : -ENOENT;
++	ether_addr_copy(flow->dmac, n->ha);
++	read_unlock_bh(&n->lock);
++	neigh_release(n);
++
++	ether_addr_copy(flow->smac, lower->dev_addr);
++	flow->tun_saddr = p->laddr;
++	flow->tun_daddr = p->raddr;
++	flow->tun_hops = p->hop_limit ?: 64;
++	flow->mtu = min(READ_ONCE(dev->mtu),
++			dst_mtu(dst) - sizeof(struct ipv6hdr));
++out:
++	dst_release(dst);
++
++	return err;
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
+ /* caller holds xrx500_cbm_rt_lock */
+-static int xrx500_cbm_flow_replace(struct flow_cls_offload *f)
++static void xrx500_cbm_flow_drop(struct xrx500_cbm_flow *fl)
+ {
++	if (xrx500_cbm_rt_ops)
++		xrx500_cbm_rt_ops->session_del(xrx500_cbm_rt_ctx, fl->handle);
++	xrx500_cbm_flow_free(fl);
++}
++
++/* Nobody tells when the way to the far end of a tunnel changes, so look while
++ * there are sessions for one. A session that is taken out is offered again and
++ * gets the new addresses.
++ */
++#define XRX500_CBM_TUNNEL_CHECK		(2 * HZ)
++
++static void xrx500_cbm_tunnel_check(struct work_struct *work);
++static DECLARE_DELAYED_WORK(xrx500_cbm_tunnel_work, xrx500_cbm_tunnel_check);
++
++static bool xrx500_cbm_tunnel_same(const struct gswip_xrx500_rt_flow *a,
++				   const struct gswip_xrx500_rt_flow *b)
++{
++	return ether_addr_equal(a->dmac, b->dmac) &&
++	       ether_addr_equal(a->smac, b->smac) && a->mtu == b->mtu &&
++	       a->tun_hops == b->tun_hops &&
++	       ipv6_addr_equal(&a->tun_saddr, &b->tun_saddr) &&
++	       ipv6_addr_equal(&a->tun_daddr, &b->tun_daddr);
++}
++
++static void xrx500_cbm_tunnel_check(struct work_struct *work)
++{
++	struct xrx500_cbm_flow *fl, *tmp;
++	struct gswip_xrx500_rt_flow now;
++	int last = 0, err = 0;
++	bool any = false;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node) {
++		int ifindex = fl->flow.upstream ? fl->oifindex : fl->iifindex;
++
++		if (!fl->flow.tunnel)
++			continue;
++		if (ifindex != last) {
++			struct net_device *dev;
++
++			memset(&now, 0, sizeof(now));
++			err = -ENODEV;
++			dev = dev_get_by_index(&init_net, ifindex);
++			if (dev && xrx500_cbm_is_ip6tnl(dev))
++				err = xrx500_cbm_tunnel_resolve(dev, &now);
++			dev_put(dev);
++			last = ifindex;
++		}
++		if (err || (fl->flow.upstream &&
++			    !xrx500_cbm_tunnel_same(&fl->flow, &now)))
++			xrx500_cbm_flow_drop(fl);
++		else
++			any = true;
++	}
++	if (any)
++		schedule_delayed_work(&xrx500_cbm_tunnel_work,
++				      XRX500_CBM_TUNNEL_CHECK);
++	mutex_unlock(&xrx500_cbm_rt_lock);
++}
++
++/* What a flow is wrapped in on each side, as far as the rule says */
++struct xrx500_cbm_wrap {
++	bool ppp_in, ppp_out, vlan_in, vlan_out, tun_in, tun_out;
++};
++
++/* Whether a session can do what @w asks for. The chip wraps what leaves through
++ * the WAN port and unwraps what came in there, never both and nowhere else.
++ */
++static bool xrx500_cbm_wrap_ok(const struct xrx500_cbm_wrap *w,
++			       struct net_device *idev, struct net_device *odev,
++			       const struct gswip_xrx500_rt_flow *flow)
++{
++	bool out = w->ppp_out || w->vlan_out || w->tun_out;
++	bool in = w->ppp_in || w->vlan_in || w->tun_in;
++	struct gswip_xrx500_rt_flow tmp;
++
++	if (out && (in || !flow->upstream ||
++		    flow->ports != BIT(GSWIP_XRX500_RT_PORT_WAN)))
++		return false;
++	if (in && (flow->upstream || !idev))
++		return false;
++	if (w->vlan_out && !xrx500_cbm_is_wan(odev))
++		return false;
++	if ((w->tun_in || w->tun_out) && flow->ipv6)
++		return false;
++	if (w->tun_in)
++		return !w->ppp_in && !w->vlan_in &&
++		       !xrx500_cbm_tunnel_resolve(idev, &tmp);
++	if (in && !xrx500_cbm_is_wan(idev))
++		return false;
++
++	return !w->tun_out || (!w->ppp_out && !w->vlan_out);
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static bool xrx500_cbm_feats_allowed(u8 feats)
++{
++	int i;
++
++	for (i = 0; i < XRX500_CBM_FEATS; i++)
++		if ((feats & BIT(i)) && !xrx500_cbm_feat_on[i])
++			return false;
++
++	return true;
++}
++
++static void xrx500_cbm_feats_count(u32 *count, u8 feats)
++{
++	int i;
++
++	for (i = 0; i < XRX500_CBM_FEATS; i++)
++		if (feats & BIT(i))
++			count[i]++;
++}
++
++/* @feats: which of the switched features the flow needs, also on failure.
++ * Caller holds xrx500_cbm_rt_lock.
++ */
++static int __xrx500_cbm_flow_replace(struct flow_cls_offload *f, u8 *feats)
++{
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+-	struct flow_match_ipv4_addrs addrs;
++	struct xrx500_cbm_wrap wrap = { };
+ 	struct flow_match_control ctrl;
+ 	struct flow_match_basic basic;
+ 	struct flow_match_ports ports;
+ 	struct gswip_xrx500_rt_flow flow = {};
+ 	struct ethhdr eth = {};
+ 	struct net_device *odev = NULL;
++	struct net_device *idev;
+ 	struct flow_action_entry *act;
+ 	struct xrx500_cbm_flow *entry;
+ 	u32 new_saddr = 0, new_daddr = 0;
+@@ -2948,6 +3227,8 @@
+ 	bool snat_pt = false, dnat_pt = false;
+ 	int i, port, handle, owner;
+ 	int iifindex = 0;
++	u16 ppp_mtu = 0;
++	bool ok;
+ 
+ 	if (!xrx500_cbm_rt_ops)
+ 		return -EOPNOTSUPP;
+@@ -2956,13 +3237,25 @@
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
+ 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+-	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
+ 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+ 		return -EOPNOTSUPP;
+ 
+ 	flow_rule_match_control(rule, &ctrl);
+-	if (ctrl.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
++	if ((ctrl.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
++	     ctrl.key->addr_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS) ||
++	    !flow_rule_match_key(rule, ctrl.key->addr_type))
+ 		return -EOPNOTSUPP;
++	flow.ipv6 = ctrl.key->addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS;
++	if (flow.ipv6)
++		*feats |= BIT(XRX500_CBM_FEAT_IPV6);
++
++	/* Without taking its header off, a frame that came in PPPoE would go
++	 * to the LAN with it.
++	 */
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE)) {
++		wrap.ppp_in = true;
++		*feats |= BIT(XRX500_CBM_FEAT_PPPOE);
++	}
+ 
+ 	flow_rule_match_basic(rule, &basic);
+ 	switch (basic.key->ip_proto) {
+@@ -2983,10 +3276,21 @@
+ 		iifindex = meta.key->ingress_ifindex;
+ 	}
+ 
+-	flow_rule_match_ipv4_addrs(rule, &addrs);
++	if (flow.ipv6) {
++		struct flow_match_ipv6_addrs addrs;
++
++		flow_rule_match_ipv6_addrs(rule, &addrs);
++		flow.saddr6 = addrs.key->src;
++		flow.daddr6 = addrs.key->dst;
++		flow.route_only = true;
++	} else {
++		struct flow_match_ipv4_addrs addrs;
++
++		flow_rule_match_ipv4_addrs(rule, &addrs);
++		flow.saddr = ntohl(addrs.key->src);
++		flow.daddr = ntohl(addrs.key->dst);
++	}
+ 	flow_rule_match_ports(rule, &ports);
+-	flow.saddr = ntohl(addrs.key->src);
+-	flow.daddr = ntohl(addrs.key->dst);
+ 	flow.sport = ntohs(ports.key->src);
+ 	flow.dport = ntohs(ports.key->dst);
+ 
+@@ -3035,9 +3339,36 @@
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+ 			break;
+-		case FLOW_ACTION_CSUM:
++		case FLOW_ACTION_VLAN_POP:
++			*feats |= BIT(XRX500_CBM_FEAT_VLAN);
++			if (wrap.vlan_in)
++				return -EOPNOTSUPP;
++			wrap.vlan_in = true;
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			*feats |= BIT(XRX500_CBM_FEAT_VLAN);
++			if (wrap.vlan_out || !act->vlan.vid ||
++			    act->vlan.proto != htons(ETH_P_8021Q))
++				return -EOPNOTSUPP;
++			wrap.vlan_out = true;
++			flow.vlan_push = act->vlan.vid;
++			break;
++		case FLOW_ACTION_PPPOE_PUSH:
++			*feats |= BIT(XRX500_CBM_FEAT_PPPOE);
++			if (wrap.ppp_out)
++				return -EOPNOTSUPP;
++			wrap.ppp_out = true;
++			flow.pppoe_sid = act->pppoe.sid;
++			ppp_mtu = act->pppoe.mtu;
++			break;
+ 		case FLOW_ACTION_PRIORITY:
++			if (act->priority == XRX500_CBM_PRIO_URGENT)
++				flow.qos_class = GSWIP_XRX500_RT_CLASS_URGENT;
++			else if (act->priority == XRX500_CBM_PRIO_BULK)
++				flow.qos_class = GSWIP_XRX500_RT_CLASS_BULK;
+ 			break;
++		case FLOW_ACTION_CSUM:
++			break;
+ 		default:
+ 			return -EOPNOTSUPP;
+ 		}
+@@ -3046,22 +3377,57 @@
+ 	if (!odev)
+ 		return -EOPNOTSUPP;
+ 
++	/* Nothing in the rule tells of a tunnel, only its device does. */
++	idev = iifindex ? dev_get_by_index(dev_net(odev), iifindex) : NULL;
++	wrap.tun_in = idev && xrx500_cbm_is_ip6tnl(idev);
++	wrap.tun_out = xrx500_cbm_is_ip6tnl(odev);
++	if (wrap.tun_in || wrap.tun_out)
++		*feats |= BIT(XRX500_CBM_FEAT_DSLITE);
++
+ 	port = xrx500_cbm_dsa_port(odev);
++	ether_addr_copy(flow.dmac, eth.h_dest);
++	ether_addr_copy(flow.smac, eth.h_source);
++	flow.mtu = odev->mtu;
++	if (wrap.tun_out) {
++		port = xrx500_cbm_tunnel_resolve(odev, &flow);
++		if (port) {
++			dev_put(idev);
++			return port;
++		}
++		port = GSWIP_XRX500_RT_PORT_WAN;
++	}
+ 	/* A device that is not a switch port may be a WLAN registrant's. */
+-	if (port < 0 && !xrx500_wlan_wants_flows())
++	if (port < 0 && !xrx500_wlan_wants_flows()) {
++		dev_put(idev);
+ 		return port;
++	}
+ 
+ 	flow.ports = port < 0 ? 0 : BIT(port);
+ 	flow.subif = 0;
+-	flow.mtu = odev->mtu;
+-	ether_addr_copy(flow.dmac, eth.h_dest);
+-	ether_addr_copy(flow.smac, eth.h_source);
++	if (wrap.ppp_out)
++		flow.mtu = min(flow.mtu - PPPOE_SES_HLEN, ppp_mtu ?: ETH_DATA_LEN);
++	flow.pppoe = wrap.ppp_in || wrap.ppp_out;
++	flow.vlan_pop = wrap.vlan_in;
++	if (wrap.tun_in || wrap.tun_out) {
++		flow.tunnel = GSWIP_XRX500_RT_TUNNEL_DSLITE;
++		flow.route_only = true;
++	}
+ 
+ 	/* A session rewrites one side only. NAT loopback needs both: leave it to
+-	 * the processor rather than send it out half translated.
++	 * the processor rather than send it out half translated. One that is
++	 * routed only rewrites nothing, and IPv6 can only be that.
+ 	 */
+-	if ((dnat_ip || dnat_pt) && (snat_ip || snat_pt))
++	if ((dnat_ip || dnat_pt) && (snat_ip || snat_pt)) {
++		dev_put(idev);
+ 		return -EOPNOTSUPP;
++	}
++	if ((dnat_ip || dnat_pt || snat_ip || snat_pt) && flow.route_only) {
++		if (flow.ipv6) {
++			dev_put(idev);
++			return -EOPNOTSUPP;
++		}
++		flow.route_only = false;
++	}
+ 
+ 	if (dnat_ip || dnat_pt) {
+ 		flow.upstream = false;
+@@ -3071,12 +3437,21 @@
+ 		flow.upstream = true;
+ 		flow.nat_addr = snat_ip ? new_saddr : flow.saddr;
+ 		flow.nat_port = snat_pt ? new_sport : flow.sport;
++	} else if (port == GSWIP_XRX500_RT_PORT_WAN) {
++		flow.upstream = true;
++		flow.nat_addr = flow.saddr;
++		flow.nat_port = flow.sport;
+ 	} else {
+ 		flow.upstream = false;
+ 		flow.nat_addr = flow.daddr;
+ 		flow.nat_port = flow.dport;
+ 	}
+ 
++	ok = xrx500_cbm_wrap_ok(&wrap, idev, odev, &flow);
++	dev_put(idev);
++	if (!ok || !xrx500_cbm_feats_allowed(*feats))
++		return -EOPNOTSUPP;
++
+ 	if (!is_valid_ether_addr(flow.dmac) || !is_valid_ether_addr(flow.smac))
+ 		return -EINVAL;
+ 
+@@ -3110,12 +3485,185 @@
+ 	entry->owner = owner;
+ 	entry->iifindex = iifindex;
+ 	entry->oifindex = odev->ifindex;
++	entry->feats = *feats;
+ 	entry->flow = flow;
+ 	list_add_tail(&entry->node, &xrx500_cbm_flows);
++	if (flow.tunnel)
++		schedule_delayed_work(&xrx500_cbm_tunnel_work,
++				      XRX500_CBM_TUNNEL_CHECK);
++
++	return 0;
++}
++
++/* caller holds xrx500_cbm_rt_lock */
++static int xrx500_cbm_flow_replace(struct flow_cls_offload *f)
++{
++	u8 feats = 0;
++	int err;
++
++	err = __xrx500_cbm_flow_replace(f, &feats);
++	/* the same flow is offered once for each device: not counted twice */
++	if (err != -EEXIST)
++		xrx500_cbm_feats_count(err ? xrx500_cbm_feat_refused :
++					     xrx500_cbm_feat_added, feats);
++
++	return err;
++}
++
++/* Parameters offload_*: off also takes the sessions out that need it */
++static int xrx500_cbm_feat_set(const char *val, const struct kernel_param *kp)
++{
++	u8 feat = BIT((bool *)kp->arg - xrx500_cbm_feat_on);
++	struct xrx500_cbm_flow *fl, *tmp;
++	int ret;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	ret = param_set_bool(val, kp);
++	if (!ret && !*(bool *)kp->arg)
++		list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node)
++			if (fl->feats & feat)
++				xrx500_cbm_flow_drop(fl);
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	return ret;
++}
++
++static const struct kernel_param_ops xrx500_cbm_feat_ops = {
++	.set = xrx500_cbm_feat_set,
++	.get = param_get_bool,
++};
++module_param_cb(offload_ipv6, &xrx500_cbm_feat_ops,
++		&xrx500_cbm_feat_on[XRX500_CBM_FEAT_IPV6], 0644);
++MODULE_PARM_DESC(offload_ipv6, "offload IPv6 flows in hardware");
++module_param_cb(offload_pppoe, &xrx500_cbm_feat_ops,
++		&xrx500_cbm_feat_on[XRX500_CBM_FEAT_PPPOE], 0644);
++MODULE_PARM_DESC(offload_pppoe, "offload flows of a PPPoE WAN in hardware");
++module_param_cb(offload_vlan, &xrx500_cbm_feat_ops,
++		&xrx500_cbm_feat_on[XRX500_CBM_FEAT_VLAN], 0644);
++MODULE_PARM_DESC(offload_vlan, "offload flows of a WAN VLAN in hardware");
++module_param_cb(offload_dslite, &xrx500_cbm_feat_ops,
++		&xrx500_cbm_feat_on[XRX500_CBM_FEAT_DSLITE], 0644);
++MODULE_PARM_DESC(offload_dslite, "offload flows of an IPv4-in-IPv6 tunnel in hardware");
+ 
++static int xrx500_cbm_feat_stats_get(char *buf, const struct kernel_param *kp)
++{
++	static const char * const name[] = { "ipv6", "pppoe", "vlan", "dslite" };
++	int i, len = 0;
++
++	for (i = 0; i < XRX500_CBM_FEATS; i++)
++		len += sysfs_emit_at(buf, len, "%s added %u refused %u\n",
++				     name[i], xrx500_cbm_feat_added[i],
++				     xrx500_cbm_feat_refused[i]);
++
++	return len;
++}
++
++static const struct kernel_param_ops xrx500_cbm_feat_stats_ops = {
++	.get = xrx500_cbm_feat_stats_get,
++};
++module_param_cb(offload_stats, &xrx500_cbm_feat_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(offload_stats, "flows taken and refused, by feature");
++
++/* ---- hardware QoS ---- */
++
++/* The session's row is written anew, byte count included. Should the engine
++ * start over from zero nevertheless, so do we: a count that went back would
++ * read as one that wrapped, 4 GiB further.
++ */
++static void xrx500_cbm_flow_class(struct xrx500_cbm_flow *fl, u8 qos_class)
++{
++	u64 bytes;
++
++	fl->flow.qos_class = qos_class;
++	if (xrx500_cbm_rt_ops->session_class(xrx500_cbm_rt_ctx, fl->handle,
++					     qos_class))
++		return;
++	if (!xrx500_cbm_rt_ops->session_stats(xrx500_cbm_rt_ctx, fl->handle,
++					      &bytes, NULL) &&
++	    (s32)((u32)bytes - (u32)fl->last_bytes) < 0)
++		fl->last_bytes = bytes;
++}
++
++/* Bring the queues in line with the configuration, then every session with the
++ * queues. Caller holds xrx500_cbm_rt_lock.
++ */
++static int xrx500_cbm_qos_apply(void)
++{
++	struct xrx500_cbm_flow *fl;
++	int err;
++
++	if (!xrx500_cbm_rt_ops || !xrx500_cbm_rt_ops->qos)
++		return -ENODEV;
++
++	if (!xrx500_cbm_qos.cfg.on)
++		WRITE_ONCE(xrx500_cbm_qos_tx, false);
++	err = xrx500_cbm_rt_ops->qos(xrx500_cbm_rt_ctx, &xrx500_cbm_qos.cfg);
++	WRITE_ONCE(xrx500_cbm_qos_tx, xrx500_cbm_qos.cfg.on && !err);
++	list_for_each_entry(fl, &xrx500_cbm_flows, node)
++		xrx500_cbm_flow_class(fl, fl->flow.qos_class);
++
++	return err;
++}
++
++/* "UP DOWN [BULK]": limits in kbit/s, 0 for none, and the number of MiB after
++ * which a session is bulk, 0 for never; "off".
++ */
++static int xrx500_cbm_qos_param_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	u32 up, down, bulk = 10;
++	bool on = false;
++
++	if (!sysfs_streq(val, "off")) {
++		if (sscanf(val, "%u %u %u", &up, &down, &bulk) < 2)
++			return -EINVAL;
++		/* what the shapers can do at all */
++		if ((up && up < 1000) || (down && down < 1000) ||
++		    up > 1000000 || down > 1000000 || bulk > 1000000)
++			return -ERANGE;
++		on = true;
++	}
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	xrx500_cbm_qos.cfg.on = on;
++	if (on) {
++		xrx500_cbm_qos.cfg.up_kbit = up;
++		xrx500_cbm_qos.cfg.down_kbit = down;
++		xrx500_cbm_qos.bulk_bytes = (u64)bulk << 20;
++	}
++	/* before the switch driver is there it is applied later */
++	xrx500_cbm_qos.err = xrx500_cbm_qos_apply();
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
+ 	return 0;
+ }
+ 
++static int xrx500_cbm_qos_param_get(char *buf, const struct kernel_param *kp)
++{
++	int len;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	if (!xrx500_cbm_qos.cfg.on)
++		len = sysfs_emit(buf, "off\n");
++	else if (xrx500_cbm_qos.err)
++		len = sysfs_emit(buf, "error %d\n", xrx500_cbm_qos.err);
++	else
++		len = sysfs_emit(buf, "%u %u %llu\n",
++				 xrx500_cbm_qos.cfg.up_kbit,
++				 xrx500_cbm_qos.cfg.down_kbit,
++				 xrx500_cbm_qos.bulk_bytes >> 20);
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	return len;
++}
++
++static const struct kernel_param_ops xrx500_cbm_qos_param_ops = {
++	.set = xrx500_cbm_qos_param_set,
++	.get = xrx500_cbm_qos_param_get,
++};
++module_param_cb(qos, &xrx500_cbm_qos_param_ops, NULL, 0644);
++MODULE_PARM_DESC(qos, "hardware QoS: \"UP DOWN [BULK]\" in kbit/s and MiB, or \"off\"");
++
+ /* caller holds xrx500_cbm_rt_lock */
+ static int xrx500_cbm_flow_destroy(struct flow_cls_offload *f)
+ {
+@@ -3159,6 +3707,12 @@
+ 	 */
+ 	delta = (u32)(bytes - entry->last_bytes);
+ 	entry->last_bytes = bytes;
++
++	entry->total += delta;
++	if (xrx500_cbm_qos.cfg.on && xrx500_cbm_qos.bulk_bytes &&
++	    entry->flow.qos_class == GSWIP_XRX500_RT_CLASS_NORMAL &&
++	    entry->total > xrx500_cbm_qos.bulk_bytes)
++		xrx500_cbm_flow_class(entry, GSWIP_XRX500_RT_CLASS_BULK);
+ 
+ 	/* Not the hit flag: it stays set until it is cleared by hand, and a flow
+ 	 * that ended would never time out.
+@@ -3235,6 +3789,8 @@
+ 		if (err)
+ 			pr_warn("xrx500-cbm: routing engine not enabled: %d\n",
+ 				err);
++		if (xrx500_cbm_qos.cfg.on && xrx500_cbm_qos.err)
++			xrx500_cbm_qos.err = xrx500_cbm_qos_apply();
+ 	}
+ 	xrx500_cbm_relay_kick();
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+@@ -3411,7 +3967,9 @@
+ {
+ 	struct flow_cls_offload cls = { .cookie = cookie };
+ 	struct xrx500_cbm_flow *entry;
++	struct net_device *idev;
+ 	int err = -EOPNOTSUPP;
++	bool wan;
+ 
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry)
+@@ -3420,7 +3978,17 @@
+ 	entry->owner = -1;
+ 	entry->iifindex = iifindex;
+ 	entry->oifindex = odev->ifindex;
++	flow->qos_class = GSWIP_XRX500_RT_CLASS_URGENT;
+ 
++	/* The session would leave a PPPoE header or a tag on the stream. */
++	idev = dev_get_by_index(dev_net(odev), iifindex);
++	wan = idev && xrx500_cbm_dsa_port(idev) == GSWIP_XRX500_RT_PORT_WAN;
++	dev_put(idev);
++	if (!wan) {
++		kfree(entry);
++		return -EOPNOTSUPP;
++	}
++
+ 	mutex_lock(&xrx500_cbm_rt_lock);
+ 	if (!xrx500_cbm_rt_ops)
+ 		goto err;
