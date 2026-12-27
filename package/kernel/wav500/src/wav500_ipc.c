@@ -2424,11 +2424,49 @@ int wav500_umi_stop_sid(struct wav500_priv *priv, u8 vap_id, u16 sid)
  * at 2 Mbit/s and 24 ms at 1. An iPhone answered next to none of them, though it
  * was a metre away, and without an answer the rate does not rise: 0.1 Mbit/s for
  * minutes, against 10 and more at the slowest HT rates. HT MCS 0 is the end now.
+ *
+ * All stations of an SSID or none: the firmware (lower 0x80007e40) looks for the
+ * rates they have in common, at or below the rate of the one that changes, and
+ * writes through an index it never set if there is none. 6 Mbit/s and up is
+ * common to all but 802.11b-only stations; those are refused.
  */
-static bool ht_11b;
-module_param(ht_11b, bool, 0644);
-MODULE_PARM_DESC(ht_11b,
-		 "Let the firmware send at 802.11b rates to HT stations, read when a station joins (N)");
+static bool rates_11b;
+module_param(rates_11b, bool, 0644);
+MODULE_PARM_DESC(rates_11b,
+		 "2.4 GHz: let the firmware send to stations at 802.11b rates, read when the AP starts (N)");
+
+bool wav500_drop_11b(struct wav500_priv *priv)
+{
+	return !priv->is_5ghz && !READ_ONCE(rates_11b);
+}
+
+/* up to 32 rates for STA_ADD, in units of 500 kbit/s; returns how many, 0: none left */
+u8 wav500_sta_rates(struct wav500_priv *priv, u8 vap_id,
+		    const struct station_parameters *params, u8 *out)
+{
+	static const u8 r5[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
+	static const u8 r2[] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+	const u8 *in = priv->is_5ghz ? r5 : r2;
+	size_t i, n = priv->is_5ghz ? sizeof(r5) : sizeof(r2);
+	bool no_11b = vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id] &&
+		      priv->vifs[vap_id]->no_11b;
+	u8 k = 0;
+
+	if (params && params->link_sta_params.supported_rates &&
+	    params->link_sta_params.supported_rates_len) {
+		in = params->link_sta_params.supported_rates;
+		n = min_t(size_t, params->link_sta_params.supported_rates_len, 32);
+	}
+	for (i = 0; i < n; i++) {
+		u8 r = in[i] & 0x7f;	/* without the basic bit */
+
+		/* only 6 to 54 Mbit/s: not 1, 2, 5.5, 11 nor 22 of 802.11b+ */
+		if (no_11b && !memchr(r5, r, sizeof(r5)))
+			continue;
+		out[k++] = r;
+	}
+	return k;
+}
 
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params)
@@ -2473,37 +2511,7 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 
 	memcpy(&req[10], mac, ETH_ALEN);
 
-	/* Supported rates (strip 0x80 basic bit) */
-	if (params && params->link_sta_params.supported_rates &&
-	    params->link_sta_params.supported_rates_len) {
-		size_t n = min_t(size_t, params->link_sta_params.supported_rates_len, 32);
-		bool no_11b = !priv->is_5ghz && !READ_ONCE(ht_11b) &&
-			      params->link_sta_params.ht_capa;
-		size_t i, k = 0;
-
-		for (i = 0; i < n; i++) {
-			u8 r = params->link_sta_params.supported_rates[i] & 0x7f;
-
-			/* 1, 2, 5.5 and 11 Mbit/s */
-			if (no_11b && (r == 2 || r == 4 || r == 11 || r == 22))
-				continue;
-			req[16 + k++] = r;
-		}
-		if (!k)	/* it knows no other: then these */
-			for (; k < n; k++)
-				req[16 + k] = params->link_sta_params.supported_rates[k] & 0x7f;
-		req[0x3d] = (u8)k;
-	} else if (priv->is_5ghz) {
-		static const u8 r5[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
-
-		memcpy(&req[16], r5, sizeof(r5));
-		req[0x3d] = sizeof(r5);
-	} else {
-		static const u8 r2[] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
-
-		memcpy(&req[16], r2, sizeof(r2));
-		req[0x3d] = sizeof(r2);
-	}
+	req[0x3d] = wav500_sta_rates(priv, vap_id, params, &req[16]);
 
 	if (params && params->link_sta_params.ht_capa) {
 		const struct ieee80211_ht_cap *ht = params->link_sta_params.ht_capa;

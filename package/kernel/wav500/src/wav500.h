@@ -165,6 +165,7 @@ struct wav500_vif {
 	bool beacon_set;	/* both set: the firmware runs its traffic */
 	bool wmm_set;
 	bool ap_started;
+	bool no_11b;	/* its stations get no 802.11b rates, see rates_11b */
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
 	size_t beacon_alloc_len;
@@ -489,6 +490,9 @@ int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 			   u16 beacon_int);
 int wav500_heard_rssi(struct wav500_priv *priv, const u8 *mac);
 void wav500_umi_set_max_mpdu(struct wav500_priv *priv);
+bool wav500_drop_11b(struct wav500_priv *priv);
+u8 wav500_sta_rates(struct wav500_priv *priv, u8 vap_id,
+		    const struct station_parameters *params, u8 *out);
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id);
 void wav500_umi_set_bf_auto(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_set_tpc_default(struct wav500_priv *priv);

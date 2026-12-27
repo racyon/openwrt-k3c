@@ -698,6 +698,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	wav500_umi_set_wmm_default(priv, vif->vap_id);
 	wav500_umi_set_max_mpdu(priv);
+	vif->no_11b = wav500_drop_11b(priv);
 	ret = wav500_umi_set_bss(priv, vif->vap_id);
 	if (ret)
 		goto err_rollback;
@@ -1061,6 +1062,7 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct wireless_dev *wdev
 	struct net_device *dev = wdev->netdev;
 	struct wav500_vif *vif = netdev_priv(dev);
 	struct wav500_priv *priv = vif->priv;
+	u8 rates[32];
 	u16 sid = 0;
 	int ret;
 
@@ -1068,6 +1070,12 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct wireless_dev *wdev
 
 	if (!priv->fw_ready)
 		return -ENODEV;
+	if (!wav500_sta_rates(priv, vif->vap_id, params, rates)) {
+		if (net_ratelimit())
+			netdev_warn(dev, "%pM knows 802.11b rates only: refused, see the parameter rates_11b\n",
+				    mac);
+		return -EOPNOTSUPP;
+	}
 
 	authorized = params &&
 		     (params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED));

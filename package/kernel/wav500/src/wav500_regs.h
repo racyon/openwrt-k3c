@@ -115,8 +115,9 @@
 #define WAV500_UMI_MAN_DOWNLOAD_PM_REQ	0x0402
 #define WAV500_UMI_MAN_SET_KEY_REQ	0x0405
 #define WAV500_UMI_MAN_SET_WMM_REQ	0x040a
-/* {u8 mode, u8 status, u8 reserved[2]}; mode 0xff: auto, what stock sets */
+/* le32: the longest A-MSDU in bytes */
 #define WAV500_UMI_MAN_MAX_MPDU_REQ	0x046b
+/* {u8 mode, u8 status, u8 reserved[2]}; mode 0xff: auto, what stock sets */
 #define WAV500_UMI_MAN_BF_MODE_REQ	0x046c
 #define WAV500_UMI_BF_MODE_AUTO	0xff
 #define WAV500_UMI_MAN_DATA_PATH_INIT	0x040e
