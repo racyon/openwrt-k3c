@@ -1078,24 +1078,24 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct wireless_dev *wdev
 		}
 	}
 
-	ret = wav500_umi_request_sid(priv, mac, &sid);
+	ret = wav500_umi_request_sid(priv, vif->vap_id, mac, &sid);
 	if (ret)
 		return ret;
 	/* without a sta_by_sid entry nothing it sends would be accepted */
 	if (sid >= WAV500_MAX_SID) {
-		wav500_umi_remove_sid(priv, sid);
+		wav500_umi_remove_sid(priv, vif->vap_id, sid);
 		return -ENOSPC;
 	}
 	ret = wav500_sta_register(priv, mac, sid, vif->vap_id, authorized);
 	if (ret) {
-		wav500_umi_remove_sid(priv, sid);
+		wav500_umi_remove_sid(priv, vif->vap_id, sid);
 		return ret;
 	}
 
 	ret = wav500_umi_add_sta(priv, vif->vap_id, sid, mac, params);
 	if (ret) {
 		wav500_sta_unregister(priv, vif->vap_id, mac);
-		wav500_umi_remove_sid(priv, sid);
+		wav500_umi_remove_sid(priv, vif->vap_id, sid);
 		return ret;
 	}
 	if (authorized)
@@ -1233,11 +1233,11 @@ static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 	/* 6-4: nothing queued for it is announced once the firmware is told */
 	wav500_dc_flow_sta_leaving(priv);
 	if (priv->fw_ready) {
-		stopped = wav500_umi_stop_sid(priv, sid);
+		stopped = wav500_umi_stop_sid(priv, vap_id, sid);
 		if (keep)
 			wav500_dc_leave_drain(priv);
-		removed = wav500_umi_remove_sta(priv, sid);
-		freed = wav500_umi_remove_sid(priv, sid);
+		removed = wav500_umi_remove_sta(priv, vap_id, sid);
+		freed = wav500_umi_remove_sid(priv, vap_id, sid);
 	}
 	wav500_sta_unregister(priv, vap_id, mac);
 	if (keep) {

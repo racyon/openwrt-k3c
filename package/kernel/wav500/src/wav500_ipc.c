@@ -2296,7 +2296,15 @@ err_rollback:
 	return ret;
 }
 
-int wav500_umi_request_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out)
+/*
+ * The number of the vap goes with every command about a station, not only in the
+ * payload: with REQUEST_SID the firmware connects the station's queues to that
+ * vap in the hardware, with REMOVE_SID it disconnects them (upper-FW 0x800127f4,
+ * 0x80012860). A station of a second SSID connected to vap 0 associates, but
+ * no frame for it is sent and none from it is delivered.
+ */
+int wav500_umi_request_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+			   u16 *sid_out)
 {
 	struct device *dev = &priv->pdev->dev;
 	u8 req[12] = { };
@@ -2304,7 +2312,7 @@ int wav500_umi_request_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out
 	int ret;
 
 	memcpy(&req[0], mac, ETH_ALEN);
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_REQUEST_SID_REQ, 0,
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_REQUEST_SID_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret)
 		return ret;
@@ -2313,18 +2321,19 @@ int wav500_umi_request_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out
 		return -EIO;
 	}
 	*sid_out = get_unaligned_le16(&rsp[6]);
-	dev_info(dev, "UMI REQUEST_SID(%pM) -> sid=%u\n", mac, *sid_out);
+	dev_info(dev, "UMI REQUEST_SID(vap=%u %pM) -> sid=%u\n",
+		 vap_id, mac, *sid_out);
 	return 0;
 }
 
-int wav500_umi_remove_sid(struct wav500_priv *priv, u16 sid)
+int wav500_umi_remove_sid(struct wav500_priv *priv, u8 vap_id, u16 sid)
 {
 	u8 req[4] = { };
 	u8 rsp[4] = { };
 	int ret;
 
 	put_unaligned_le16(sid, &req[0]);
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_REMOVE_SID_REQ, 0,
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_REMOVE_SID_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret)
 		return ret;
@@ -2335,14 +2344,14 @@ int wav500_umi_remove_sid(struct wav500_priv *priv, u16 sid)
  * before the station can be removed; removing without it trips a
  * MAC_FATAL (GroupID=10 ChannelSwitchManager, "illegal event").
  */
-int wav500_umi_stop_sid(struct wav500_priv *priv, u16 sid)
+int wav500_umi_stop_sid(struct wav500_priv *priv, u8 vap_id, u16 sid)
 {
 	u8 req[4] = { };
 	u8 rsp[4] = { };
 	int ret;
 
 	put_unaligned_le16(sid, &req[0]);
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_STOP_TRAFFIC_REQ, 0,
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_STOP_TRAFFIC_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret)
 		return ret;
@@ -2487,14 +2496,14 @@ int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	return ret;
 }
 
-int wav500_umi_remove_sta(struct wav500_priv *priv, u16 sid)
+int wav500_umi_remove_sta(struct wav500_priv *priv, u8 vap_id, u16 sid)
 {
 	u8 req[4] = { };
 	u8 rsp[4] = { };
 	int ret;
 
 	put_unaligned_le16(sid, &req[0]);
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_STA_REMOVE_REQ, 0,
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_STA_REMOVE_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret)
 		return ret;
