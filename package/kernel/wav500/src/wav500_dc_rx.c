@@ -151,7 +151,7 @@ struct dc_rx_stats {
 	u32 reused, odd;	/* dc_msg0_umt: what was found behind it */
 	/* the hook: NAPI of the conduit */
 	u32 hook, hook_port, hook_short, hook_nosta, hook_unauth, hook_novif;
-	u32 hook_sid_diff, hook_eapol, hook_mcast, delivered;
+	u32 hook_sid_diff, hook_vap_diff, hook_eapol, hook_mcast, delivered;
 	u32 hook_to_sta;	/* of nosta: the destination is a station */
 };
 
@@ -647,7 +647,7 @@ static bool dc_rx_hook(void *ctx, struct sk_buff *skb, struct napi_struct *napi,
 	bool auth = false, found = false, eapol;
 	unsigned int len;
 	u16 subif, sid = 0;
-	u8 vap;
+	u8 vap, i;
 
 	x->st.hook++;
 	if (info->sppid != x->slot->ep)
@@ -666,13 +666,19 @@ static bool dc_rx_hook(void *ctx, struct sk_buff *skb, struct napi_struct *napi,
 	if (is_multicast_ether_addr(eh->h_dest))
 		x->st.hook_mcast++;
 
-	/* As stage 4c: the station by the source address. The sub-interface
-	 * of the packet MAC header is only compared.
+	/*
+	 * The station by the source address, on the SSID the card says: the
+	 * address is the sender's word, and one of another SSID may belong to
+	 * another network.
 	 */
-	for (vap = 0; vap < WAV500_MAX_VAPS; vap++) {
-		if (!wav500_sta_find_tx(priv, vap, eh->h_source, &sid, &auth)) {
-			found = true;
-			break;
+	vap = subif >> 8;
+	if (vap < WAV500_MAX_VAPS)
+		found = !wav500_sta_find_tx(priv, vap, eh->h_source, &sid,
+					    &auth);
+	for (i = 0; !found && i < WAV500_MAX_VAPS; i++) {
+		if (!wav500_sta_find_tx(priv, i, eh->h_source, &sid, &auth)) {
+			x->st.hook_vap_diff++;
+			goto drop;
 		}
 	}
 	if (x->hook_logged < DC_RX_LOG) {
@@ -931,6 +937,7 @@ static void dc_rx_restore(struct wav500_dc_rxe *x)
 #define DC_PCE_VAL_HI(i)	(0x43c - (i))	/* values 5 up */
 #define DC_PCE_KEY0_PORT	GENMASK(4, 0)
 #define DC_PCE_VAL2_FID		GENMASK(15, 8)
+#define DC_PCE_KEY14_VAP	GENMASK(4, 0)	/* 0x1f: any */
 #define DC_PCE_VAL9_RT		(BIT(1) | BIT(0))	/* accelerate, control */
 
 #define DC_RT_MODES		3	/* 0 none, 1 and 2 */
@@ -1220,6 +1227,66 @@ int wav500_dc_r_port_fid(struct gswip_priv *g, u8 port, u8 *fid)
 		err = -ENODATA;
 	if (!err)
 		*fid = FIELD_GET(DC_PCE_VAL2_FID, r.val[2]);
+	return err;
+}
+
+/*
+ * Row @to becomes the domain rule of @port in row @from, for the frames of @vap
+ * and with the domain @fid. Of the rules that match a frame, the one in the
+ * lowest row gives the domain, whatever the others are for (measured).
+ */
+int wav500_dc_r_rule_copy(struct gswip_priv *g, u8 from, u8 to, u8 port,
+			  u8 vap, u8 fid)
+{
+	struct dc_pce_row r, got;
+	int err;
+
+	mutex_lock(&g->pce_table_lock);
+	err = dc_pce_read(g, to, &got);
+	if (!err && got.valid && dc_pce_port(&got) != port)
+		err = -EBUSY;
+	if (!err)
+		err = dc_pce_read(g, from, &r);
+	if (!err && (!r.valid || dc_pce_port(&r) != port ||
+		     (r.val[9] & DC_PCE_VAL9_RT)))
+		err = -ENODATA;
+	if (!err) {
+		r.key[14] &= ~DC_PCE_KEY14_VAP;
+		r.key[14] |= FIELD_PREP(DC_PCE_KEY14_VAP, vap);
+		r.val[2] &= ~DC_PCE_VAL2_FID;
+		r.val[2] |= FIELD_PREP(DC_PCE_VAL2_FID, fid);
+		err = dc_pce_write(g, to, &r);
+	}
+	if (!err)
+		err = dc_pce_read(g, to, &got);
+	if (!err && (!got.valid || memcmp(got.key, r.key, sizeof(r.key)) ||
+		     memcmp(got.val, r.val, sizeof(r.val))))
+		err = -EIO;
+	mutex_unlock(&g->pce_table_lock);
+	return err;
+}
+
+/* row @row no longer matches anything; a row of another port stays */
+int wav500_dc_r_rule_drop(struct gswip_priv *g, u8 row, u8 port)
+{
+	struct dc_pce_row r;
+	int err;
+
+	mutex_lock(&g->pce_table_lock);
+	err = dc_pce_read(g, row, &r);
+	if (!err && r.valid) {
+		if (dc_pce_port(&r) == port) {
+			r.valid = false;
+			err = dc_pce_write(g, row, &r);
+			if (!err)
+				err = dc_pce_read(g, row, &r);
+			if (!err && r.valid)
+				err = -EIO;
+		} else {
+			err = -EBUSY;
+		}
+	}
+	mutex_unlock(&g->pce_table_lock);
 	return err;
 }
 
@@ -1679,7 +1746,7 @@ int wav500_dc_rxe_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 	n = scnprintf(buf, size,
 		"rxe off=%d verified=%d chk=%u ret=%u held=%u max_held=%u done=%u returned=%u doorbells=%u bad_addr=%u nosopeop=%u excp=%u\n"
 		"rxe msg0=%s pos_bad=%u pos_lead=%u reused=%u odd=%u\n"
-		"rxe hook=%u delivered=%u short=%u nosta=%u unauth=%u novif=%u port=%u sid_diff=%u eapol=%u mcast=%u to_sta=%u\n"
+		"rxe hook=%u delivered=%u short=%u nosta=%u unauth=%u novif=%u port=%u sid_diff=%u vap_diff=%u eapol=%u mcast=%u to_sta=%u\n"
 		"rxe ch%u cctrl=%08x cdptnr=%08x\n"
 		"rxe relay=%d allowed=%d ch0_cctrl=%08x\n",
 		x->off, x->verified, x->chk, x->ret, x->chk - x->ret,
@@ -1689,6 +1756,7 @@ int wav500_dc_rxe_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 		s->odd,
 		s->hook, s->delivered, s->hook_short, s->hook_nosta,
 		s->hook_unauth, s->hook_novif, s->hook_port, s->hook_sid_diff,
+		s->hook_vap_diff,
 		s->hook_eapol, s->hook_mcast, s->hook_to_sta, x->slot->chan,
 		cctrl, cdptnr,
 		relay, dc_allow_relay, cctrl0);

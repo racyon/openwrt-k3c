@@ -1,8 +1,8 @@
 #!/bin/sh
 # The watch over a DirectConnect boot, started by /etc/init.d/k3c-wifi
 # (the probe79 watch, with the radios now set up by netifd).
-#   1. fw4 is reloaded whenever the Wi-Fi ports of br-lan change, so that routed
-#      downloads can leave the processor.
+#   1. fw4 is reloaded whenever a Wi-Fi interface comes, goes or changes its
+#      bridge, so that routed traffic can leave the processor.
 #   2. DirectConnect that did not come up, or stopped: reboot, and the next boot
 #      loads the normal driver. The line "wav500-dc: GIVEN UP" stays in the
 #      console record in RAM, which the init reads; nothing is written to flash.
@@ -63,12 +63,18 @@ beat=$since
 proven=
 log "watching: $RADIOS radio(s), $GRACE s before a reboot, prove $PROVE s"
 while sleep 5; do
-	cur=$(ls $SYS/class/net/br-lan/brif 2>/dev/null | grep '^wlan' | tr '\n' ' ')
+	cur=$(for d in $SYS/class/net/wlan*; do
+		[ -e "$d/ifindex" ] || continue
+		m=$(readlink "$d/master")
+		# not in use yet
+		[ -n "$m" ] || [ "$(cat "$d/carrier")" = 1 ] || continue
+		echo "${d##*/}:$(cat "$d/ifindex"):${m##*/}"
+	done 2>/dev/null | tr '\n' ' ')
 	if [ "$cur" != "$seen" ]; then
 		sleep 3
 		fw4 reload >/dev/null 2>&1
 		seen=$cur
-		log "firewall reloaded, Wi-Fi ports of br-lan: ${cur:-none}"
+		log "firewall reloaded, Wi-Fi interfaces: ${cur:-none}"
 	fi
 	b=$(bad)
 	[ -z "$b" ] || fall_back "kernel message: $b"

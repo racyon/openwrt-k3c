@@ -47,5 +47,10 @@ int wav500_dc_rxe_route_format(struct wav500_dc_rxe *x, char *buf, size_t size);
 int wav500_dc_rxe_route_fid(struct wav500_dc_rxe *x, u8 fid);
 struct gswip_priv *wav500_dc_r_switch(void);
 int wav500_dc_r_port_fid(struct gswip_priv *g, u8 port, u8 *fid);
+/* a rule for the frames of one SSID (sub-interface bits 11:8), or of all */
+#define DC_VAP_ANY	0x1f
+int wav500_dc_r_rule_copy(struct gswip_priv *g, u8 from, u8 to, u8 port,
+			  u8 vap, u8 fid);
+int wav500_dc_r_rule_drop(struct gswip_priv *g, u8 row, u8 port);
 
 #endif

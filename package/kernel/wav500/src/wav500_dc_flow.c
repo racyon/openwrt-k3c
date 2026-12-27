@@ -72,7 +72,7 @@ struct wav500_dc_flow {
 	struct gswip_xrx500_rt_flow flow;	/* the last one taken */
 	u32 calls;		/* flow_add calls, any flow */
 	u32 offered;		/* ... from the chosen server */
-	u32 added, deleted, rejected, busy, wrong_dev;
+	u32 added, deleted, rejected, busy, wrong_dev, from_wifi;
 	char wrong_name[IFNAMSIZ];
 	u32 logged;
 	/* "all": sessions in now, the most there were, and by protocol */
@@ -92,6 +92,29 @@ static bool dc_flow_may_log(struct wav500_dc_flow *f)
 		return false;
 	f->logged++;
 	return true;
+}
+
+/*
+ * From one SSID to another, routed and allowed by the firewall: on one radio the
+ * frame would have to leave by the port it came in on, which the switch is not
+ * known to do here. The processor carries these. A bridge: the port behind it
+ * was not found, it may be an SSID.
+ */
+static bool dc_flow_from_wifi(const struct flow_cls_offload *cls)
+{
+	struct flow_match_meta m;
+	struct net_device *in;
+	bool ret;
+
+	if (!cls->rule ||
+	    !flow_rule_match_key(cls->rule, FLOW_DISSECTOR_KEY_META))
+		return false;
+	flow_rule_match_meta(cls->rule, &m);
+	rcu_read_lock();
+	in = dev_get_by_index_rcu(&init_net, m.key->ingress_ifindex);
+	ret = in && (in->ieee80211_ptr || netif_is_bridge_master(in));
+	rcu_read_unlock();
+	return ret;
 }
 
 /*
@@ -146,7 +169,11 @@ static int dc_flow_add(void *ctx, struct flow_cls_offload *cls,
 		f->busy++;
 		return -ENODEV;
 	}
-	/* VLANs or a guest network: routed by the processor */
+	if (dc_flow_from_wifi(cls)) {
+		f->from_wifi++;
+		return -ENODEV;
+	}
+	/* VLANs, or another network on a cable port: by the processor */
 	if (!wav500_dc_running(f->priv) ||
 	    (f->all && (!wav500_dc_mix_running(f->priv) ||
 			wav500_dc_net_why()))) {
@@ -394,7 +421,7 @@ int wav500_dc_flow_format(struct wav500_priv *priv, char *buf, size_t size)
 	naddr = cpu_to_be32(f->flow.nat_addr);
 	live = READ_ONCE(f->live);
 	n = scnprintf(buf, size,
-		"flow hook=%d sel=%s%s %pI4:%u active=%u peak=%u added=%u added_tcp=%u added_udp=%u deleted=%u rejected=%u flushed=%u offered=%u busy=%u wrong_dev=%u(%s) calls=%u\n"
+		"flow hook=%d sel=%s%s %pI4:%u active=%u peak=%u added=%u added_tcp=%u added_udp=%u deleted=%u rejected=%u flushed=%u offered=%u busy=%u wrong_dev=%u(%s) from_wifi=%u calls=%u\n"
 		"flow last=%pI4:%u>%pI4:%u to=%pI4:%u ports=0x%x subif=0x%04x test_subif_used=%d sta_left=%u\n",
 		f->registered, f->all ? "all-" : "",
 		f->proto == IPPROTO_TCP ? "tcp" :
@@ -402,6 +429,7 @@ int wav500_dc_flow_format(struct wav500_priv *priv, char *buf, size_t size)
 		&f->server, f->port, live, f->peak, f->added, f->added_tcp,
 		f->added_udp, f->deleted, f->rejected, f->flushed, f->offered,
 		f->busy, f->wrong_dev, f->wrong_dev ? f->wrong_name : "",
+		f->from_wifi,
 		f->calls,
 		&saddr, f->flow.sport, &daddr, f->flow.dport, &naddr,
 		f->flow.nat_port, f->flow.ports, f->flow.subif,

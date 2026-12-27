@@ -129,6 +129,10 @@ static inline bool wav500_dc_l2_on(struct wav500_priv *priv)
 	return false;
 }
 
+static inline void wav500_dc_l2_vaps(struct wav500_priv *priv)
+{
+}
+
 static inline void wav500_dc_l2_sta_add(struct wav500_priv *priv, const u8 *mac)
 {
 }

@@ -11,9 +11,18 @@
  * - from a station: port 8 -> entry (cabled device's address -> port N) ->
  *   GSWIP-L port N.
  *
+ * Several SSIDs of a radio, and only some of them in br-lan (a guest network):
+ * they share the radio's port, but the switch knows the SSID of a frame, bits
+ * 11:8 of its sub-interface. The cabled devices' entries are in a domain of
+ * their own, into which only a rule for each SSID that is in br-lan leads. What
+ * has no such rule is looked up in the port's own domain, where nothing is: it
+ * goes to the processor, to the bridge and the firewall. So a rule that comes
+ * late or not at all costs speed, not the separation; one that has to go does so
+ * before its SSID starts or ends, or as it leaves the bridge. See l2_split_on().
+ *
  * Safety: no entry in the WAN port's domain; none for a multicast address, an
- * address of the router, or a station as a cabled device; only while the access
- * point interfaces and the cable ports are in one bridge without VLAN
+ * address of the router, a station as a cabled device, or a station of an SSID
+ * that is not in br-lan; only while the cable ports are in br-lan without VLAN
  * filtering or isolated ports; a station's entry goes before the firmware is
  * told that it leaves; all go before mixed mode stops announcing, or at once
  * after it has. An entry that goes only sends the frames to the processor again.
@@ -63,6 +72,18 @@
 #define L2_WATCH_MS	2000
 #define L2_AUTO_SCAN	5	/* "auto": the cable table every 5th watch */
 #define L2_LEARN_MAX	4	/* new cabled entries of one scan */
+/*
+ * Rows of the flow table of slot @s, before those of the routing (32 up): one
+ * for each SSID in br-lan, and behind these the port's own rule, which is in the
+ * row of the port's number while this file does not use it. The lowest row that
+ * matches a frame gives its domain.
+ */
+#define L2_ROW_VAP(s, v)	(16 + (s) * WAV500_MAX_VAPS + (v))
+#define L2_ROW_REST(s)		(24 + (s))
+/* the domain of the cabled devices' entries, above those of the ports */
+#define L2_BR_FID(s)		(GSWIP_FID_STANDALONE_BASE + 16 + (s))
+static_assert(L2_ROW_VAP(DC_SLOTS - 1, WAV500_MAX_VAPS - 1) < L2_ROW_REST(0));
+static_assert(L2_BR_FID(DC_SLOTS - 1) < GSWIP_FID_MAX);
 #define L2_SEEN		256	/* addresses of one scan */
 /* word 1 of a static entry: static, valid, and from bit 3 the sub-interface */
 #define L2_VAL1_MASK	0xfffb
@@ -104,7 +125,11 @@ struct wav500_dc_l2 {
 	const char *auto_why;	/* why "on" was refused last */
 	u32 passes;		/* watch runs since the cable table was read */
 	struct gswip_priv *r, *l;
-	u8 fid_p8;		/* port 8's own domain */
+	u8 fid_p8;		/* port 8's own domain: nothing is in there */
+	u8 fid_br;		/* where the cabled devices are */
+	u8 vaps;		/* the SSIDs with a rule into fid_br */
+	bool split;		/* the port's own rule is in L2_ROW_REST */
+	struct notifier_block nb;
 	u8 fid_sta[L2_FIDS];	/* a station's entry goes into these */
 	u8 nfid_sta;
 	struct l2_ent ent[L2_ENTS];
@@ -463,9 +488,9 @@ static const char *l2_port_check(struct net_device *dev,
 	struct net_device *up = netdev_master_upper_dev_get_rcu(dev);
 
 	if (!up || !netif_is_bridge_master(up))
-		return "an access point or cable interface is not a bridge port";
+		return "a cable interface is not a bridge port";
 	if (*br && up != *br)
-		return "access point and cable interfaces are in different bridges";
+		return "a cable interface is in another bridge";
 	if (br_port_flag_is_set(dev, BR_ISOLATED))
 		return "a bridge port is isolated";
 	*br = up;
@@ -487,10 +512,11 @@ static bool dc_net_on_lan(struct net_device *dev, struct net_device *br)
 
 /*
  * NULL, or why the hardware must not forward anything by itself. What was
- * tried on the hardware is one plain bridge br-lan with the cable ports and the
- * access points; with VLANs or a guest network (on Wi-Fi or on a cable port)
- * every frame goes to the processor, where the bridge and the firewall decide. Process context or
- * softirq; takes the RCU read lock itself.
+ * tried on the hardware is one plain bridge br-lan with the cable ports, and
+ * SSIDs in it or in other networks (l2_vaps_sync()); with VLANs or another
+ * network on a cable port every frame goes to the processor, where the bridge
+ * and the firewall decide. Process context or softirq; takes the RCU read lock
+ * itself.
  */
 const char *wav500_dc_net_why(void)
 {
@@ -510,10 +536,6 @@ const char *wav500_dc_net_why(void)
 		if (is_vlan_dev(dev)) {
 			if (dc_net_on_lan(vlan_dev_real_dev(dev), br))
 				why = "a VLAN interface on the LAN or the Wi-Fi";
-		} else if (dev->ieee80211_ptr && netif_running(dev) &&
-			   dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP &&
-			   netdev_master_upper_dev_get_rcu(dev) != br) {
-			why = "a Wi-Fi network is not in br-lan";
 		}
 	}
 	/*
@@ -540,25 +562,30 @@ static const struct kernel_param_ops dc_net_ops = {
 };
 module_param_cb(dc_net, &dc_net_ops, NULL, 0444);
 MODULE_PARM_DESC(dc_net,
-		 "DC: ok, or why the hardware forwards nothing by itself (VLAN, guest network)");
+		 "DC: ok, or why the hardware forwards nothing by itself (VLAN, another network on a cable port)");
+
+static u8 l2_vaps_in_br(struct wav500_priv *priv);
 
 static const char *l2_bridge_check(struct wav500_priv *priv)
 {
 	struct net_device *br = NULL, *dev;
 	const char *why = wav500_dc_net_why();
+	u8 vaps = l2_vaps_in_br(priv);
 	unsigned int i;
 
 	if (why)
 		return why;
+	if (!vaps)
+		return "no access point is in br-lan";
 	rcu_read_lock();
 	for (i = 0; !why && i < WAV500_MAX_VAPS; i++) {
 		struct wav500_vif *vif = READ_ONCE(priv->vifs[i]);
 
-		if (vif && vif->ndev && READ_ONCE(vif->ap_started))
+		if ((vaps & BIT(i)) && vif && vif->ndev)
 			why = l2_port_check(vif->ndev, &br);
 	}
 	if (!why && !br)
-		why = "no access point is up";
+		why = "no access point is in br-lan";
 	for (i = 0; !why && i < ARRAY_SIZE(l2_lan); i++) {
 		dev = dev_get_by_name_rcu(&init_net, l2_lan[i]);
 		if (dev)
@@ -697,6 +724,125 @@ static void l2_rules_restore(struct wav500_dc_l2 *self)
 		l2_log(self, "the upload rules were NOT put back into domain 0");
 }
 
+/* ---- which SSIDs are in br-lan ---- */
+
+static void l2_sta_all_locked(struct wav500_dc_l2 *l2);
+
+static unsigned int l2_slot(const struct wav500_dc_l2 *l2)
+{
+	return l2->swport - DC_SLOT_EP(0);
+}
+
+static u8 l2_vaps_in_br(struct wav500_priv *priv)
+{
+	struct net_device *br;
+	unsigned int i;
+	u8 vaps = 0;
+
+	rcu_read_lock();
+	br = dev_get_by_name_rcu(&init_net, "br-lan");
+	for (i = 0; br && i < WAV500_MAX_VAPS; i++) {
+		struct wav500_vif *vif = READ_ONCE(priv->vifs[i]);
+
+		if (vif && vif->ndev && READ_ONCE(vif->ap_started) &&
+		    netdev_master_upper_dev_get_rcu(vif->ndev) == br)
+			vaps |= BIT(i);
+	}
+	rcu_read_unlock();
+	return vaps;
+}
+
+/*
+ * The port's own rule back into its row, then the others out. Nothing is in the
+ * domain it gives, before and after.
+ */
+static int l2_split_off(struct wav500_dc_l2 *l2, struct gswip_priv *r)
+{
+	unsigned int v, s = l2_slot(l2);
+	int err = 0, ret;
+	u8 own = 0;
+
+	if (!l2->split)
+		return 0;
+	/* it is still there if l2_split_on() did not get that far */
+	if (wav500_dc_r_port_fid(r, l2->swport, &own) || own != l2->fid_p8)
+		err = wav500_dc_r_rule_copy(r, L2_ROW_REST(s), l2->swport,
+					    l2->swport, DC_VAP_ANY, l2->fid_p8);
+	for (v = 0; v < WAV500_MAX_VAPS; v++) {
+		ret = wav500_dc_r_rule_drop(r, L2_ROW_VAP(s, v), l2->swport);
+		if (!ret)
+			l2->vaps &= ~BIT(v);
+		err = err ?: ret;
+	}
+	if (!err)
+		err = wav500_dc_r_rule_drop(r, L2_ROW_REST(s), l2->swport);
+	if (!err)
+		l2->split = false;
+	return err;
+}
+
+/* the own rule goes behind the rows of the SSIDs, which are still empty */
+static int l2_split_on(struct wav500_dc_l2 *l2, struct gswip_priv *r)
+{
+	unsigned int v, s = l2_slot(l2);
+	int err = 0;
+
+	for (v = 0; !err && v < WAV500_MAX_VAPS; v++)
+		err = wav500_dc_r_rule_drop(r, L2_ROW_VAP(s, v), l2->swport);
+	if (err)
+		return err;
+	l2->vaps = 0;
+	l2->split = true;
+	err = wav500_dc_r_rule_copy(r, l2->swport, L2_ROW_REST(s), l2->swport,
+				    DC_VAP_ANY, l2->fid_p8);
+	if (!err)
+		err = wav500_dc_r_rule_drop(r, l2->swport, l2->swport);
+	return err;
+}
+
+/*
+ * The rules as the SSIDs are now, those that go first, with their stations'
+ * entries. An error: something may still lead to the cable ports. l2_lock.
+ */
+static int l2_vaps_sync(struct wav500_dc_l2 *l2)
+{
+	unsigned int i, v, s = l2_slot(l2);
+	u8 want = l2_vaps_in_br(l2->priv), had = l2->vaps;
+	int err, ret = 0;
+
+	if (want == had)
+		return 0;
+	for (v = 0; v < WAV500_MAX_VAPS; v++) {
+		if (!(had & ~want & BIT(v)))
+			continue;
+		for (i = 0; i < L2_ENTS; i++)
+			if ((l2->ent[i].kind == L2_STA ||
+			     l2->ent[i].kind == L2_TEST) &&
+			    l2->ent[i].subif >> 8 == v)
+				l2_del(l2, &l2->ent[i],
+				       "its SSID is no longer in br-lan");
+		err = wav500_dc_r_rule_drop(l2->r, L2_ROW_VAP(s, v),
+					    l2->swport);
+		if (err)
+			ret = err;
+		else
+			l2->vaps &= ~BIT(v);
+	}
+	for (v = 0; !ret && v < WAV500_MAX_VAPS; v++) {
+		if (!(want & ~had & BIT(v)))
+			continue;
+		ret = wav500_dc_r_rule_copy(l2->r, L2_ROW_REST(s),
+					    L2_ROW_VAP(s, v), l2->swport, v,
+					    l2->fid_br);
+		if (!ret)
+			l2->vaps |= BIT(v);
+	}
+	l2_log(l2, "SSIDs in br-lan: 0x%x, was 0x%x, rc=%d", l2->vaps, had, ret);
+	if (!ret && l2->sta && (l2->vaps & ~had))
+		l2_sta_all_locked(l2);
+	return ret;
+}
+
 /* ---- on, off and the watch ---- */
 
 static void l2_off_locked(struct wav500_dc_l2 *l2, const char *why)
@@ -713,6 +859,8 @@ static void l2_off_locked(struct wav500_dc_l2 *l2, const char *why)
 		schedule_delayed_work(&l2->watch,
 				      msecs_to_jiffies(L2_WATCH_MS));
 	l2->off_why = why;
+	if (l2_split_off(l2, l2->r))
+		l2_log(l2, "the port's rules were NOT put back; its frames go to the processor");
 	l2_rules_restore(l2);
 	l2_log(l2, "off: %s", why);
 }
@@ -737,6 +885,9 @@ static const char *l2_try_on(struct wav500_dc_l2 *l2, bool quiet)
 	l = l2_cable_switch();
 	why = "the switches were not found";
 	if (!r || !l || r == l)
+		goto refuse;
+	why = "the port's rules could not be put back";
+	if (l2_split_off(l2, r))
 		goto refuse;
 
 	/*
@@ -765,8 +916,9 @@ static const char *l2_try_on(struct wav500_dc_l2 *l2, bool quiet)
 	l2->fid_p8 = own;
 
 	/*
-	 * What a station sends with an upload rule is looked up in domain 0,
-	 * where the other stations' entries are: move those rules.
+	 * The upload rules name domain 0, where the other stations' entries
+	 * are. The rows before them have the say, but should none match, it is
+	 * not to be that one.
 	 */
 	ret = wav500_dc_route_fid(priv, l2->fid_p8);
 	if (!ret)
@@ -779,13 +931,25 @@ static const char *l2_try_on(struct wav500_dc_l2 *l2, bool quiet)
 
 	l2->r = r;
 	l2->l = l;
+	l2->fid_br = L2_BR_FID(l2_slot(l2));
+	ret = l2_split_on(l2, r);
+	if (!ret)
+		ret = l2_vaps_sync(l2);
+	why = "the rules of the SSIDs could not be written";
+	if (ret) {
+		if (l2_split_off(l2, r))
+			l2_log(l2, "the port's rules were NOT put back");
+		l2_rules_restore(l2);
+		goto refuse;
+	}
+
 	memcpy(l2->fid_sta, fid, sizeof(fid));
 	l2->nfid_sta = nfid;
 	l2->off_why = NULL;
 	WRITE_ONCE(l2->on, true);
 	schedule_delayed_work(&l2->watch, msecs_to_jiffies(L2_WATCH_MS));
 	l2_log(l2, "on: stations in domains 0 0x%02x 0x%02x 0x%02x, cabled devices in 0x%02x",
-	       fid[1], fid[2], fid[3], l2->fid_p8);
+	       fid[1], fid[2], fid[3], l2->fid_br);
 	return NULL;
 refuse:
 	return why;
@@ -802,10 +966,18 @@ static int l2_on_locked(struct wav500_dc_l2 *l2)
 
 static void l2_sta_add_locked(struct wav500_dc_l2 *l2, const u8 *mac)
 {
+	struct l2_ent *e;
 	u16 subif;
 
 	if (!l2->on || !l2->sta || l2_station(l2->priv, mac, &subif))
 		return;
+	/* on an SSID of another network: the processor brings it its frames */
+	if (!(l2->vaps & BIT(subif >> 8))) {
+		e = l2_lookup(l2, mac);
+		if (e && e->kind == L2_STA)
+			l2_del(l2, e, "not on an SSID in br-lan now");
+		return;
+	}
 	l2_add(l2, L2_STA, mac, l2->swport, subif, l2->fid_sta, l2->nfid_sta,
 	       NULL);
 }
@@ -927,7 +1099,7 @@ static void l2_cable_table(struct wav500_dc_l2 *l2)
 		    !l2_cable_up(seen[k].port))
 			continue;
 		if (l2_add(l2, L2_WIRED, seen[k].mac, seen[k].port, 0,
-			   &l2->fid_p8, 1, NULL))
+			   &l2->fid_br, 1, NULL))
 			break;
 		e = l2_lookup(l2, seen[k].mac);
 		if (e)
@@ -987,6 +1159,8 @@ static void l2_watch(struct work_struct *w)
 	/* a radio whose receive path came up after "on" */
 	if (!why && l2_rules_others(l2, l2->r))
 		why = "the other radio's upload rules could not be moved";
+	if (!why && l2_vaps_sync(l2))
+		why = "the rules of the SSIDs could not be written";
 	if (why) {
 		l2_off_locked(l2, why);
 		goto out;
@@ -1069,6 +1243,43 @@ void wav500_dc_l2_sta_add(struct wav500_priv *priv, const u8 *addr)
 	mutex_unlock(&l2_lock);
 }
 
+/*
+ * An SSID is about to start or has stopped: its number may be another
+ * network's now, and must not inherit the rule. Process context.
+ */
+void wav500_dc_l2_vaps(struct wav500_priv *priv)
+{
+	struct wav500_dc_l2 *l2 = priv->dcl2;
+
+	if (!l2)
+		return;
+	mutex_lock(&l2_lock);
+	if (l2->on && l2_vaps_sync(l2))
+		l2_off_locked(l2, "the rules of the SSIDs could not be written");
+	mutex_unlock(&l2_lock);
+}
+
+/*
+ * An SSID joins or leaves a bridge: its rule goes before the bridge can be told
+ * anything else. A cable port of br-lan: the watch looks, at once. Under RTNL,
+ * which nothing takes with l2_lock held.
+ */
+static int l2_netdev_event(struct notifier_block *nb, unsigned long event,
+			   void *ptr)
+{
+	struct wav500_dc_l2 *l2 = container_of(nb, struct wav500_dc_l2, nb);
+	struct netdev_notifier_changeupper_info *info = ptr;
+
+	if (event != NETDEV_CHANGEUPPER)
+		return NOTIFY_DONE;
+	if (wav500_netdev_vap(l2->priv, netdev_notifier_info_to_dev(ptr)) >= 0)
+		wav500_dc_l2_vaps(l2->priv);
+	else if (strcmp(netdev_name(info->upper_dev), "br-lan"))
+		return NOTIFY_DONE;
+	wav500_dc_l2_kick(l2->priv);
+	return NOTIFY_DONE;
+}
+
 /* a station is no longer authorized, or about to go; its entry is gone on return */
 void wav500_dc_l2_sta_del(struct wav500_priv *priv, const u8 *mac)
 {
@@ -1145,8 +1356,9 @@ static ssize_t dc_l2_show(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&l2_lock);
 	/* fid_p8: the domain of the slot's port, 8 or 9 */
 	n = sysfs_emit(buf,
-		       "l2 on=%d sta=%d fid_p8=0x%02x added=%u removed=%u failed=%u auto=%d why=%s\n",
-		       l2->on, l2->sta, l2->on ? l2->fid_p8 : 0, l2->added,
+		       "l2 on=%d sta=%d fid_p8=0x%02x fid_br=0x%02x ssids=0x%x added=%u removed=%u failed=%u auto=%d why=%s\n",
+		       l2->on, l2->sta, l2->on ? l2->fid_p8 : 0,
+		       l2->on ? l2->fid_br : 0, l2->vaps, l2->added,
 		       l2->removed, l2->failed, l2->autoreg,
 		       l2->autoreg && !l2->on && l2->auto_why ? l2->auto_why :
 		       l2->off_why ?: "-");
@@ -1192,6 +1404,8 @@ static int l2_test_locked(struct wav500_dc_l2 *l2, const u8 *mac,
 	/* the card only ever gets the sub-interface of a station that is there */
 	if (!why && l2_station(l2->priv, sta, &subif))
 		why = "no such authorized station";
+	if (!why && !(l2->vaps & BIT(subif >> 8)))
+		why = "its SSID is not in br-lan";
 	if (why) {
 		l2_log(l2, "test entry refused: %s", why);
 		return -EPERM;
@@ -1219,7 +1433,7 @@ static int l2_wired_locked(struct wav500_dc_l2 *l2, const u8 *mac)
 		l2_log(l2, "cabled entry refused: %s (%d)", why, port);
 		return -EPERM;
 	}
-	return l2_add(l2, L2_WIRED, mac, port, 0, &l2->fid_p8, 1, NULL);
+	return l2_add(l2, L2_WIRED, mac, port, 0, &l2->fid_br, 1, NULL);
 }
 
 static void l2_drop_kind(struct wav500_dc_l2 *l2, u8 kind, const char *why)
@@ -1351,6 +1565,10 @@ void wav500_dc_l2_register_sysfs(struct wav500_priv *priv)
 	mutex_unlock(&l2_lock);
 	if (device_create_file(&priv->pdev->dev, &dev_attr_dc_l2))
 		dev_warn(&priv->pdev->dev, "DC6: dc_l2 file missing\n");
+	/* without it the watch sees a change within two seconds */
+	priv->dcl2->nb.notifier_call = l2_netdev_event;
+	if (register_netdevice_notifier(&priv->dcl2->nb))
+		priv->dcl2->nb.notifier_call = NULL;
 }
 
 void wav500_dc_l2_unregister_sysfs(struct wav500_priv *priv)
@@ -1358,6 +1576,9 @@ void wav500_dc_l2_unregister_sysfs(struct wav500_priv *priv)
 	if (!priv->dcl2)
 		return;
 	device_remove_file(&priv->pdev->dev, &dev_attr_dc_l2);
+	if (priv->dcl2->nb.notifier_call)
+		unregister_netdevice_notifier(&priv->dcl2->nb);
+	priv->dcl2->nb.notifier_call = NULL;
 	/*
 	 * Also a radio that never ran DirectConnect, for which
 	 * wav500_dc_stop() leaves early: no entry, no watch left behind.

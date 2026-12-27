@@ -616,6 +616,7 @@ void wav500_dc_l2_sta_del(struct wav500_priv *priv, const u8 *mac);
 void wav500_dc_l2_off(struct wav500_priv *priv, const char *why);
 void wav500_dc_l2_kick(struct wav500_priv *priv);
 void wav500_dc_l2_auto(struct wav500_priv *priv);
+void wav500_dc_l2_vaps(struct wav500_priv *priv);
 
 /* wav500_dc_flow.c, stage 6-3a */
 int wav500_dc_flow_create(struct wav500_priv *priv, u8 port);
@@ -627,7 +628,7 @@ int wav500_dc_flow_format(struct wav500_priv *priv, char *buf, size_t size);
 /* station departures since the radio started, with or without a flow */
 u32 wav500_dc_flow_sta_left(struct wav500_priv *priv);
 int wav500_dc_flow_flush_all(struct wav500_priv *priv);
-/* NULL, or why the hardware must not forward (VLAN, guest network) */
+/* NULL, or why the hardware must not forward (VLAN, LAN port of its own) */
 const char *wav500_dc_net_why(void);
 int wav500_dc_flow_all(struct wav500_priv *priv);
 /* before the firmware is told that a station goes; not with tx_lock held */

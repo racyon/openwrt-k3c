@@ -5078,7 +5078,7 @@ static void dc_auto_try_route(struct wav500_dc *dc)
 }
 
 /*
- * VLANs or a guest network came or went. The uploads' rules and the routed
+ * VLANs or another network on a cable port came or went. The uploads' rules and the routed
  * downloads are taken out or allowed again here; dc_flow_add and the table
  * entries of dc_l2 check by themselves.
  */

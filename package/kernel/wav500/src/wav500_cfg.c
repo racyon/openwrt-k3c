@@ -598,6 +598,9 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 	ch = (u8)ieee80211_frequency_to_channel(freq);
 
+	/* not started yet: a rule left for this number goes */
+	wav500_dc_l2_vaps(priv);
+
 	if (!priv->pre_activated) {
 		ret = wav500_umi_pre_activate(priv);
 		if (ret)
@@ -707,6 +710,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	WRITE_ONCE(priv->test_ap_active, false);
 	vif->ap_started = true;
 	netif_carrier_on(dev);
+	wav500_dc_l2_vaps(priv);
 	wav500_coc_start(priv);
 	vif->gone_rounds = min(READ_ONCE(gone_rounds), 100U);
 	if (!vif->gone_rounds)
@@ -790,6 +794,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 				    WAV500_MAX_STAS);
 	for (i = 0; i < n; i++)
 		wav500_del_one_sta(priv, vif->vap_id, macs[i], sids[i]);
+	wav500_dc_l2_vaps(priv);
 
 	wav500_umi_teardown_vap(priv, vif->vap_id);
 
@@ -1115,7 +1120,14 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 		bool auth = !!(params->sta_flags_set &
 			       BIT(NL80211_STA_FLAG_AUTHORIZED));
 
-		wav500_sta_set_authorized(vif->priv, vif->vap_id, mac, auth);
+		/*
+		 * hostapd also says this of the SSID a station has left, some
+		 * seconds after it came to another: what follows goes by the
+		 * address and would hit the station there.
+		 */
+		if (wav500_sta_set_authorized(vif->priv, vif->vap_id, mac,
+					      auth))
+			return 0;
 		if (!auth) {
 			wav500_dc_l2_sta_del(vif->priv, mac);
 			wav500_dc_flow_sta_gone(vif->priv, mac);
