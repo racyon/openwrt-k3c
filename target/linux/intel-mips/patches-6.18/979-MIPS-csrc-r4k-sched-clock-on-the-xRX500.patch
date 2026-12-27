@@ -1,0 +1,40 @@
+From: racy <racyon@gmail.com>
+Subject: MIPS: csrc-r4k: use the counter as sched_clock on the xRX500
+
+The kernel refuses CP0 Count as sched_clock with more than one processor,
+as the counters may disagree. Here they do not: measured between every pair
+of the four VPEs, twice, the difference is constant and below 0.3 us; the
+same counter is the system's clocksource anyway.
+
+With it CONFIG_IRQ_TIME_ACCOUNTING works. Before, a processor's load was
+sampled every 4 ms, in step with the Wi-Fi driver's 1 ms timers: 40 % was
+shown where 6 % was used.
+
+--- a/arch/mips/kernel/csrc-r4k.c	2026-12-27 07:27:33.380602619 +0000
++++ b/arch/mips/kernel/csrc-r4k.c	2026-12-27 07:27:33.388602832 +0000
+@@ -8,6 +8,7 @@
+ #include <linux/clocksource.h>
+ #include <linux/cpufreq.h>
+ #include <linux/init.h>
++#include <linux/of.h>
+ #include <linux/sched_clock.h>
+ 
+ #include <asm/time.h>
+@@ -71,8 +72,16 @@
+ 	if (IS_ENABLED(CONFIG_CPU_FREQ))
+ 		return false;
+ 
++	/*
++	 * On the xRX500 (two interAptiv cores, two VPEs each) all counters run
++	 * from one clock and stay within 0.3 us of each other after the
++	 * synchronisation at boot. Without it sched_clock() is jiffies, 4 ms:
++	 * no exact interrupt time, and what a 1 ms timer costs is read as
++	 * anything between nothing and everything.
++	 */
+ 	if (num_possible_cpus() > 1 &&
+-			!IS_ENABLED(CONFIG_HAVE_UNSTABLE_SCHED_CLOCK))
++			!IS_ENABLED(CONFIG_HAVE_UNSTABLE_SCHED_CLOCK) &&
++			!of_machine_is_compatible("intel,xrx500"))
+ 		return false;
+ 
+ 	return true;
