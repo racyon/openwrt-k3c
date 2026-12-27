@@ -70,7 +70,7 @@ DCTEST=/etc/wav500.dctest
 # "echo <seconds> > /etc/wav500.dctimer": DirectConnect off and a restart after
 # that long, unless the file is removed (see dctimer)
 DCTIMER=/etc/wav500.dctimer
-DCPARAMS="dc_fw_2g=1 dc_fw_5g=1 dc_slot2=1 dc_auto=1 dc_msg0_umt=1 dc_allow_relay=1 dc_allow_wan=1 dc_deadman_s=0 dc_cap=1 dc_budget=4294967295"
+DCPARAMS="dc_fw_2g=1 dc_fw_5g=1 dc_slot2=1 dc_auto=1 dc_msg0_umt=1 dc_msg0_umt2=1 dc_allow_relay=1 dc_allow_wan=1 dc_deadman_s=0 dc_cap=1 dc_budget=4294967295"
 # why this boot has no DirectConnect, for the status page
 DCWHY=$RUN/dc-why
 

@@ -34,6 +34,12 @@
  * card's DEST pair, so its MSG1 lands on TX in. Both need the field of CBM_CTRL
  * that names the endpoint behind port 4, which none of our code has written yet.
  * The policy (what to compare, when to stop) is in wav500_dc.c.
+ *
+ * Unit 3 does for the second radio what unit 0 does for the first: MSG0, of
+ * DMA1TX channel 8, to its RX doorbell (dc_msg0_umt2). Tried on this router next
+ * to a running unit 0: 32139 entries done, 32139 counted, nothing at DEST+4.
+ * The engine is reset and set up by the unit that comes first and put back by
+ * the one that goes last; each changes only its own bits while the other runs.
  */
 
 #include <linux/atomic.h>
@@ -110,6 +116,13 @@
 #define UMT_WIT_UNIT		2	/* to DRAM, always */
 #define UMT_TX_CBM_PID		0	/* CBM dequeue port 4 */
 #define UMT_WIT_OFF		(UMT_DST_OFF + SZ_2K)
+/* the second radio's MSG0 */
+#define UMT_RX2_UNIT		3
+#define UMT_CH_RX2		8	/* DMA1TX: its dev2soc ring */
+#define UMT2_SHADOW_US		20000
+#define UMT2_MEM_BYTES		SZ_4K
+#define UMT2_DST_IDX		(SZ_2K / 4)
+
 #define CBM_CTRL		0x210
 #define CBM_CTRL_WLAN_EP0	GENMASK(23, 20)	/* the endpoint of port 4 */
 
@@ -126,6 +139,11 @@ static bool dc_msg0_umt;
 module_param(dc_msg0_umt, bool, 0444);
 MODULE_PARM_DESC(dc_msg0_umt,
 		 "DC trial 5-4b: the UMT, not the CPU, tells the card what it may use again (only after the zero and order steps passed)");
+
+static bool dc_msg0_umt2;
+module_param(dc_msg0_umt2, bool, 0444);
+MODULE_PARM_DESC(dc_msg0_umt2,
+		 "the same for the second radio, by unit 3 (N: the CPU tells it)");
 
 static uint dc_umt_period_us = 200;
 module_param(dc_umt_period_us, uint, 0444);
@@ -161,10 +179,13 @@ struct umt_word {
 
 static DEFINE_SPINLOCK(umt_lock);	/* mode, dead and the MCPY writes */
 static DEFINE_MUTEX(umt_cmd_lock);	/* one command at a time */
+static DEFINE_MUTEX(umt_map_lock);	/* base, dev; before umt_lock */
 
 static struct {
 	struct wav500_priv *priv;	/* the DC radio */
 	struct wav500_priv *peer;	/* the other one */
+	struct device *dev;		/* for messages: a radio that uses this */
+	struct device *dev1;		/* the DC radio's */
 	void __iomem *base;
 	u32 *mem;			/* never freed */
 	dma_addr_t mem_dma;
@@ -192,15 +213,28 @@ static struct {
 	u32 xdest_orig[2], xperd_orig[2], xmode_orig[2];
 	struct wav500_msg1_counts msg1;	/* since the last MSG1 start */
 
+	/* unit 3 */
+	struct {
+		struct device *dev;	/* the second radio's */
+		u32 *mem;		/* never freed */
+		dma_addr_t mem_dma;
+		u32 card_dest;
+		u32 dest_orig, perd_orig, mode_orig;
+		bool ready;
+		bool dirty;		/* not at its originals */
+		bool dead;		/* killed: no start until reboot */
+		bool real;		/* it rings */
+	} u2;
+
 	struct notifier_block panic_nb;
 } umt;
 
 #define umt_err(fmt, ...)						\
-	dev_err(&umt.priv->pdev->dev, "DC6: UMT: " fmt "\n", ##__VA_ARGS__)
+	dev_err(umt.dev, "DC6: UMT: " fmt "\n", ##__VA_ARGS__)
 
-bool wav500_dc_umt_is_real(void)
+bool wav500_dc_umt_is_real(u8 slot)
 {
-	return dc_msg0_umt;
+	return slot == 1 ? dc_msg0_umt : dc_msg0_umt2;
 }
 
 static u32 umt_rd(u32 reg)
@@ -326,8 +360,8 @@ static void msg1_unit_stop(unsigned int u)
 }
 
 /* One unit, from off to counting. Unit 0 runs meanwhile: no soft reset. */
-static int msg1_unit_start(unsigned int u, u32 dest, unsigned int chan,
-			   u32 period_us)
+static int umtx_start(unsigned int u, u32 dest, unsigned int chan,
+		      unsigned int cbm_pid, u32 msg_mode, u32 period_us)
 {
 	u32 g, mux;
 	int err;
@@ -340,7 +374,7 @@ static int msg1_unit_start(unsigned int u, u32 dest, unsigned int chan,
 	umt_wr(MCPY_GCTRL, g | MCPY_GCTRL_UMTX_MODE(u));
 	err = umt_wr_check(MCPY_GCTRL, g & ~MCPY_GCTRL_UMTX_MODE(u));
 	mux = umt_rd(MCPY_UMT_TRG_MUX) & ~(0x000f000f << (4 * u));
-	mux |= (chan << (4 * u)) | (UMT_TX_CBM_PID << (16 + 4 * u));
+	mux |= (chan << (4 * u)) | (cbm_pid << (16 + 4 * u));
 	if (!err)
 		err = umt_wr_check(MCPY_UMT_TRG_MUX, mux);
 	if (!err)
@@ -352,11 +386,18 @@ static int msg1_unit_start(unsigned int u, u32 dest, unsigned int chan,
 		err = umt_wr_check(MCPY_UMT_CNT_CTRL,
 				   umt_rd(MCPY_UMT_CNT_CTRL) & ~BIT(u));
 	if (!err)
-		err = umt_wr_check(MCPY_UMTX(u, UMTX_MSG_MODE), UMT_MSG1_ONLY);
+		err = umt_wr_check(MCPY_UMTX(u, UMTX_MSG_MODE), msg_mode);
 	if (err)
 		return err;
 	g = umt_rd(MCPY_GCTRL);
 	return umt_wr_check(MCPY_GCTRL, g | MCPY_GCTRL_UMTX_EN(u));
+}
+
+static int msg1_unit_start(unsigned int u, u32 dest, unsigned int chan,
+			   u32 period_us)
+{
+	return umtx_start(u, dest, chan, UMT_TX_CBM_PID, UMT_MSG1_ONLY,
+			  period_us);
 }
 
 /* one word of a unit's DRAM pair: if it was written, count it */
@@ -405,12 +446,70 @@ static void msg1_collect_locked(void)
 	}
 }
 
-/* ---- the unit, all under umt_lock ---- */
+/* ---- the engine and what the units share, under umt_lock ---- */
+
+static u32 umt_gctrl_on(void)
+{
+	return MCPY_GCTRL_EN | MCPY_GCTRL_EXPAND |
+	       (dc_umt_dw_swp ? MCPY_GCTRL_DW_SWP : 0) |
+	       (dc_umt_byte_swp ? MCPY_GCTRL_BYTE_SWP : 0);
+}
+
+/* @shared: the other radio's unit runs, so no reset. It must be set up then */
+static int umt_engine_up(bool shared)
+{
+	const u32 cfg = MCPY_GCTRL_EN | MCPY_GCTRL_EXPAND | MCPY_GCTRL_DW_SWP |
+			MCPY_GCTRL_BYTE_SWP;
+	u32 g;
+	int i;
+
+	if (shared) {
+		g = umt_rd(MCPY_GCTRL);
+		if ((g & cfg) == umt_gctrl_on() && !(g & MCPY_GCTRL_SWRST))
+			return 0;
+		umt_err("MCPY GCTRL %08x while the other radio's unit runs", g);
+		return -EIO;
+	}
+	umt_wr(MCPY_GCTRL, umt_rd(MCPY_GCTRL) | MCPY_GCTRL_SWRST);
+	for (i = 0; i < 100 && (umt_rd(MCPY_GCTRL) & MCPY_GCTRL_SWRST); i++)
+		udelay(100);
+	g = umt_rd(MCPY_GCTRL);
+	if (g & (MCPY_GCTRL_SWRST | MCPY_GCTRL_UMT0_EN |
+		 MCPY_GCTRL_UMT123_EN)) {
+		umt_err("MCPY GCTRL %08x after reset", g);
+		return -EIO;
+	}
+	return umt_wr_check(MCPY_GCTRL, (g & ~cfg) | umt_gctrl_on());
+}
+
+/* one unit's bits of the two registers that all four have in common */
+static bool umt_common_back(unsigned int u)
+{
+	u32 f = UMT_MUX_FIELDS << (4 * u);
+
+	umt_wr(MCPY_UMT_TRG_MUX,
+	       (umt_rd(MCPY_UMT_TRG_MUX) & ~f) | (umt.mux_orig & f));
+	umt_wr(MCPY_UMT_CNT_CTRL,
+	       (umt_rd(MCPY_UMT_CNT_CTRL) & ~BIT(u)) | (umt.cnt_orig & BIT(u)));
+	return !((umt_rd(MCPY_UMT_TRG_MUX) ^ umt.mux_orig) & f) &&
+	       !((umt_rd(MCPY_UMT_CNT_CTRL) ^ umt.cnt_orig) & BIT(u));
+}
+
+/* a unit is off; with the last one the engine goes too */
+static bool umt_engine_down(bool shared)
+{
+	if (shared)
+		return true;
+	umt_wr(MCPY_GCTRL, umt.gctrl_orig);
+	return umt_rd(MCPY_GCTRL) == umt.gctrl_orig;
+}
+
+/* ---- unit 0, all under umt_lock ---- */
 
 /*
  * Off, then every register this module writes back to what it was at load:
  * unit disabled, message mode 3, DEST 0, PERD and TRG_MUX of the reset, MCPY
- * itself disabled.
+ * itself disabled unless unit 3 runs.
  */
 static bool umt_off_locked(void)
 {
@@ -437,17 +536,13 @@ static bool umt_off_locked(void)
 	udelay(500);	/* a write already on its way still has the old DEST */
 
 	umt_wr(MCPY_UMT_DEST, umt.dest_orig);
-	umt_wr(MCPY_UMT_TRG_MUX, umt.mux_orig);
 	umt_wr(MCPY_UMT_PERD, umt.perd_orig);
-	umt_wr(MCPY_UMT_CNT_CTRL, umt.cnt_orig);
 	umt_wr(MCPY_UMT_MSG_MODE, umt.mode_orig);
-	umt_wr(MCPY_GCTRL, umt.gctrl_orig);
-	ok = umt_rd(MCPY_UMT_DEST) == umt.dest_orig &&
-	     umt_rd(MCPY_UMT_TRG_MUX) == umt.mux_orig &&
-	     umt_rd(MCPY_UMT_PERD) == umt.perd_orig &&
-	     umt_rd(MCPY_UMT_CNT_CTRL) == umt.cnt_orig &&
-	     umt_rd(MCPY_UMT_MSG_MODE) == umt.mode_orig &&
-	     umt_rd(MCPY_GCTRL) == umt.gctrl_orig;
+	ok = umt_common_back(0);
+	ok &= umt_rd(MCPY_UMT_DEST) == umt.dest_orig &&
+	      umt_rd(MCPY_UMT_PERD) == umt.perd_orig &&
+	      umt_rd(MCPY_UMT_MSG_MODE) == umt.mode_orig;
+	ok &= umt_engine_down(umt.u2.dirty);
 	if (ok)
 		umt.dirty = false;
 	return ok && msg1_ok;
@@ -456,36 +551,27 @@ static bool umt_off_locked(void)
 static void umt_off_report(const char *why, bool ok)
 {
 	umt_err("off (%s): %s", why,
-		ok ? "MCPY back to its reset values (read back)" :
-		     "NOT RESTORED, reboot");
+		!ok ? "NOT RESTORED, reboot" : umt.u2.dirty ?
+		"unit 0 back to its reset values (read back), unit 3 runs on" :
+		"MCPY back to its reset values (read back)");
 }
 
 /* From a known state: reset, mode toggle, registers, enable last. */
 static int umt_start_locked(u32 dest, unsigned int chan, u32 period_us)
 {
 	u32 g, mux;
-	int i, err;
+	int err;
 
 	if (umt.dead || !umt.ready)
 		return -ENODEV;
 	umt.dirty = true;
-	umt_wr(MCPY_GCTRL, umt_rd(MCPY_GCTRL) | MCPY_GCTRL_SWRST);
-	for (i = 0; i < 100 && (umt_rd(MCPY_GCTRL) & MCPY_GCTRL_SWRST); i++)
-		udelay(100);
-	g = umt_rd(MCPY_GCTRL);
-	if (g & (MCPY_GCTRL_SWRST | MCPY_GCTRL_UMT0_EN |
-		 MCPY_GCTRL_UMT123_EN)) {
-		umt_err("MCPY GCTRL %08x after reset", g);
-		return -EIO;
-	}
-	g |= MCPY_GCTRL_EN | MCPY_GCTRL_EXPAND;
-	g &= ~(MCPY_GCTRL_DW_SWP | MCPY_GCTRL_BYTE_SWP |
-	       MCPY_GCTRL_UMT0_MODE);
-	g |= (dc_umt_dw_swp ? MCPY_GCTRL_DW_SWP : 0) |
-	     (dc_umt_byte_swp ? MCPY_GCTRL_BYTE_SWP : 0);
-	err = umt_wr_check(MCPY_GCTRL, g);
+	err = umt_engine_up(umt.u2.dirty);
 	if (err)
 		return err;
+	g = umt_rd(MCPY_GCTRL);
+	if (g & MCPY_GCTRL_UMT0_EN)
+		return -EIO;
+	g &= ~MCPY_GCTRL_UMT0_MODE;	/* 0 is self counting */
 	mux = (umt_rd(MCPY_UMT_TRG_MUX) & ~UMT_MUX_FIELDS) | chan |
 	      (dc_umt_cbm_pid << 16);
 	err = umt_wr_check(MCPY_UMT_TRG_MUX, mux);
@@ -531,6 +617,64 @@ static int umt_run_locked(enum umt_mode mode, u32 dest, unsigned int chan,
 	umt_err("%s: DEST %08x, DMA1TX channel %u, MSG1 source %u, period %u us",
 		umt_mode_name[mode], dest, chan, dc_umt_cbm_pid, period_us);
 	return 0;
+}
+
+/* ---- unit 3, the second radio's, under umt_lock ---- */
+
+static bool umt2_off_locked(void)
+{
+	const unsigned int u = UMT_RX2_UNIT;
+	bool ok;
+	u32 g;
+
+	umt.u2.real = false;
+	if (!umt.u2.dirty)
+		return true;
+	umt_wr(MCPY_GCTRL, umt_rd(MCPY_GCTRL) & ~MCPY_GCTRL_UMTX_EN(u));
+	umt_wr(MCPY_UMTX(u, UMTX_MSG_MODE), 0);
+	/* drops a count not yet sent */
+	g = umt_rd(MCPY_GCTRL);
+	umt_wr(MCPY_GCTRL, g | MCPY_GCTRL_UMTX_MODE(u));
+	umt_wr(MCPY_GCTRL, g & ~MCPY_GCTRL_UMTX_MODE(u));
+	if ((umt_rd(MCPY_GCTRL) & MCPY_GCTRL_UMTX_EN(u)) ||
+	    umt_rd(MCPY_UMTX(u, UMTX_MSG_MODE)))
+		return false;
+	udelay(500);	/* a write already on its way still has the old DEST */
+
+	umt_wr(MCPY_UMTX(u, UMTX_DEST), umt.u2.dest_orig);
+	umt_wr(MCPY_UMTX(u, UMTX_PERD), umt.u2.perd_orig);
+	umt_wr(MCPY_UMTX(u, UMTX_MSG_MODE), umt.u2.mode_orig);
+	ok = umt_common_back(u);
+	ok &= umt_rd(MCPY_UMTX(u, UMTX_DEST)) == umt.u2.dest_orig &&
+	      umt_rd(MCPY_UMTX(u, UMTX_PERD)) == umt.u2.perd_orig &&
+	      umt_rd(MCPY_UMTX(u, UMTX_MSG_MODE)) == umt.u2.mode_orig;
+	ok &= umt_engine_down(umt.dirty);
+	if (ok)
+		umt.u2.dirty = false;
+	return ok;
+}
+
+static void umt2_off_report(const char *why, bool ok)
+{
+	umt_err("unit 3 off (%s): %s", why,
+		ok ? "back to its reset values (read back)" :
+		     "NOT RESTORED, reboot");
+}
+
+static int umt2_run_locked(u32 dest, u32 period_us)
+{
+	int err;
+
+	if (umt.u2.dead || !umt.u2.ready)
+		return -ENODEV;
+	umt.u2.dirty = true;
+	err = umt_engine_up(umt.dirty);
+	if (!err)
+		err = umtx_start(UMT_RX2_UNIT, dest, UMT_CH_RX2, dc_umt_cbm_pid,
+				 UMT_MSG0_ONLY, period_us);
+	if (err)
+		umt2_off_report("start failed", umt2_off_locked());
+	return err;
 }
 
 /* ---- the values written ---- */
@@ -673,6 +817,11 @@ static int umt_panic(struct notifier_block *nb, unsigned long action, void *p)
 		umt_wr(MCPY_GCTRL, umt_rd(MCPY_GCTRL) & ~MCPY_GCTRL_UMT0_EN);
 		umt_wr(MCPY_UMT_MSG_MODE, 0);
 	}
+	if (umt.u2.ready && umt.u2.dirty) {
+		umt_wr(MCPY_GCTRL, umt_rd(MCPY_GCTRL) &
+		       ~MCPY_GCTRL_UMTX_EN(UMT_RX2_UNIT));
+		umt_wr(MCPY_UMTX(UMT_RX2_UNIT, UMTX_MSG_MODE), 0);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -696,19 +845,12 @@ static bool umt_unused(void)
 	return true;
 }
 
-int wav500_dc_umt_init(struct wav500_priv *priv)
+/* Where a radio's counts go: its RX doorbell */
+static int umt_card_dest(struct wav500_priv *priv, u32 *dest)
 {
-	struct device *dev = &priv->pdev->dev;
 	u32 db = priv->rx_ring.doorbell_off;
-	struct device_node *np;
-	struct resource res;
-	struct clk *toe;
-	unsigned long flags;
 	phys_addr_t card;
-	bool on;
-	int err;
 
-	umt.priv = priv;
 	if (dc_umt_period_us < 20 || dc_umt_period_us > 1000 ||
 	    dc_umt_cbm_pid > 3) {
 		umt_err("dc_umt_period_us 20..1000, dc_umt_cbm_pid 0..3");
@@ -724,8 +866,24 @@ int wav500_dc_umt_init(struct wav500_priv *priv)
 	card = pci_resource_start(priv->pdev, 0) + db;
 	if (upper_32_bits(card))
 		return -EINVAL;
-	umt.card_dest = lower_32_bits(card);
+	*dest = lower_32_bits(card);
+	return 0;
+}
 
+/*
+ * The engine found unused, its clock on and what it reads now kept. Under
+ * umt_map_lock; for the first radio that wants it.
+ */
+static int umt_map(void)
+{
+	struct device_node *np;
+	struct resource res;
+	struct clk *toe;
+	bool on;
+	int err;
+
+	if (umt.base)
+		return 0;
 	np = of_find_compatible_node(NULL, NULL, "lantiq,mcpy-xrx500");
 	if (!np)
 		return -ENODEV;
@@ -751,8 +909,9 @@ int wav500_dc_umt_init(struct wav500_priv *priv)
 		return -ENOMEM;
 	if (!umt_unused()) {
 		umt_err("refused: MCPY or a UMT unit is set up or in use, reboot first");
-		err = -EBUSY;
-		goto unmap;
+		iounmap(umt.base);
+		umt.base = NULL;
+		return -EBUSY;
 	}
 	umt.gctrl_orig = umt_rd(MCPY_GCTRL);
 	umt.mode_orig = umt_rd(MCPY_UMT_MSG_MODE);
@@ -760,48 +919,139 @@ int wav500_dc_umt_init(struct wav500_priv *priv)
 	umt.dest_orig = umt_rd(MCPY_UMT_DEST);
 	umt.mux_orig = umt_rd(MCPY_UMT_TRG_MUX);
 	umt.cnt_orig = umt_rd(MCPY_UMT_CNT_CTRL);
-
-	if (!umt.mem)
-		umt.mem = dma_alloc_coherent(dev, UMT_MEM_BYTES, &umt.mem_dma,
-					     GFP_KERNEL);
-	if (!umt.mem) {
-		err = -ENOMEM;
-		goto unmap;
-	}
-	if (umt.mem_dma < PHYS_OFFSET ||
-	    umt.mem_dma + UMT_MEM_BYTES > PHYS_OFFSET + SZ_256M) {
-		umt_err("buffer at %pad is outside the low 256 MiB",
-			&umt.mem_dma);
-		err = -EIO;
-		goto unmap;
-	}
+	umt.u2.dest_orig = umt_rd(MCPY_UMTX(UMT_RX2_UNIT, UMTX_DEST));
+	umt.u2.perd_orig = umt_rd(MCPY_UMTX(UMT_RX2_UNIT, UMTX_PERD));
+	umt.u2.mode_orig = umt_rd(MCPY_UMTX(UMT_RX2_UNIT, UMTX_MSG_MODE));
 	umt.panic_nb.notifier_call = umt_panic;
 	atomic_notifier_chain_register(&panic_notifier_list, &umt.panic_nb);
+	umt_err("MCPY free (GCTRL %08x msg_mode %u PERD %u TRG_MUX %08x)",
+		umt.gctrl_orig, umt.mode_orig, umt.perd_orig, umt.mux_orig);
+	return 0;
+}
+
+/* Under umt_map_lock. Not while the other radio uses it */
+static void umt_unmap(void)
+{
+	if (umt.ready || umt.u2.ready) {
+		umt.dev = umt.ready ? umt.dev1 : umt.u2.dev;
+		return;
+	}
+	if (!umt.base)
+		return;
+	atomic_notifier_chain_unregister(&panic_notifier_list, &umt.panic_nb);
+	iounmap(umt.base);
+	umt.base = NULL;
+}
+
+/* zeroed memory the units can reach, or NULL */
+static u32 *umt_alloc(struct device *dev, size_t size, dma_addr_t *dma)
+{
+	u32 *mem = dma_alloc_coherent(dev, size, dma, GFP_KERNEL);
+
+	if (mem && (*dma < PHYS_OFFSET ||
+		    *dma + size > PHYS_OFFSET + SZ_256M)) {
+		umt_err("buffer at %pad is outside the low 256 MiB", dma);
+		dma_free_coherent(dev, size, mem, *dma);
+		mem = NULL;
+	}
+	return mem;
+}
+
+static int umt1_init(struct wav500_priv *priv)
+{
+	unsigned long flags;
+	int err;
+
+	err = umt_card_dest(priv, &umt.card_dest);
+	if (err)
+		return err;
+	err = umt_map();
+	if (err)
+		return err;
+	umt.priv = priv;
+	umt.dev1 = &priv->pdev->dev;
+	if (!umt.mem)
+		umt.mem = umt_alloc(&priv->pdev->dev, UMT_MEM_BYTES,
+				    &umt.mem_dma);
+	if (!umt.mem)
+		return -ENOMEM;
 	spin_lock_irqsave(&umt_lock, flags);
 	umt.dead = false;
 	umt.mode = UMT_OFF;
 	umt.ready = true;
 	spin_unlock_irqrestore(&umt_lock, flags);
-	umt_err("MCPY free (GCTRL %08x msg_mode %u PERD %u TRG_MUX %08x), card RX in at %08x",
-		umt.gctrl_orig, umt.mode_orig, umt.perd_orig, umt.mux_orig,
-		umt.card_dest);
+	umt_err("card RX in at %08x", umt.card_dest);
 	return 0;
+}
 
-unmap:
-	iounmap(umt.base);
-	umt.base = NULL;
+static int umt2_init(struct wav500_priv *priv)
+{
+	unsigned long flags;
+	int err;
+
+	err = umt_card_dest(priv, &umt.u2.card_dest);
+	if (err)
+		return err;
+	err = umt_map();
+	if (err)
+		return err;
+	umt.u2.dev = &priv->pdev->dev;
+	if (!umt.u2.mem)
+		umt.u2.mem = umt_alloc(&priv->pdev->dev, UMT2_MEM_BYTES,
+				       &umt.u2.mem_dma);
+	if (!umt.u2.mem)
+		return -ENOMEM;
+	spin_lock_irqsave(&umt_lock, flags);
+	umt.u2.dead = false;
+	umt.u2.ready = true;
+	spin_unlock_irqrestore(&umt_lock, flags);
+	umt_err("unit 3: card RX in at %08x", umt.u2.card_dest);
+	return 0;
+}
+
+int wav500_dc_umt_init(struct wav500_priv *priv, u8 slot)
+{
+	int err;
+
+	mutex_lock(&umt_map_lock);
+	umt.dev = &priv->pdev->dev;
+	err = slot == 1 ? umt1_init(priv) : umt2_init(priv);
+	if (err)
+		umt_unmap();
+	mutex_unlock(&umt_map_lock);
 	return err;
 }
 
-void wav500_dc_umt_kill(const char *why)
+static bool umt2_kill(const char *why)
 {
 	unsigned long flags;
 	bool dirty, ok;
 
 	spin_lock_irqsave(&umt_lock, flags);
+	if (!umt.u2.ready) {
+		spin_unlock_irqrestore(&umt_lock, flags);
+		return true;
+	}
+	umt.u2.dead = true;
+	dirty = umt.u2.dirty;
+	ok = umt2_off_locked();
+	spin_unlock_irqrestore(&umt_lock, flags);
+	if (dirty)
+		umt2_off_report(why, ok);
+	return ok;
+}
+
+bool wav500_dc_umt_kill(u8 slot, const char *why)
+{
+	unsigned long flags;
+	bool dirty, ok;
+
+	if (slot != 1)
+		return umt2_kill(why);
+	spin_lock_irqsave(&umt_lock, flags);
 	if (!umt.ready) {
 		spin_unlock_irqrestore(&umt_lock, flags);
-		return;
+		return true;
 	}
 	umt.dead = true;
 	dirty = umt.dirty;
@@ -809,30 +1059,81 @@ void wav500_dc_umt_kill(const char *why)
 	spin_unlock_irqrestore(&umt_lock, flags);
 	if (dirty)
 		umt_off_report(why, ok);
+	return ok;
 }
 
-void wav500_dc_umt_exit(void)
+void wav500_dc_umt_exit(u8 slot)
 {
 	unsigned long flags;
 
-	wav500_dc_umt_kill("teardown");
-	if (!umt.ready)
-		return;
-	atomic_notifier_chain_unregister(&panic_notifier_list, &umt.panic_nb);
+	wav500_dc_umt_kill(slot, "teardown");
+	mutex_lock(&umt_map_lock);
 	spin_lock_irqsave(&umt_lock, flags);
-	umt.ready = false;
+	if (slot == 1)
+		umt.ready = false;
+	else
+		umt.u2.ready = false;
 	spin_unlock_irqrestore(&umt_lock, flags);
-	iounmap(umt.base);
-	umt.base = NULL;
-	/* the buffer is not freed */
+	umt_unmap();	/* the buffers are not freed */
+	mutex_unlock(&umt_map_lock);
 }
 
-int wav500_dc_umt_real_start(void)
+/* Unit 3 into DRAM first: the channel is off, so only zeros may come */
+static int umt2_real_start(void)
+{
+	u32 *dst = umt.u2.mem + UMT2_DST_IDX;
+	unsigned int i, zeros = 0, bad = 0;
+	unsigned long flags;
+	int err;
+
+	memset(umt.u2.mem, 0xa5, UMT2_MEM_BYTES);
+	spin_lock_irqsave(&umt_lock, flags);
+	err = umt2_run_locked(lower_32_bits(umt.u2.mem_dma) + UMT2_DST_IDX * 4,
+			      UMT2_SHADOW_US);
+	spin_unlock_irqrestore(&umt_lock, flags);
+	if (err)
+		return err;
+	for (i = 0; i < 30; i++) {
+		msleep(UMT2_SHADOW_US / 4000);
+		if (READ_ONCE(dst[0]) == UMT_SENT)
+			continue;
+		if (READ_ONCE(dst[0]) || READ_ONCE(dst[1]))
+			bad++;
+		WRITE_ONCE(dst[0], UMT_SENT);
+		zeros++;
+	}
+	spin_lock_irqsave(&umt_lock, flags);
+	if (!umt2_off_locked())
+		bad++;
+	spin_unlock_irqrestore(&umt_lock, flags);
+	msleep(UMT2_SHADOW_US / 1000);
+	for (i = 0; i < UMT2_MEM_BYTES / 4; i++)
+		if (umt.u2.mem[i] != UMT_SENT &&
+		    (umt.u2.mem[i] || (i & ~1U) != UMT2_DST_IDX))
+			bad++;
+	if (bad || zeros < 2) {
+		umt_err("unit 3 before the channel ran: %u writes of zeros, %u bad: not going to the card",
+			zeros, bad);
+		return -EIO;
+	}
+	spin_lock_irqsave(&umt_lock, flags);
+	err = umt2_run_locked(umt.u2.card_dest, dc_umt_period_us);
+	umt.u2.real = !err;
+	spin_unlock_irqrestore(&umt_lock, flags);
+	if (!err)
+		umt_err("unit 3: DEST %08x, DMA1TX channel %u, period %u us; the CPU writes no RX doorbell of the second radio",
+			umt.u2.card_dest, UMT_CH_RX2, dc_umt_period_us);
+	return err;
+}
+
+int wav500_dc_umt_real_start(u8 slot)
 {
 	unsigned long flags;
 	unsigned int i;
 	int err;
 
+	if (slot != 1)
+		return umt2_real_start();
 	/* into DRAM first: the channel is off, so only zeros may come */
 	umt_shadow_reset();
 	spin_lock_irqsave(&umt_lock, flags);
@@ -1261,12 +1562,25 @@ bool wav500_dc_umt_msg1_stop(const char *why, struct wav500_msg1_counts *c)
 	return ok;
 }
 
-int wav500_dc_umt_format(char *buf, size_t size)
+/* under umt_map_lock */
+static int umt_format(u8 slot, char *buf, size_t size)
 {
+	const unsigned int u3 = UMT_RX2_UNIT;
 	enum umt_mode mode;
 	unsigned int u;
 	int n;
 
+	if (slot != 1) {
+		if (!umt.u2.ready)
+			return 0;
+		return scnprintf(buf, size,
+			"umt unit3 real=%d dead=%d GCTRL=%08x msg_mode=%u PERD=%u DEST=%08x TRG_MUX=%08x\n",
+			umt.u2.real, umt.u2.dead, umt_rd(MCPY_GCTRL),
+			umt_rd(MCPY_UMTX(u3, UMTX_MSG_MODE)),
+			umt_rd(MCPY_UMTX(u3, UMTX_PERD)),
+			umt_rd(MCPY_UMTX(u3, UMTX_DEST)),
+			umt_rd(MCPY_UMT_TRG_MUX));
+	}
 	if (!umt.ready)
 		return scnprintf(buf, size, "umt not set up\n");
 	mode = READ_ONCE(umt.mode);
@@ -1297,6 +1611,17 @@ int wav500_dc_umt_format(char *buf, size_t size)
 	return n;
 }
 
+/* process context */
+int wav500_dc_umt_format(u8 slot, char *buf, size_t size)
+{
+	int n;
+
+	mutex_lock(&umt_map_lock);
+	n = umt_format(slot, buf, size);
+	mutex_unlock(&umt_map_lock);
+	return n;
+}
+
 void wav500_dc_umt_peer(struct wav500_priv *priv)
 {
 	WRITE_ONCE(umt.peer, priv);
@@ -1307,6 +1632,6 @@ void wav500_dc_umt_peer_gone(struct wav500_priv *priv)
 	if (READ_ONCE(umt.peer) != priv)
 		return;
 	if (READ_ONCE(umt.mode) == UMT_ORDER)
-		wav500_dc_umt_kill("second radio removed");
+		wav500_dc_umt_kill(1, "second radio removed");
 	WRITE_ONCE(umt.peer, NULL);
 }

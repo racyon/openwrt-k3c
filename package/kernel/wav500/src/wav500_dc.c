@@ -133,7 +133,6 @@
 /* probe78: threshold word 0 of a queue nobody set up (read on queue 32) */
 #define DC_QTHT0_BOOT		0x00011320U
 #define DC_LEAVE_PAUSE_LIMIT_MS	100	/* dc_leave: then the pause is skipped */
-#define DC_LEAVE_SKIPS		10	/* ... so many in a row: CPU transmit */
 #define DC_LEAVE_DRAIN_MS	200	/* queue 32 before a station goes */
 
 /* Dequeue manager, CPU port registers, relative to the port's 4 KiB */
@@ -163,7 +162,7 @@
 const struct wav500_dc_hw wav500_dc_hws[DC_SLOTS] = {
 	{ .slot = 1, .port = 4, .qid = 32, .ep = DC_SLOT_EP(0), .chan = 7,
 	  .rt_row = 40, .rt_row6 = 56, .umt = true },
-	/* second radio; UMT unit 1 is left alone: the CPU rings for receive */
+	/* second radio: UMT unit 3 for receive only (dc_msg0_umt2) */
 	{ .slot = 2, .port = 24, .qid = 38, .ep = DC_SLOT_EP(1), .chan = 8,
 	  .rt_row = 42, .rt_row6 = 58, .umt = false },
 };
@@ -206,7 +205,13 @@ const struct wav500_dc_hw wav500_dc_hws[DC_SLOTS] = {
  * the 5 GHz radio, should 128 limit it, and has not run.
  */
 #define DC_CARD_MAX		256
-#define DC_MIX_PAUSE_EVERY_MS	3000
+#define DC_MIX_PAUSE_EVERY_MS	3000	/* for the first DC_MIX_PAUSES_OFTEN */
+#define DC_MIX_PAUSES_OFTEN	20
+#define DC_MIX_PAUSE_RARE_MS	15000
+#define DC_MIX_PAUSE_MAX_MS	60000	/* doubled up to this by skipped ones */
+#define DC_CARD_FULL_MS		5000	/* a full card that returns nothing: told */
+#define DC_CARD_DEAD_MS		180000	/* ... and given up */
+#define DC_SKIPS_TOLD		30	/* skipped pauses in a row: told */
 #define DC_MIX_PAUSE_LIMIT_MS	3000	/* a dozing station keeps a frame long */
 #define DC_MIX_UNACC_LOW	128	/* fewer gone than held: freed twice */
 #define DC_MIX_UNACC_HIGH	256	/* for "card": ACKs queued for the CPU fit */
@@ -279,6 +284,11 @@ static bool dc_leave;
 module_param(dc_leave, bool, 0644);
 MODULE_PARM_DESC(dc_leave,
 		 "DC probe77: mixed mode goes on when a station leaves, skips a late pause and falls back to CPU transmit on a mild fault (N)");
+
+static bool dc_test_busy;
+module_param(dc_test_busy, bool, 0644);
+MODULE_PARM_DESC(dc_test_busy,
+		 "test: take the card for one that never runs empty, so that every pause is skipped (N)");
 
 static uint dc_budget;
 module_param(dc_budget, uint, 0444);
@@ -444,7 +454,7 @@ struct wav500_dc_stats {
 	u32 pae_writes, pae_wmax, pae_card_max, pae_txin_max;
 	u32 pae_pauses, pae_pause_fail, pae_pause_max_us;
 	/* probe77, dc_leave */
-	u32 leaves, leave_max_us, leave_timeouts, pause_skip;
+	u32 leaves, leave_max_us, leave_timeouts, pause_skip, card_full;
 	int pae_unacc_last, pae_unacc_min, pae_unacc_max;	/* at pauses */
 	u32 ann_ticks, ann_writes, ann_max;	/* timer runs, TX in writes */
 	u32 ret_zero, ret_stray, ret_extra;	/* writes that are no return */
@@ -567,7 +577,11 @@ struct wav500_dc {
 	/* probe77, dc_leave; under tx_lock */
 	bool cpu_only;		/* mixed mode: the CPU's frames only now */
 	const char *cpu_why;
-	u32 skip_run;		/* pauses skipped in a row */
+	u32 skip_run;		/* leader: pauses skipped in a row */
+	ktime_t full_at;	/* the card has been full since; 0: is not */
+	bool full_told;
+	u32 full_logged;	/* st.card_full, as last logged */
+	bool skip_told;
 	int fb_lost;		/* buffers gone when the pool watch fell back */
 	bool hold;		/* "hold 1": nothing is announced (shadow test) */
 	struct work_struct cpu_work;
@@ -754,8 +768,7 @@ static void dc_break(struct wav500_dc *dc, const char *why)
 	bool first = !cmpxchg(&dc->tx_off, (const char *)NULL, why);
 
 	dc_ep_close(dc);
-	if (dc->hw->umt)	/* the other slot's radio is not this one's */
-		wav500_dc_umt_kill(why);	/* also before dc->rxe is set */
+	wav500_dc_umt_kill(dc->hw->slot, why);	/* also before dc->rxe is set */
 	wav500_dc_rxe_off(dc->rxe, why);
 	wav500_dc_l2_kick(dc->priv);
 	if (first)
@@ -2302,6 +2315,22 @@ static void dc_work(struct work_struct *w)
 	if (dc->handed && !dc->halted)
 		wav500_dc_rxe_watch(dc->rxe);
 
+	/* the ledger waits for a card that never runs empty */
+	if (READ_ONCE(dc->skip_run) < DC_SKIPS_TOLD) {
+		dc->skip_told = false;
+	} else if (!dc->skip_told) {
+		dc->skip_told = true;
+		dc_plog(dc, "PAE: %u pauses skipped in a row, %u frames at the card: the buffers have not been counted since",
+			READ_ONCE(dc->skip_run), READ_ONCE(dc->card));
+	}
+
+	if (dc->full_logged != READ_ONCE(dc->st.card_full)) {
+		dc->full_logged = READ_ONCE(dc->st.card_full);
+		dc_plog(dc, "PAE: the card has held %u frames for %u s and returned none (seen %u times)",
+			READ_ONCE(dc->card), DC_CARD_FULL_MS / 1000,
+			dc->full_logged);
+	}
+
 	if (dc->handed && !dc->halted) {
 		spin_lock_irqsave(&priv->tx_lock, flags);
 		dc_relay(dc, false);
@@ -2391,7 +2420,7 @@ static int dc_msg1_command(struct wav500_dc *dc, const char *cmd);
 static ssize_t dc_umt_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
-	return wav500_dc_umt_format(buf, PAGE_SIZE);
+	return wav500_dc_umt_format(1, buf, PAGE_SIZE);
 }
 
 static ssize_t dc_umt_store(struct device *dev, struct device_attribute *attr,
@@ -3688,9 +3717,25 @@ static bool dc_peer_busy(struct wav500_dc *dc)
 }
 
 /*
+ * How long until the next pause. Each one holds back every station for 20 ms and
+ * more, so they get rare once enough of them have passed, and rarer while a
+ * station that sleeps or has left keeps frames at the card: that can last for
+ * minutes and says nothing about the ledger. What must not wait is looked at
+ * every tick, dc_pae_watch().
+ */
+static u32 dc_pause_every(const struct wav500_dc *dc)
+{
+	u32 ms = dc->st.pae_pauses < DC_MIX_PAUSES_OFTEN ?
+		 DC_MIX_PAUSE_EVERY_MS : DC_MIX_PAUSE_RARE_MS;
+
+	return min_t(u32, ms << min_t(u32, dc->skip_run, 5),
+		     DC_MIX_PAUSE_MAX_MS);
+}
+
+/*
  * Leader: the other one did not stop, or its card did not give everything back
- * in time. That is a verdict about that one, which counts the skipped pause as
- * if it were its own; this one tries again later. Under own tx_lock.
+ * in time. Without dc_leave that is a verdict about that one; else that one
+ * counts the skipped pause and this one tries again later. Under own tx_lock.
  */
 static void dc_peer_stuck(struct wav500_dc *dc, ktime_t now, bool keep)
 {
@@ -3706,15 +3751,12 @@ static void dc_peer_stuck(struct wav500_dc *dc, ktime_t now, bool keep)
 			WRITE_ONCE(p->peer_ask, "a joint pause: its card did not give everything back in time");
 		} else {
 			p->st.pause_skip++;
-			if (++p->skip_run >= DC_LEAVE_SKIPS) {
-				p->skip_run = 0;
-				WRITE_ONCE(p->peer_ask, "its card never ran empty at a joint pause");
-			}
 		}
 	}
 	spin_unlock_irqrestore(&dc_peer_lock, flags);
 	dc->pae_pausing = false;
-	dc->pae_pause_due = ktime_add_ms(now, DC_MIX_PAUSE_EVERY_MS);
+	dc->skip_run++;
+	dc->pae_pause_due = ktime_add_ms(now, dc_pause_every(dc));
 }
 
 /* leader: the joint ledger was taken. It counts for the other one too */
@@ -3737,7 +3779,6 @@ static void dc_peer_passed(struct wav500_dc *dc, int unacc)
 			if (!s->pae_pauses || unacc > s->pae_unacc_max)
 				s->pae_unacc_max = unacc;
 			s->pae_pauses++;
-			p->skip_run = 0;
 		}
 		WRITE_ONCE(p->hold_req, 0);
 	}
@@ -3829,9 +3870,31 @@ static void dc_pause_skip(struct wav500_dc *dc, ktime_t now)
 	dc_peer_hold(dc, 0);
 	dc->st.pause_skip++;
 	dc->pae_pausing = false;
-	dc->pae_pause_due = ktime_add_ms(now, DC_MIX_PAUSE_EVERY_MS);
-	if (++dc->skip_run >= DC_LEAVE_SKIPS)
-		dc_fallback_locked(dc, "the card never ran empty at a pause");
+	dc->skip_run++;
+	dc->pae_pause_due = ktime_add_ms(now, dc_pause_every(dc));
+}
+
+/*
+ * The card holds all it may and gives nothing back: this radio sends nothing,
+ * and the CPU's frames would stand in the same queue. dc_work() tells it. True
+ * when that has lasted so long that only a restart helps. After dc_tx_direct(),
+ * under tx_lock.
+ */
+static bool dc_note_full(struct wav500_dc *dc, ktime_t now)
+{
+	if (dc->card < dc->card_limit) {
+		dc->full_at = 0;
+		return false;
+	}
+	if (!dc->full_at) {
+		dc->full_at = now;
+		dc->full_told = false;
+	} else if (!dc->full_told &&
+		   ktime_ms_delta(now, dc->full_at) > DC_CARD_FULL_MS) {
+		dc->full_told = true;
+		dc->st.card_full++;
+	}
+	return ktime_ms_delta(now, dc->full_at) > DC_CARD_DEAD_MS;
 }
 
 /*
@@ -3863,7 +3926,8 @@ static bool dc_pae_pause(struct wav500_dc *dc, ktime_t now)
 		}
 	}
 	us = ktime_us_delta(now, dc->pae_pause_at);
-	own = dc->card || wav500_r32(priv, DC_HIA_TXIN_CNT);
+	own = dc->card || wav500_r32(priv, DC_HIA_TXIN_CNT) ||
+	      READ_ONCE(dc_test_busy);
 	if (own || (dc->mix && dc_peer_busy(dc))) {
 		dc->pae_empty = false;
 		if (us > limit * 1000) {
@@ -3916,7 +3980,7 @@ static bool dc_pae_pause(struct wav500_dc *dc, ktime_t now)
 	if (us > s->pae_pause_max_us)
 		s->pae_pause_max_us = us;
 	dc->pae_pausing = false;
-	dc->pae_pause_due = ktime_add_ms(now, dc->mix ? DC_MIX_PAUSE_EVERY_MS :
+	dc->pae_pause_due = ktime_add_ms(now, dc->mix ? dc_pause_every(dc) :
 					 DC_PAE_PAUSE_EVERY_MS);
 	/* the card holds nothing: the free list is all that can be saved */
 	if (dc->mix && unacc < -DC_MIX_UNACC_LOW) {
@@ -3952,6 +4016,11 @@ static void dc_pae_step(struct wav500_dc *dc)
 	if (dc->mix) {
 		const char *ask = READ_ONCE(dc->peer_ask);
 		bool lead;
+
+		if (dc_note_full(dc, now)) {
+			dc_pae_run_over(dc, "the card has been full for 3 minutes and returned nothing");
+			return;
+		}
 
 		/* probe78: the leader found this one's card stuck */
 		if (ask) {
@@ -4148,6 +4217,8 @@ static int dc_mix_on(struct wav500_dc *dc)
 		dc->pae_run_at = ktime_get();
 		dc->pae_run_wrote = dc->pae_run_at;
 		dc->pae_pausing = false;
+		dc->skip_run = 0;
+		dc->full_at = 0;
 		dc->pae_pause_due = ktime_add_ms(dc->pae_run_at,
 						 DC_MIX_PAUSE_EVERY_MS);
 		dc->pae_run_on = true;
@@ -4466,9 +4537,10 @@ static int dc_pae_format(struct wav500_dc *dc, char *buf)
 		s->pae_pauses, s->pae_pause_fail, s->pae_pause_max_us,
 		s->pae_unacc_last, s->pae_unacc_min, s->pae_unacc_max);
 	n += sysfs_emit_at(buf, n,
-		"pae leave on=%d leaves=%u drain_max_us=%u drain_timeouts=%u pause_skip=%u cpu_only=%d hold=%d why=%s\n",
+		"pae leave on=%d leaves=%u drain_max_us=%u drain_timeouts=%u pause_skip=%u in_a_row=%u card_full=%u cpu_only=%d hold=%d why=%s\n",
 		READ_ONCE(dc_leave), s->leaves, s->leave_max_us,
-		s->leave_timeouts, s->pause_skip, dc->cpu_only, dc->hold,
+		s->leave_timeouts, s->pause_skip, dc->skip_run, s->card_full,
+		dc->cpu_only, dc->hold,
 		dc->cpu_why ?: "-");
 	/* mixed mode: CPU frames are in queue 32 too */
 	/* gone: with a second slot, less what that one holds */
@@ -5027,13 +5099,13 @@ static ssize_t dc_auto_show(struct device *dev, struct device_attribute *attr,
 
 	/* one word a value: a script splits this at spaces; why is last */
 	return sysfs_emit(buf,
-			  "auto state=%s flow=%d route=%d sta_at_up=%u up_after_ms=%u cpu_only=%d learned=%d card_limit=%u why=%s\n",
+			  "auto state=%s flow=%d route=%d sta_at_up=%u up_after_ms=%u cpu_only=%d learned=%d card_limit=%u card_full=%u skipped=%u why=%s\n",
 			  dc_auto_name[state], dc->auto_flow, dc->auto_route,
 			  dc->auto_sta_at_up,
 			  dc->auto_up_at ?
 				jiffies_to_msecs(dc->auto_up_at - dc->auto_since) : 0,
 			  dc->cpu_only, READ_ONCE(dc->learned), dc->card_limit,
-			  why ?: "-");
+			  dc->st.card_full, READ_ONCE(dc->skip_run), why ?: "-");
 }
 static DEVICE_ATTR_RO(dc_auto);
 
@@ -5070,8 +5142,7 @@ void wav500_dc_stop(struct wav500_priv *priv)
 	dc_peer_hold(dc, 0);
 	dc_peer_register(dc, false);
 	/* also when the ring never reached the card and nothing else is done */
-	if (dc->hw->umt)
-		wav500_dc_umt_kill("radio stopped");
+	wav500_dc_umt_kill(dc->hw->slot, "radio stopped");
 	mutex_lock(&dc->arm_lock);
 	if (dc->stopping || (!dc->handed && !dc->running)) {
 		mutex_unlock(&dc->arm_lock);

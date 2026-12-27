@@ -20,7 +20,8 @@ struct wav500_dc_hw {
 	u8 chan;	/* DMA1TX channel, which is also its class */
 	u8 rt_row;	/* the first of its two upload rules (mode 1) */
 	u8 rt_row6;	/* the same for IPv6 */
-	bool umt;	/* the copy engine's UMT unit 0 may ring for it */
+	/* UMT unit 0 for receive, 1 and 2 for transmit; else 3 for receive only */
+	bool umt;
 };
 
 #define DC_SLOTS	2

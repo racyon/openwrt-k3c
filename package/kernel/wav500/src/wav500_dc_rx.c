@@ -227,8 +227,7 @@ void wav500_dc_rxe_off(struct wav500_dc_rxe *x, const char *why)
 	if (!x)
 		return;
 	/* first: nothing may go on to the card by itself */
-	if (x->slot->umt)
-		wav500_dc_umt_kill(why);
+	wav500_dc_umt_kill(x->slot->slot, why);
 	spin_lock_irqsave(&x->chan_lock, flags);
 	WRITE_ONCE(x->off, true);
 	was_on = x->chan_on;
@@ -1385,9 +1384,16 @@ static int dc_rx_chan_start(struct wav500_dc_rxe *x)
 	/* the vendor enables the UMT before the channel */
 	if (x->hw) {
 		rx_step(x, "UMT: MSG0 to the card, first to DRAM");
-		err = wav500_dc_umt_real_start();
-		if (err)
+		err = wav500_dc_umt_real_start(x->slot->slot);
+		if (err && x->slot->umt)
 			return err;
+		if (err) {
+			/* nothing has run yet: the CPU does it, as it used to */
+			rx_err(x, "UMT not started (%d): MSG0 by the CPU", err);
+			if (!wav500_dc_umt_kill(x->slot->slot, "not started"))
+				return err;	/* it may still write */
+			x->hw = false;
+		}
 	}
 	rx_step(x, "DMA1TX ch%u: on, every descriptor OWN=0", x->slot->chan);
 	err = ltq_dma_chan_on(DC_RX_DMA(x));
@@ -1464,8 +1470,7 @@ static bool dc_rx_teardown(struct wav500_dc_rxe *x)
 		x->gsw = NULL;
 	}
 	mutex_unlock(&x->mib_lock);
-	if (x->slot->umt)
-		wav500_dc_umt_exit();
+	wav500_dc_umt_exit(x->slot->slot);
 	return true;
 }
 
@@ -1495,7 +1500,7 @@ static int dc_rx_start(struct wav500_dc_rxe *x)
 	err = dc_rx_rd_init(x);
 	if (err)
 		return err;
-	x->hw = x->slot->umt && wav500_dc_umt_is_real();
+	x->hw = wav500_dc_umt_is_real(x->slot->slot);
 
 	/* read everything that decides whether to go on, change nothing */
 	err = dc_rx_wan(x, &up, &carrier);
@@ -1558,11 +1563,15 @@ static int dc_rx_start(struct wav500_dc_rxe *x)
 		return -EIO;
 	}
 
-	if (x->slot->umt) {
+	if (x->slot->umt || x->hw) {
 		rx_step(x, "MCPY: toe clock, read the UMT registers");
-		err = wav500_dc_umt_init(x->priv);
-		if (err)
+		err = wav500_dc_umt_init(x->priv, x->slot->slot);
+		if (err && x->slot->umt)
 			return err;
+		if (err) {
+			rx_err(x, "UMT not usable (%d): MSG0 by the CPU", err);
+			x->hw = false;
+		}
 	}
 
 	rx_step(x, "request DMA1TX ch%u", x->slot->chan);
@@ -1684,8 +1693,7 @@ int wav500_dc_rxe_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 		cctrl, cdptnr,
 		relay, dc_allow_relay, cctrl0);
 
-	if (x->slot->umt)
-		n += wav500_dc_umt_format(buf + n, size - n);
+	n += wav500_dc_umt_format(x->slot->slot, buf + n, size - n);
 	m = kmalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return n;
