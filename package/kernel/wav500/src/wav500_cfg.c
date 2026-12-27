@@ -2556,6 +2556,9 @@ static int wav500_cfg_set_antenna(struct wiphy *wiphy, int radio_idx,
 		return -EINVAL;
 	if (!priv->fw_ready || !priv->radio_on)
 		return -ENETDOWN;
+	/* K3C: with stations there the firmware stops sending for good */
+	if (wav500_any_ap_started(priv))
+		return -EBUSY;
 	return wav500_umi_set_antennas(priv, (u8)tx_ant, (u8)rx_ant);
 }
 

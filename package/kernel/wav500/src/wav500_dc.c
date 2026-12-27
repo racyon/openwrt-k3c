@@ -201,10 +201,14 @@ const struct wav500_dc_hw wav500_dc_hws[DC_SLOTS] = {
  * proved, never more than the port has return registers. Above that the card
  * can come round to a register and relies on the buffer manager having taken
  * the earlier write. The vendor's DC mode 0 has no flow control there, so
- * "card <n>" raises it step by step. Up to 128 has run on 2.4 GHz. 256 is for
- * the 5 GHz radio, should 128 limit it, and has not run.
+ * "card <n>" raises it step by step. 128 is what both radios run with.
  */
-#define DC_CARD_MAX		256
+#define DC_CARD_MAX		1024
+/* a full card that gives back fewer in dc_card_clog ms: see dc_card_widen() */
+#define DC_CLOG_FRAMES		128
+#define DC_CLOG_PAUSE_MS	50	/* ... or as many in a pause, 100 ms */
+#define DC_AGE_SLACK		64	/* the card throws that many away at once */
+#define DC_WIDE_LOG		(60 * HZ)	/* not more often */
 #define DC_MIX_PAUSE_EVERY_MS	3000	/* for the first DC_MIX_PAUSES_OFTEN */
 #define DC_MIX_PAUSES_OFTEN	20
 #define DC_MIX_PAUSE_RARE_MS	15000
@@ -370,7 +374,26 @@ MODULE_PARM_DESC(dc_auto,
 static uint dc_auto_card = 128;
 module_param(dc_auto_card, uint, 0444);
 MODULE_PARM_DESC(dc_auto_card,
-		 "DC probe79: most frames at the card with dc_auto, 32..256 (128)");
+		 "DC probe79: most frames at the card with dc_auto, 32..1024 (128)");
+
+static uint dc_card_wide = 640;
+module_param(dc_card_wide, uint, 0644);
+MODULE_PARM_DESC(dc_card_wide,
+		 "DC: most frames at the card while it gives them back slowly, as with a station that does not take its own; 0: no more than dc_auto_card (640)");
+
+/*
+ * Not less: a station that looks for other access points is away for 0.1 s and
+ * more at a time, and would lose frames that it can still take.
+ */
+static uint dc_card_clog = 300;
+module_param(dc_card_clog, uint, 0644);
+MODULE_PARM_DESC(dc_card_clog,
+		 "DC: a full card is slow, for dc_card_wide, when it gives back fewer than 128 frames in that many ms (300)");
+
+static uint dc_card_age = 384;
+module_param(dc_card_age, uint, 0444);
+MODULE_PARM_DESC(dc_card_age,
+		 "DC: with more frames than this the card throws the oldest away, of the longest queues first; below dc_card_wide, so that room is left for other stations; 0: leave the firmware as it is (384)");
 
 static uint dc_ret_entries = DC_ENTRIES;
 module_param(dc_ret_entries, uint, 0444);
@@ -455,6 +478,7 @@ struct wav500_dc_stats {
 	u32 pae_pauses, pae_pause_fail, pae_pause_max_us;
 	/* probe77, dc_leave */
 	u32 leaves, leave_max_us, leave_timeouts, pause_skip, card_full;
+	u32 card_wide;		/* times dc_card_widen() raised the limit */
 	int pae_unacc_last, pae_unacc_min, pae_unacc_max;	/* at pauses */
 	u32 ann_ticks, ann_writes, ann_max;	/* timer runs, TX in writes */
 	u32 ret_zero, ret_stray, ret_extra;	/* writes that are no return */
@@ -572,6 +596,19 @@ struct wav500_dc {
 	bool mix_drain;		/* "off": no more CPU frames */
 	bool mix_drained;	/* queue, window and card ran empty */
 	u32 card_limit;		/* most at the card with direct returns */
+	u32 card_norm;		/* ... while it gives them back */
+	bool card_short;	/* the last announce left frames for that */
+	bool wide;		/* dc_card_widen(): the limit is raised */
+	ktime_t slow_at;	/* the card has been full since; 0: is not */
+	u32 slow_ret;		/* st.pae_ret then */
+	ktime_t clog_ran;	/* when dc_card_widen() last ran */
+	u32 clog_ret;		/* st.pae_ret then */
+	bool age_asked;
+	bool aged;		/* the firmware took dc_card_age */
+	u32 wides_logged;
+	unsigned long wide_log_at;
+	unsigned long wide_since;	/* jiffies */
+	bool wide_told;
 	u32 card_mark_pauses;	/* pauses passed when it was last set */
 	u32 mix_qdrop;		/* queue 32 discards when "mix" was given */
 	/* probe77, dc_leave; under tx_lock */
@@ -2301,6 +2338,8 @@ static void dc_check_progress(struct wav500_dc *dc)
 	dc_log(dc);
 }
 
+static bool dc_log_holder(struct wav500_dc *dc);
+
 static void dc_work(struct work_struct *w)
 {
 	struct wav500_dc *dc = container_of(to_delayed_work(w), struct wav500_dc, work);
@@ -2326,6 +2365,24 @@ static void dc_work(struct work_struct *w)
 		dc->skip_told = true;
 		dc_plog(dc, "PAE: %u pauses skipped in a row, %u frames at the card: the buffers have not been counted since",
 			READ_ONCE(dc->skip_run), READ_ONCE(dc->card));
+	}
+
+	if (!READ_ONCE(dc->wide)) {
+		dc->wide_told = false;
+	} else if (!dc->halted) {
+		i = READ_ONCE(dc->st.card_wide);
+		if (dc->wides_logged != i &&
+		    !time_before(jiffies, dc->wide_log_at) && dc_log_holder(dc)) {
+			dc->wides_logged = i;
+			dc->wide_log_at = jiffies + DC_WIDE_LOG;
+		}
+		if (!dc->wide_told &&
+		    time_after(jiffies, READ_ONCE(dc->wide_since) +
+			       msecs_to_jiffies(DC_CARD_DEAD_MS))) {
+			dc->wide_told = true;
+			dc_plog(dc, "PAE: the card has been slow to give frames back for %u s",
+				DC_CARD_DEAD_MS / 1000);
+		}
 	}
 
 	if (dc->full_logged != READ_ONCE(dc->st.card_full)) {
@@ -3400,6 +3457,7 @@ static const char *dc_pae_announce(struct wav500_dc *dc, u32 want, bool upto,
 	 * register the port has not counted, unless "card" raised the limit.
 	 */
 	room = dc_card_limit(dc) > dc->card ? dc_card_limit(dc) - dc->card : 0;
+	dc->card_short = waiting > room;
 	if (upto)
 		want = min(min3(want, waiting, left), room);
 	else if (want > left)
@@ -3922,6 +3980,107 @@ static bool dc_note_full(struct wav500_dc *dc, ktime_t now)
 }
 
 /*
+ * One queue serves all stations of the radio, and the card is told of its
+ * frames in their order. So what the card keeps for a station that does not
+ * take its frames is taken from all others: once it is dc_auto_card frames,
+ * nobody gets any. The vendor's system has no limit here; there the firmware
+ * throws the oldest frames away when it runs out of room. So does this: when
+ * the card is full and hardly gives any back, the limit goes up beyond the
+ * number from which the firmware does that (dc_card_age); only if the firmware
+ * took that number. It goes back once the card has got rid of most, or when a
+ * pause that kept new ones from it has brought it below the usual limit: then
+ * they were sent, not thrown away. After dc_pae_announce(), under tx_lock.
+ */
+static void dc_card_widen(struct wav500_dc *dc, ktime_t now)
+{
+	s64 gap = ktime_ms_delta(now, dc->clog_ran);
+	u32 ret = dc->st.pae_ret;
+	u32 got = ret - dc->clog_ret;
+	u32 wide = min_t(u32, READ_ONCE(dc_card_wide), DC_CARD_MAX);
+
+	dc->clog_ran = now;
+	dc->clog_ret = ret;
+	if (dc->wide) {
+		if (dc->card < dc->card_norm / 2 ||
+		    (dc->card <= dc->card_norm && gap >= DC_CLOG_PAUSE_MS &&
+		     got >= DC_CLOG_FRAMES)) {
+			dc->card_limit = dc->card_norm;
+			dc->slow_at = 0;
+			WRITE_ONCE(dc->wide, false);
+		}
+		return;
+	}
+	if (!dc->aged || wide < dc_card_age + DC_AGE_SLACK ||
+	    wide <= dc->card_limit || !dc->card_short) {
+		dc->slow_at = 0;
+		return;
+	}
+	if (dc->slow_at) {
+		if (ktime_ms_delta(now, dc->slow_at) < dc_card_clog)
+			return;
+		if (ret - dc->slow_ret < DC_CLOG_FRAMES) {
+			dc->card_limit = wide;
+			dc->st.card_wide++;
+			WRITE_ONCE(dc->wide_since, jiffies);
+			WRITE_ONCE(dc->wide, true);
+			return;
+		}
+	}
+	dc->slow_at = now;
+	dc->slow_ret = ret;
+}
+
+/*
+ * Whose frames the card holds, by the firmware's own count. Process context.
+ * False: not now, the radio is being changed. Not asked for then, as with the
+ * temperature.
+ */
+static bool dc_log_holder(struct wav500_dc *dc)
+{
+	struct wav500_priv *priv = dc->priv;
+	u32 n, all = 0, most = 0;
+	u8 mac[ETH_ALEN] = { };
+	unsigned long flags;
+	int i, k, sid = -1, len = WAV500_MAX_SID * 8 * sizeof(__le16), got;
+	__le16 *q;	/* the statistics start with it: [station][TID] */
+
+	q = kmalloc(len, GFP_KERNEL);
+	if (!q)
+		return true;
+	if (!mutex_trylock(&priv->wiphy->mtx)) {
+		kfree(q);
+		return false;
+	}
+	got = wav500_cfg_radio_settled(priv) ?
+	      wav500_umi_get_stats(priv, false, q, len) : -EAGAIN;
+	mutex_unlock(&priv->wiphy->mtx);
+	if (got == len) {
+		for (i = 0; i < WAV500_MAX_SID; i++) {
+			for (n = 0, k = 0; k < 8; k++)
+				n += le16_to_cpu(q[i * 8 + k]);
+			all += n;
+			if (n > most) {
+				most = n;
+				sid = i;
+			}
+		}
+	}
+	kfree(q);
+	if (got == -EAGAIN)
+		return false;
+	if (sid < 0)
+		return true;
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++)
+		if (priv->stas[i].used && priv->stas[i].sid == sid)
+			ether_addr_copy(mac, priv->stas[i].mac);
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+	dc_plog(dc, "PAE: the card gives frames back slowly (seen %u times): it holds %u, %u of them for %pM",
+		READ_ONCE(dc->st.card_wide), all, most, mac);
+	return true;
+}
+
+/*
  * Stage 3. Direct returns show only as the port's count, and one too many hides
  * while the card holds frames. So now and then nothing is announced until the
  * card holds none, and for a moment more: the count then has to be exactly what
@@ -4088,6 +4247,8 @@ static void dc_pae_step(struct wav500_dc *dc)
 			dc->pae_run_wrote = dc->pae_ann_at;
 		if (why)
 			dc_pae_run_over(dc, why);
+		else
+			dc_card_widen(dc, now);
 		return;
 	}
 	late = ktime_ms_delta(now, dc->pae_run_at) > DC_PAE_RUN_S * 1000;
@@ -4243,6 +4404,9 @@ static int dc_mix_on(struct wav500_dc *dc)
 		dc->card_limit = dc->by_auto ?
 			clamp_t(u32, dc_auto_card, DC_PORT_DESCS, DC_CARD_MAX) :
 			DC_PORT_DESCS;
+		dc->card_norm = dc->card_limit;
+		dc->wide = false;
+		dc->slow_at = 0;
 		dc->card_mark_pauses = dc->st.pae_pauses;
 		dc->st.pae_card_max = 0;
 		dc->pae_run_left = 0;
@@ -4289,7 +4453,7 @@ static int dc_mix_card(struct wav500_dc *dc, u32 n)
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	if (!dc->mix || !dc->pae_run_on)
 		why = "mixed mode is not running";
-	else if (n <= dc->card_limit)
+	else if (n <= dc->card_norm)
 		;
 	else if (s->pae_pause_fail || s->ret_stray || s->ret_extra)
 		why = "a pause or a return did not check out";
@@ -4300,6 +4464,9 @@ static int dc_mix_card(struct wav500_dc *dc, u32 n)
 		why = "the last pause found buffers unaccounted";
 	if (!why) {
 		dc->card_limit = n;
+		dc->card_norm = n;
+		dc->wide = false;
+		dc->slow_at = 0;
 		dc->card_mark_pauses = s->pae_pauses;
 		s->pae_card_max = dc->card;
 	}
@@ -5124,6 +5291,21 @@ static void dc_auto_work(struct work_struct *w)
 				break;
 			goto failed;
 		}
+		if (dc_card_age && !dc->age_asked) {
+			int err = wav500_umi_set_held_max(dc->priv, dc_card_age,
+							  DC_AGE_SLACK);
+
+			/* then the pool is looked at once more */
+			if (err == -EAGAIN && ++dc->auto_tries < DC_AUTO_WAIT_MAX)
+				break;
+			dc->age_asked = true;
+			dc->auto_tries = 0;
+			dc->aged = !err;
+			if (err)
+				dc_plog(dc, "auto: the firmware keeps its own limit of frames: %d",
+					err);
+			break;
+		}
 		mutex_lock(&dc_auto_mutex);
 		why = dc_auto_enter(dc);
 		mutex_unlock(&dc_auto_mutex);
@@ -5179,13 +5361,15 @@ static ssize_t dc_auto_show(struct device *dev, struct device_attribute *attr,
 
 	/* one word a value: a script splits this at spaces; why is last */
 	return sysfs_emit(buf,
-			  "auto state=%s flow=%d route=%d sta_at_up=%u up_after_ms=%u cpu_only=%d learned=%d card_limit=%u card_full=%u skipped=%u why=%s\n",
+			  "auto state=%s flow=%d route=%d sta_at_up=%u up_after_ms=%u cpu_only=%d learned=%d card_limit=%u card_full=%u skipped=%u aged=%d wide=%d wides=%u why=%s\n",
 			  dc_auto_name[state], dc->auto_flow, dc->auto_route,
 			  dc->auto_sta_at_up,
 			  dc->auto_up_at ?
 				jiffies_to_msecs(dc->auto_up_at - dc->auto_since) : 0,
 			  dc->cpu_only, READ_ONCE(dc->learned), dc->card_limit,
-			  dc->st.card_full, READ_ONCE(dc->skip_run), why ?: "-");
+			  dc->st.card_full, READ_ONCE(dc->skip_run), dc->aged,
+			  READ_ONCE(dc->wide), READ_ONCE(dc->st.card_wide),
+			  why ?: "-");
 }
 static DEVICE_ATTR_RO(dc_auto);
 
@@ -5650,6 +5834,8 @@ int wav500_dc_create(struct wav500_priv *priv, int slot)
 	spin_lock_init(&dc->ep_lock);
 	dc->paehw.port = dc->hw->ep;
 	dc->card_limit = DC_PORT_DESCS;
+	dc->card_norm = DC_PORT_DESCS;
+	dc->wide_log_at = jiffies;
 	hrtimer_setup(&dc->timer, dc_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 	hrtimer_setup(&dc->pae_timer, dc_pae_tick, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);

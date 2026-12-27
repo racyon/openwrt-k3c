@@ -90,6 +90,7 @@ int wav500_chi_parse(struct wav500_priv *priv)
 
 	memset(chi, 0, sizeof(*chi));
 	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+	priv->dbg_slot_busy = 0;
 
 	chi->ind_ring_off = priv->chi_base[WAV500_CHI_IND_RING_OFF_IDX];
 	chi->ind_ring_cnt = priv->chi_base[WAV500_CHI_IND_RING_CNT_IDX] & 0xffff;
@@ -100,13 +101,19 @@ int wav500_chi_parse(struct wav500_priv *priv)
 	chi->man_ind_bdr_cnt = priv->chi_base[WAV500_CHI_MAN_IND_CNT_IDX] & 0xff;
 	chi->man_req_bdr_off = priv->chi_base[WAV500_CHI_MAN_REQ_OFF_IDX];
 	chi->man_req_bdr_cnt = priv->chi_base[WAV500_CHI_MAN_REQ_CNT_IDX] & 0xffff;
+	chi->dbg_req_bdr_off = priv->chi_base[WAV500_CHI_DBG_REQ_OFF_IDX];
+	chi->dbg_req_bdr_cnt = priv->chi_base[WAV500_CHI_DBG_REQ_CNT_IDX] & 0xffff;
+	if ((chi->dbg_req_bdr_off & 3) || chi->dbg_req_bdr_off < 0x1000 ||
+	    (u64)chi->dbg_req_bdr_off + WAV500_DBG_REQ_SLOT_SIZE > priv->bar0_len)
+		chi->dbg_req_bdr_cnt = 0;
 
 	dev_info(dev,
-		 "CHI rings: ind=0x%06x/%u req=0x%06x/%u man_ind=0x%06x/%u man_req=0x%06x/%u\n",
+		 "CHI rings: ind=0x%06x/%u req=0x%06x/%u man_ind=0x%06x/%u man_req=0x%06x/%u dbg_req=0x%06x/%u\n",
 		 chi->ind_ring_off, chi->ind_ring_cnt,
 		 chi->req_ring_off, chi->req_ring_cnt,
 		 chi->man_ind_bdr_off, chi->man_ind_bdr_cnt,
-		 chi->man_req_bdr_off, chi->man_req_bdr_cnt);
+		 chi->man_req_bdr_off, chi->man_req_bdr_cnt,
+		 chi->dbg_req_bdr_off, chi->dbg_req_bdr_cnt);
 
 	if (!chi->ind_ring_cnt || !chi->req_ring_cnt ||
 	    !chi->man_req_bdr_cnt || !chi->man_ind_bdr_cnt ||
@@ -238,20 +245,28 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 		if (chi->ind_ring_idx >= chi->ind_ring_cnt)
 			chi->ind_ring_idx = 0;
 
-		if (type == WAV500_RING_TYPE_MAN_REQ) {
-			if (idx >= chi->man_req_bdr_cnt) {
-				dev_warn_ratelimited(dev, "MAN_REQ idx %u >= %u\n",
-						     idx, chi->man_req_bdr_cnt);
+		if (type == WAV500_RING_TYPE_MAN_REQ ||
+		    type == WAV500_RING_TYPE_DBG_REQ) {
+			bool dbg = type == WAV500_RING_TYPE_DBG_REQ;
+			u16 cnt = dbg ? min_t(u16, chi->dbg_req_bdr_cnt, 1) :
+				  chi->man_req_bdr_cnt;
+
+			if (idx >= cnt) {
+				dev_warn_ratelimited(dev, "%s_REQ idx %u >= %u\n",
+						     dbg ? "DBG" : "MAN", idx, cnt);
 				continue;
 			}
-			u32 bdr_off = chi->man_req_bdr_off +
+			u32 bdr_off = dbg ? chi->dbg_req_bdr_off :
+				      chi->man_req_bdr_off +
 				      idx * WAV500_MAN_REQ_SLOT_SIZE;
 			u32 hdr1 = wav500_r32(priv, bdr_off + 4);
 			u16 msg_id = (hdr1 >> 16) & 0xffff;
 
 			priv->man_cfm_count++;
 			/* also a late answer: the slot can be used again */
-			if (idx < WAV500_MAN_REQ_MAX_SLOTS)
+			if (dbg)
+				priv->dbg_slot_busy = 0;
+			else if (idx < WAV500_MAN_REQ_MAX_SLOTS)
 				__clear_bit(idx, priv->man_slot_busy);
 			if (priv->man_pending && idx == priv->man_pending_idx &&
 			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
@@ -409,6 +424,8 @@ static bool wav500_msg_changes_radio(u16 msg_id)
 	case WAV500_UMI_MAN_GET_STATS_DATA:
 	case WAV500_UMI_MAN_GET_PHY_STATUS:
 	case WAV500_UMI_MAN_POLL_CLIENT_REQ:
+	case WAV500_UMI_MAN_PD_THRESH_REQ:
+	case WAV500_UMI_DBG_CLI_REQ:
 		return false;
 	}
 	return true;
@@ -423,10 +440,14 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	u32 slot_off, ring_word;
 	u16 slot_idx, nslots, k;
 	unsigned long deadline, flags;
+	u8 type = (msg_id >> 8) & 0xf;
+	bool dbg = type == WAV500_RING_TYPE_DBG_REQ;
 	int ret = 0;
 
 	if (!READ_ONCE(priv->fw_ready) || !chi->man_req_bdr_cnt)
 		return -ENODEV;
+	if (dbg && !chi->dbg_req_bdr_cnt)
+		return -EOPNOTSUPP;
 	if (req_len > WAV500_MAN_REQ_PAYLOAD_MAX ||
 	    rsp_len > WAV500_MAN_REQ_PAYLOAD_MAX)
 		return -EINVAL;
@@ -457,14 +478,21 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	 * next one over it corrupts both, and its late answer would be taken
 	 * for the answer to the new one.
 	 */
-	nslots = min_t(u16, chi->man_req_bdr_cnt, WAV500_MAN_REQ_MAX_SLOTS);
+	nslots = dbg ? 1 : min_t(u16, chi->man_req_bdr_cnt,
+				 WAV500_MAN_REQ_MAX_SLOTS);
 	spin_lock_irqsave(&priv->ind_lock, flags);
-	for (k = 0; k < nslots; k++) {
-		slot_idx = (priv->man_next_slot + k) % nslots;
-		if (!test_bit(slot_idx, priv->man_slot_busy))
-			break;
+	if (dbg) {
+		slot_idx = 0;
+		k = priv->dbg_slot_busy ? nslots : 0;
+		priv->dbg_slot_busy = 1;
+	} else {
+		for (k = 0; k < nslots; k++) {
+			slot_idx = (priv->man_next_slot + k) % nslots;
+			if (!test_bit(slot_idx, priv->man_slot_busy))
+				break;
+		}
 	}
-	if (k < nslots) {
+	if (!dbg && k < nslots) {
 		__set_bit(slot_idx, priv->man_slot_busy);
 		priv->man_next_slot = (slot_idx + 1) % nslots;
 	}
@@ -480,7 +508,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	if (wav500_msg_changes_radio(msg_id))
 		priv->chg_jiffies = jiffies;
 
-	slot_off = chi->man_req_bdr_off + slot_idx * WAV500_MAN_REQ_SLOT_SIZE;
+	slot_off = dbg ? chi->dbg_req_bdr_off :
+		   chi->man_req_bdr_off + slot_idx * WAV500_MAN_REQ_SLOT_SIZE;
 
 	/* Write 16-byte BDR header (msg_id in word 1 bits [31:16]) */
 	wav500_w32(priv, slot_off + 0x00, 0);
@@ -503,7 +532,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	priv->man_pending = true;
 	spin_unlock_irqrestore(&priv->ind_lock, flags);
 
-	ring_word = WAV500_RING_TYPE_MAN_REQ |
+	ring_word = (dbg ? WAV500_RING_TYPE_DBG_REQ : WAV500_RING_TYPE_MAN_REQ) |
 		    ((u32)(slot_idx & 0x3ff) << 5) |
 		    ((u32)(vap_idx & 0xf) << 15);
 	wav500_ipc_ring_push(priv, ring_word);
@@ -2493,6 +2522,60 @@ int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	dev_dbg(&priv->pdev->dev, "POLL_CLIENT sid=%u: %d, %4ph\n", sid, ret, rsp);
 	if (alive_out)
 		*alive_out = rsp[1];
+	return ret;
+}
+
+static int wav500_umi_pd_thresh(struct wav500_priv *priv, u8 mode)
+{
+	u8 req[4] = { };
+	u8 rsp[4] = { };
+
+	put_unaligned_le16(300, &req[0]);	/* for the dynamic mode: as set */
+	req[2] = mode;
+	return wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_PD_THRESH_REQ, 0,
+				       req, sizeof(req), rsp, sizeof(rsp), 1000);
+}
+
+/*
+ * The firmware throws frames away when few of its 4096 descriptors are free:
+ * the oldest of the longest queues, until there is room again. By default that
+ * begins with 512 free, that is 3584 frames held, and only while one station's
+ * queue is 300 longer than another's. This makes it begin with more than @held
+ * frames, whoever they are for, and end at @held - @slack. The firmware takes
+ * the number when the mode goes from off to forced. -EAGAIN: the radio is being
+ * changed, ask again later; like the temperature, this does not go in between.
+ */
+int wav500_umi_set_held_max(struct wav500_priv *priv, u16 held, u16 slack)
+{
+	u32 total = wav500_r32(priv, WAV500_HIA_FREE_PD_INIT) & WAV500_HIA_PD_MASK;
+	u8 req[24] = { };
+	u8 rsp[24] = { };
+	int ret;
+
+	if (!held || slack >= held || held >= total)
+		return -ERANGE;
+	if (!mutex_trylock(&priv->wiphy->mtx))
+		return -EAGAIN;
+	ret = -EAGAIN;
+	if (!wav500_cfg_radio_settled(priv))
+		goto unlock;
+	ret = wav500_umi_pd_thresh(priv, WAV500_PD_THRESH_OFF);
+	if (ret)
+		goto back;
+	put_unaligned_le32(WAV500_CLI_SET_AGER, &req[0]);
+	put_unaligned_le32(3, &req[4]);
+	put_unaligned_le32(total - held, &req[8]);
+	put_unaligned_le32(slack, &req[12]);
+	put_unaligned_le32(50, &req[16]);	/* the dynamic mode's: as it was */
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_DBG_CLI_REQ, 0, req,
+				      sizeof(req), rsp, sizeof(rsp), 1000);
+	if (!ret)
+		ret = wav500_umi_pd_thresh(priv, WAV500_PD_THRESH_FORCED);
+back:
+	if (ret)
+		wav500_umi_pd_thresh(priv, WAV500_PD_THRESH_DYNAMIC);
+unlock:
+	mutex_unlock(&priv->wiphy->mtx);
 	return ret;
 }
 

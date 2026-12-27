@@ -76,6 +76,8 @@
 #define WAV500_CHI_MAN_IND_CNT_IDX	9	/* SHRAM+0x24: MAN_IND BDR count */
 #define WAV500_CHI_MAN_REQ_OFF_IDX	10	/* SHRAM+0x28: MAN_REQ BDR offset */
 #define WAV500_CHI_MAN_REQ_CNT_IDX	11	/* SHRAM+0x2c: MAN_REQ BDR count */
+#define WAV500_CHI_DBG_REQ_OFF_IDX	14	/* SHRAM+0x38: DBG_REQ BDR offset */
+#define WAV500_CHI_DBG_REQ_CNT_IDX	15	/* SHRAM+0x3c: DBG_REQ BDR count */
 
 /* CHI TLV extension IDs */
 #define WAV500_CHI_EXT_CAL		1
@@ -91,6 +93,7 @@
 #define WAV500_MAN_REQ_HDR_SIZE		0x10
 #define WAV500_MAN_REQ_PAYLOAD_MAX	0x1e8
 #define WAV500_MAN_REQ_MAX_SLOTS	32	/* the firmware offers 2 */
+#define WAV500_DBG_REQ_SLOT_SIZE	0x210	/* 16B hdr + 512B payload */
 #define WAV500_MAN_IND_SLOT_SIZE	0x12c	/* 300 bytes */
 
 #define WAV500_RING_TYPE_MASK		0x1f
@@ -131,6 +134,23 @@
 #define WAV500_UMI_MAN_GET_STATS_TBL	0x042e
 #define WAV500_UMI_MAN_STA_ADD_REQ	0x043b
 #define WAV500_UMI_MAN_POLL_CLIENT_REQ	0x0451
+/* {le16 minPdDiff, u8 mode, u8 minPdAmount}. The number and the length are those
+ * of the stock driver: the public source of 8.4.1 is for a later firmware and
+ * says 0x0482. This one knows 0x0400..0x047e and stops for good at any other.
+ */
+#define WAV500_UMI_MAN_PD_THRESH_REQ	0x047c
+#define WAV500_PD_THRESH_OFF		0
+#define WAV500_PD_THRESH_DYNAMIC	1	/* the firmware's default */
+#define WAV500_PD_THRESH_FORCED		2
+/* {le32 action, args, data1, data2, data3, u8 status, u8 reserved[3]}; it goes
+ * through the ring of its type: the firmware answers by the type in the id
+ */
+#define WAV500_UMI_DBG_CLI_REQ		0x0636
+#define WAV500_CLI_SET_AGER		0x3d	/* free frames, slack, 10 ms */
+
+/* the host interface's packet descriptors: how many there are */
+#define WAV500_HIA_FREE_PD_INIT		0x002b708c
+#define WAV500_HIA_PD_MASK		0x1fff
 #define WAV500_UMI_MAN_STA_REMOVE_REQ	0x043c
 #define WAV500_UMI_MAN_SET_BEACON_REQ	0x043d
 #define WAV500_UMI_MAN_REQUEST_SID_REQ	0x0442

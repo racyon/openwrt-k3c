@@ -205,6 +205,9 @@ struct wav500_chi {
 	u32 man_req_bdr_off;
 	u16 man_req_bdr_cnt;
 
+	u32 dbg_req_bdr_off;	/* count 0: the firmware offers none */
+	u16 dbg_req_bdr_cnt;
+
 	/* Parsed CHI TLV extensions */
 	u32 cal_off;
 	u32 cal_size;
@@ -403,6 +406,7 @@ struct wav500_priv {
 	u16 man_next_slot;
 	/* requests the firmware has not answered, under ind_lock */
 	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+	unsigned long dbg_slot_busy;	/* bit 0: the only one used */
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;
@@ -496,6 +500,7 @@ int wav500_umi_remove_sid(struct wav500_priv *priv, u8 vap_id, u16 sid);
 int wav500_umi_stop_sid(struct wav500_priv *priv, u8 vap_id, u16 sid);
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params);
+int wav500_umi_set_held_max(struct wav500_priv *priv, u16 held, u16 slack);
 int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 			   u8 *alive_out);
 int wav500_umi_remove_sta(struct wav500_priv *priv, u8 vap_id, u16 sid);
