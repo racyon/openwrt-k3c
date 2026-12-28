@@ -3,12 +3,21 @@
 Driver: src/, from https://github.com/ajb3296/openwrt-bluecave (GPL-2.0-only,
 commit a3cc5103b232aa85f404ba87b5ee19931f20d172), adapted to the K3C.
 
-firmware/ is not tracked. Copy these from the K3C stock rootfs,
-opt/lantiq/wave/images/ (FW_5.4.0): PSD.bin, ProgModel_gen5b_A.bin,
-ProgModel_gen5b_BG_wrx5xx.bin, ap_{upper,lower}_gen5b_wrx_{500,514}.bin,
-host_interface_gen5b.bin, rx_handler_gen5b.bin, tx_sender_gen5b.bin, and
-host_interface_gen5b_dc_mode0.bin (the DirectConnect firmware interface; the
-tested file has md5 1b0c32d75097f737798183a131e5fa04).
+The firmware of the cards (11 files, FW_5.4.0, listed in files/firmware.sha256) is
+Intel's and must not be passed on, so firmware/ is not tracked. There are two ways:
+
+- firmware/ holds all 11 files when the image is built: they go into the image.
+  Copy them from the K3C stock rootfs, opt/lantiq/wave/images/. A missing file or
+  another version stops the build. Do not publish such an image.
+- firmware/ is empty or not there: the image has none, and the router copies them
+  from its own vendor firmware in bank B when it starts and has none. If it cannot,
+  Wi-Fi stays off, the cabled ports work, and Status > K3C says why. Then copy the
+  files to /lib/firmware/wav500 and restart. Another vendor version than
+  33.1.33.197 may have other files; they are refused, as nobody has tested them.
+
+The firmware of the wired ports follows the same rule: k3c/build.sh puts the package
+xrx500-phy11g-firmware in if firmware/ holds the files, else the switch driver takes the
+copy in the flash partition "gphyfirmware" (kernel patch 984).
 
 Two builds are made of src/, both named wav500: the normal one (/lib/modules) and,
 with WAV500_DC=1, DirectConnect (/usr/lib/k3c-wifi/dc). /etc/init.d/k3c-wifi

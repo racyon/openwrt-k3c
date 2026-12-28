@@ -107,6 +107,14 @@ var endText = {
 	'it ended without a reboot': '정상 재부팅 없이 끝남 (멈춤 뒤 watchdog 등)'
 };
 
+var fwWhy = {
+	'there is no bank B': '순정 펌웨어가 있던 B뱅크가 없음',
+	'bank B holds no vendor firmware that can be read': 'B뱅크에서 순정 펌웨어를 읽을 수 없음',
+	'bank B holds no Wi-Fi firmware': 'B뱅크의 펌웨어에 Wi-Fi 파일이 없음',
+	'the vendor firmware in bank B is another version': 'B뱅크의 순정 펌웨어가 시험해 본 버전이 아님',
+	'it could not be copied from bank B (is the flash full?)': 'B뱅크에서 복사하지 못함 (저장 공간 부족일 수 있음)'
+};
+
 var dcState = { off: '꺼짐', wait: '올리는 중', up: '동작 중', failed: '실패', lost: '멈춤' };
 
 /* one radio's "auto state=up flow=1 route=1 ... why=..." */
@@ -201,6 +209,14 @@ function renderStatus(st) {
 				[ st.offload.hw ? '하드웨어 플로 오프로드' : null, st.dc.loaded ? 'DirectConnect' : null ]
 					.filter(Boolean).join('와 ') +
 				'가 켜져 있어 속도 제한이 듣지 않습니다. 둘 다 끄고 DirectConnect는 재부팅해야 합니다.')
+		]));
+	if (st.fw_why)
+		out.push(E('div', { 'class': 'alert-message warning' }, [
+			E('p', {}, 'Wi-Fi 칩에 올릴 펌웨어를 찾지 못해 Wi-Fi를 켜지 않았습니다: ' +
+				(fwWhy[st.fw_why] || st.fw_why) + '. 유선은 그대로 쓸 수 있습니다.'),
+			E('p', {}, '순정 펌웨어(33.1.33.197)의 /opt/lantiq/wave/images에서 ' +
+				'/usr/lib/k3c-wifi/firmware.sha256에 적힌 파일 11개를 꺼내 ' +
+				'/lib/firmware/wav500에 넣고 재부팅하세요.')
 		]));
 	if (st.guard)
 		out.push(E('div', { 'class': 'alert-message warning' }, [

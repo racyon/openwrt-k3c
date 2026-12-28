@@ -28,6 +28,99 @@ rom() {
 	fi
 }
 
+# The firmware that runs on the cards is Intel's and may not be passed on. An
+# image has it only if it was there when the image was built; the router's own
+# copy is in the vendor firmware in bank B and is taken from there, once.
+# FWLIST: the files and the versions the driver was tested with.
+FWLIST=$LIBDIR/firmware.sha256
+FWSTOCK=opt/lantiq/wave/images
+# files that are not from the image stay over a firmware upgrade
+FWKEEP=/lib/upgrade/keep.d/wav500-firmware
+# why there is no Wi-Fi, for the status page
+FWWHY=$RUN/fw-why
+
+fw_no() {
+	echo "$*" > $FWWHY
+	log "Wi-Fi stays off, no firmware for the cards: $*"
+	return 1
+}
+
+# all files of the list are in that directory, unharmed
+fw_good() ( cd "$1" 2>/dev/null && busybox sha256sum -c -s "$2" 2>/dev/null )
+
+# <list>: bank B is only read. In a subshell: nand.sh brings many names
+fw_from_stock() (
+	. /lib/upgrade/nand.sh
+
+	list=$1
+	ubi=$(nand_find_ubi ubi)
+	vol=$([ -z "$ubi" ] || nand_find_volume "$ubi" rootfsB)
+	[ -n "$vol" ] || { fw_no "there is no bank B"; exit 1; }
+	dev=/dev/ubiblock${vol#ubi}
+	dir=$(mktemp -d /tmp/wav500-fw.XXXXXX) || { fw_no "no room in /tmp"; exit 1; }
+	made=
+	[ -e "$dev" ] || { ubiblock --create "/dev/$vol" >/dev/null 2>&1 && made=1; }
+	i=0
+	while [ ! -e "$dev" ] && [ $i -lt 5 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+
+	rc=1
+	if ! mount -t squashfs -o ro "$dev" "$dir" 2>/dev/null; then
+		fw_no "bank B holds no vendor firmware that can be read"
+	else
+		if [ ! -d "$dir/$FWSTOCK" ]; then
+			fw_no "bank B holds no Wi-Fi firmware"
+		elif ! fw_good "$dir/$FWSTOCK" "$list"; then
+			fw_no "the vendor firmware in bank B is another version"
+		else
+			mkdir -p $FWDIR
+			while read -r sum name; do
+				cp "$dir/$FWSTOCK/$name" $FWDIR/ && chmod 644 "$FWDIR/$name" || break
+			done < "$list"
+			sync
+			if fw_good $FWDIR "$list"; then
+				rc=0
+			else
+				# half of it is of no use, give the room back
+				while read -r sum name; do
+					rm -f "$FWDIR/$name"
+				done < "$list"
+				fw_no "it could not be copied from bank B (is the flash full?)"
+			fi
+		fi
+		umount "$dir"
+	fi
+	[ -z "$made" ] || ubiblock --remove "/dev/$vol" >/dev/null 2>&1
+	rmdir "$dir" 2>/dev/null
+	exit $rc
+)
+
+# <list>: not the whole folder, the calibration in it belongs to this unit only
+fw_keep() {
+	[ -e $FWKEEP ] || {
+		echo $FWKEEP
+		while read -r sum name; do
+			echo "$FWDIR/$name"
+		done < "$1"
+	} > $FWKEEP
+}
+
+# what the router has comes first, bank B is for when it has none
+find_firmware() {
+	local list
+
+	# the build puts in all of it or nothing
+	[ ! -e $ROM$FWDIR/PSD.bin ] || { rm -f $FWKEEP; return 0; }
+	list=$(rom $FWLIST)
+	[ -s "$list" ] || { fw_no "its list is missing"; return 1; }
+	fw_good $FWDIR "$list" && { fw_keep "$list"; return 0; }
+	fw_from_stock "$list" || return 1
+	fw_keep "$list"
+	log "took the firmware of the cards from bank B"
+}
+
 # Per-unit calibration is in the "calibration" partition: a tar.gz holding
 # wlanconfig.gz, which holds cal_wlan0.bin (5GHz) and cal_wlan1.bin (2.4GHz).
 extract_cal() {
@@ -211,7 +304,7 @@ start_service() {
 	. /lib/functions/system.sh
 
 	mkdir -p -m 700 $RUN
-	rm -f $RUN/ready $DCWHY
+	rm -f $RUN/ready $DCWHY $FWWHY
 	# first: it has to run also when Wi-Fi is left off
 	dc_timer
 
@@ -225,7 +318,7 @@ start_service() {
 	sync
 
 	# a failure that is no crash does not count against the start guard
-	extract_cal && load_modules || {
+	find_firmware && extract_cal && load_modules || {
 		echo 0 > $TRIES
 		sync
 		return 1

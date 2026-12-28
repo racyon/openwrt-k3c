@@ -81,6 +81,9 @@ done
 json_close_array
 json_close_object
 
+# no firmware for the cards, neither in the image nor in bank B
+json_add_string fw_why "$(first $RUN/fw-why)"
+
 # Wi-Fi left off by the start guard
 tries=$(first $ETC/wav500.tries)
 json_add_boolean guard "$([ ${tries:-0} -ge 2 ] && [ ! -e $RUN/ready ] && echo 1 || echo 0)"
