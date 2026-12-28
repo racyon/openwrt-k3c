@@ -43,7 +43,9 @@ define KernelPackage/dsa-lantiq-gswip-xrx500
 	$(LINUX_DIR)/drivers/net/dsa/lantiq/lantiq_gswip_common.ko \
 	$(LINUX_DIR)/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.ko \
 	$(LINUX_DIR)/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.ko
-  DEPENDS:=@TARGET_intel_mips +xrx500-phy11g-firmware
+  # xrx500-phy11g-firmware is not a dependency: a board whose flash has the
+  # firmware in a partition "gphyfirmware" can do without the package.
+  DEPENDS:=@TARGET_intel_mips
   #
   # The trailing 1 is the boot flag: /etc/modules-boot.d rather than
   # /etc/modules.d, so preinit loads it. The integrated PHYs stay in ROM
@@ -62,8 +64,9 @@ define KernelPackage/dsa-lantiq-gswip-xrx500/description
   Distributed Switch Architecture driver for the two GSWIP 3.0 switch
   macros of the Intel xRX500 SoC family, the four-port LAN macro every
   board has and the WAN macro of the GRX550 die. It brings up the
-  integrated Gigabit PHYs from firmware in the root filesystem, so
-  without this package no front-panel port comes up.
+  integrated Gigabit PHYs from firmware in the root filesystem or in the
+  flash partition of the vendor, so without this package no front-panel
+  port comes up.
 endef
 
 $(eval $(call KernelPackage,dsa-lantiq-gswip-xrx500))

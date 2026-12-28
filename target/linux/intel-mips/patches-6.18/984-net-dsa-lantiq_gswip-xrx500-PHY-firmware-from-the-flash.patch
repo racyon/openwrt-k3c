@@ -1,0 +1,312 @@
+From: racy <racyon@gmail.com>
+Date: Mon, 28 Dec 2026 15:00:00 +0900
+Subject: [PATCH] net: dsa: lantiq_gswip: xrx500: PHY firmware from the flash
+
+The firmware of the integrated PHYs may not be passed on with a public image.
+The Phicomm K3C has its own copy in the flash partition "gphyfirmware", where
+the vendor's boot loader takes it from. Use that one when the root filesystem
+has no file. Boards without such a partition behave as before.
+
+It cannot be done by a script: the driver is loaded before the overlay is
+mounted.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -21,13 +21,16 @@
+ #include "lantiq_pce_xrx500.h"
+ 
+ #include <linux/clk.h>
++#include <linux/crc32.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/gfp.h>
++#include <linux/lzma/LzmaDec.h>
+ #include <linux/mii.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
++#include <linux/mtd/mtd.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
+@@ -35,6 +38,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/sizes.h>
++#include <linux/unaligned.h>
+ 
+ #include <net/dsa.h>
+ 
+@@ -512,6 +517,169 @@ static void gswip_xrx500_gphy_release(st
+ 	gswip_xrx500_gphy_free(chip);
+ }
+ 
++/* The firmware is the chip maker's and may not be passed on with every image,
++ * but boards with the vendor's flash layout have their own copy in a partition:
++ * a U-Boot image of the multi-file type with one LZMA file in it, and in that a
++ * second U-Boot image, not compressed, with the 64 kB for the PHY cores.
++ */
++#define GSWIP_XRX500_GPHY_FW_PART		"gphyfirmware"
++#define GSWIP_XRX500_GPHY_FW_SIZE		SZ_64K
++#define GSWIP_XRX500_UIMAGE_MAGIC		0x27051956
++#define GSWIP_XRX500_LZMA_HEADER		(LZMA_PROPS_SIZE + 8)
++
++struct gswip_xrx500_uimage {
++	__be32 magic;
++	__be32 hcrc;
++	__be32 time;
++	__be32 size;
++	__be32 load;
++	__be32 entry;
++	__be32 dcrc;
++	u8 os;
++	u8 arch;
++	u8 type;
++	u8 comp;
++	char name[32];
++};
++
++static bool gswip_xrx500_uimage_head_ok(const struct gswip_xrx500_uimage *head,
++					size_t room)
++{
++	struct gswip_xrx500_uimage h = *head;
++
++	h.hcrc = 0;
++	return h.magic == cpu_to_be32(GSWIP_XRX500_UIMAGE_MAGIC) &&
++	       ~crc32(~0, &h, sizeof(h)) == be32_to_cpu(head->hcrc) &&
++	       room >= sizeof(h) && be32_to_cpu(h.size) <= room - sizeof(h);
++}
++
++static bool gswip_xrx500_uimage_data_ok(const struct gswip_xrx500_uimage *head)
++{
++	return ~crc32(~0, head + 1, be32_to_cpu(head->size)) ==
++	       be32_to_cpu(head->dcrc);
++}
++
++static void *gswip_xrx500_lzma_alloc(void *p, size_t size)
++{
++	return kvmalloc(size, GFP_KERNEL);
++}
++
++static void gswip_xrx500_lzma_free(void *p, void *addr)
++{
++	kvfree(addr);
++}
++
++/* What the vendor's partition holds, unpacked. The caller frees it. */
++static void *gswip_xrx500_gphy_unpack(const struct gswip_xrx500_uimage *head)
++{
++	ISzAlloc alloc = {
++		.Alloc = gswip_xrx500_lzma_alloc,
++		.Free = gswip_xrx500_lzma_free,
++	};
++	const __be32 *files = (const __be32 *)(head + 1);
++	const u8 *lzma = (const u8 *)(files + 2);
++	struct gswip_xrx500_uimage *inner;
++	size_t size = be32_to_cpu(head->size);
++	ELzmaStatus status;
++	SizeT in, out;
++	u64 want;
++
++	/* the list of the file sizes ends with a zero */
++	if (size < 2 * sizeof(*files) + GSWIP_XRX500_LZMA_HEADER || files[1])
++		return ERR_PTR(-EINVAL);
++	in = be32_to_cpu(files[0]);
++	if (in < GSWIP_XRX500_LZMA_HEADER || in > size - 2 * sizeof(*files))
++		return ERR_PTR(-EINVAL);
++	want = get_unaligned_le64(lzma + LZMA_PROPS_SIZE);
++	if (want < sizeof(*inner) + GSWIP_XRX500_GPHY_FW_SIZE || want > SZ_256K)
++		return ERR_PTR(-EINVAL);
++
++	inner = kvmalloc(want, GFP_KERNEL);
++	if (!inner)
++		return ERR_PTR(-ENOMEM);
++
++	in -= GSWIP_XRX500_LZMA_HEADER;
++	out = want;
++	if (LzmaDecode((Byte *)inner, &out, lzma + GSWIP_XRX500_LZMA_HEADER, &in,
++		       lzma, LZMA_PROPS_SIZE, LZMA_FINISH_ANY, &status,
++		       &alloc) != SZ_OK || out != want ||
++	    !gswip_xrx500_uimage_head_ok(inner, want) ||
++	    be32_to_cpu(inner->size) != GSWIP_XRX500_GPHY_FW_SIZE ||
++	    strncmp(inner->name, "GRX500 ", 7) ||
++	    !gswip_xrx500_uimage_data_ok(inner)) {
++		kvfree(inner);
++		return ERR_PTR(-EBADMSG);
++	}
++
++	return inner;
++}
++
++static int gswip_xrx500_mtd_read(struct mtd_info *mtd, loff_t from, size_t len,
++				 void *buf)
++{
++	size_t got;
++	int err;
++
++	err = mtd_read(mtd, from, len, &got, buf);
++	if (err && !mtd_is_bitflip(err))
++		return err;
++
++	return got == len ? 0 : -EIO;
++}
++
++/* The board's own copy of the PHY firmware. The caller frees it; the firmware
++ * is what follows the header.
++ */
++static struct gswip_xrx500_uimage *
++gswip_xrx500_gphy_from_flash(struct device *dev)
++{
++	struct gswip_xrx500_uimage head, *flash, *inner;
++	struct mtd_info *mtd;
++	loff_t from = 0;
++	size_t len;
++	int err;
++
++	mtd = get_mtd_device_nm(GSWIP_XRX500_GPHY_FW_PART);
++	if (IS_ERR(mtd))
++		return ERR_CAST(mtd);
++
++	/* it is smaller than a block, so look in the first good one */
++	inner = ERR_PTR(-EBADMSG);
++	while (from < mtd->size && mtd_block_isbad(mtd, from) > 0)
++		from += mtd->erasesize;
++	if (from >= mtd->size)
++		goto put;
++
++	err = gswip_xrx500_mtd_read(mtd, from, sizeof(head), &head);
++	if (err) {
++		inner = ERR_PTR(err);
++		goto put;
++	}
++	if (!gswip_xrx500_uimage_head_ok(&head, mtd->erasesize))
++		goto put;
++
++	len = sizeof(head) + be32_to_cpu(head.size);
++	flash = kvmalloc(len, GFP_KERNEL);
++	if (!flash) {
++		inner = ERR_PTR(-ENOMEM);
++		goto put;
++	}
++	err = gswip_xrx500_mtd_read(mtd, from, len, flash);
++	if (err)
++		inner = ERR_PTR(err);
++	else if (!memcmp(flash, &head, sizeof(head)) &&
++		 gswip_xrx500_uimage_data_ok(flash))
++		inner = gswip_xrx500_gphy_unpack(flash);
++	kvfree(flash);
++
++	if (!IS_ERR(inner))
++		dev_info(dev, "PHY firmware from the flash: %.32s, crc %08x\n",
++			 inner->name, be32_to_cpu(inner->dcrc));
++put:
++	put_mtd_device(mtd);
++	return inner;
++}
++
+ /* Stages the firmware image where the PHY cores can fetch it. Their fetch
+  * master does not take part in the cache coherence this platform otherwise
+  * has, so the image goes into ordinary memory and is mapped for the device,
+@@ -521,11 +689,13 @@ static void gswip_xrx500_gphy_release(st
+ static int gswip_xrx500_gphy_stage(struct gswip_xrx500 *chip,
+ 				   struct device_node *fw_np)
+ {
++	struct gswip_xrx500_uimage *own = NULL;
+ 	struct device *dev = chip->priv.dev;
+-	const struct firmware *fw;
++	const struct firmware *fw = NULL;
+ 	const char *fw_name;
+-	size_t size;
++	const void *data;
+ 	void *fw_addr;
++	size_t size;
+ 	int err;
+ 
+ 	err = of_property_read_string(fw_np, "firmware-name", &fw_name);
+@@ -540,31 +710,46 @@ static int gswip_xrx500_gphy_stage(struc
+ 	 * the root filesystem is up.
+ 	 */
+ 	err = request_firmware_direct(&fw, fw_name, dev);
+-	if (err)
++	if (err == -ENOENT) {
++		/* the image comes without it */
++		own = gswip_xrx500_gphy_from_flash(dev);
++		if (IS_ERR(own))
++			return dev_err_probe(dev, err,
++					     "no %s, and none in the flash (%ld)\n",
++					     fw_name, PTR_ERR(own));
++		data = own + 1;
++		chip->fw_len = GSWIP_XRX500_GPHY_FW_SIZE;
++		err = 0;
++	} else if (err) {
+ 		return dev_err_probe(dev, err, "cannot read %s\n", fw_name);
++	} else {
++		data = fw->data;
++		chip->fw_len = fw->size;
++	}
+ 
+-	size = fw->size + GSWIP_XRX500_GPHY_FW_ALIGN;
++	size = chip->fw_len + GSWIP_XRX500_GPHY_FW_ALIGN;
+ 	chip->fw_order = get_order(size);
+ 	chip->fw_page = __get_free_pages(GFP_KERNEL, chip->fw_order);
+ 	if (!chip->fw_page) {
+-		release_firmware(fw);
+-		return -ENOMEM;
++		err = -ENOMEM;
++		goto release;
+ 	}
+ 
+ 	fw_addr = PTR_ALIGN((void *)chip->fw_page, GSWIP_XRX500_GPHY_FW_ALIGN);
+-	memcpy(fw_addr, fw->data, fw->size);
+-	chip->fw_len = fw->size;
+-	release_firmware(fw);
++	memcpy(fw_addr, data, chip->fw_len);
+ 
+ 	chip->fw_dma = dma_map_single(dev, fw_addr, chip->fw_len,
+ 				      DMA_TO_DEVICE);
+ 	if (dma_mapping_error(dev, chip->fw_dma)) {
+ 		free_pages(chip->fw_page, chip->fw_order);
+ 		chip->fw_page = 0;
+-		return -ENOMEM;
++		err = -ENOMEM;
+ 	}
+ 
+-	return 0;
++release:
++	kvfree(own);
++	release_firmware(fw);
++	return err;
+ }
+ 
+ /* The reset controller writes the request before it confirms it, so a failed
+--- a/drivers/net/dsa/lantiq/Kconfig
++++ b/drivers/net/dsa/lantiq/Kconfig
+@@ -17,7 +17,10 @@ config NET_DSA_LANTIQ_GSWIP_XRX500
+ 	depends on INTEL_MIPS || COMPILE_TEST
+ 	depends on HAS_IOMEM
+ 	depends on RESET_CONTROLLER
++	depends on MTD
++	select CRC32
+ 	select FW_LOADER
++	select LZMA_DECOMPRESS
+ 	select NET_DSA_TAG_GSWIP3
+ 	select NET_DSA_LANTIQ_COMMON
+ 	#
+--- a/lib/lzma/LzmaDec.c
++++ b/lib/lzma/LzmaDec.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/lzma/LzmaDec.h>
+ 
++#include <linux/export.h>
+ #include <linux/string.h>
+ 
+ #define kNumTopBits 24
+@@ -997,3 +998,4 @@ SRes LzmaDecode(Byte *dest, SizeT *destL
+   LzmaDec_FreeProbs(&p, alloc);
+   return res;
+ }
++EXPORT_SYMBOL_GPL(LzmaDecode);

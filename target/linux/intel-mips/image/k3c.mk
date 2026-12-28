@@ -6,12 +6,17 @@
 # Bootcore partition and one UBI container (vendor name "system_sw",
 # labelled "ubi" in our DTS) with kernelA and rootfs volumes. sysupgrade writes through nand_do_upgrade (see
 # base-files/lib/upgrade/platform.sh).
+#
+# Firmware that may not be passed on is not in the list: xrx500-phy11g-firmware
+# (wired ports; without it the driver takes the copy in the "gphyfirmware"
+# partition) and the files of the Wi-Fi cards (package/kernel/wav500/README.md).
+# k3c/build.sh puts both into an image for one's own router.
 
 define Device/phicomm_k3c-a1
   DEVICE_VENDOR := Phicomm
   DEVICE_MODEL := K3C A1
   DEVICE_DTS := phicomm_k3c_a1
-  DEVICE_PACKAGES := kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware \
+  DEVICE_PACKAGES := kmod-dsa-lantiq-gswip-xrx500 \
 	kmod-wav500 kmod-leds-gpio \
 	wav500-k3c \
 	kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat \

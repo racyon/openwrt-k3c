@@ -1,0 +1,45 @@
+From: racy <racyon@gmail.com>
+Date: Mon, 28 Dec 2026 13:30:00 +0900
+Subject: [PATCH] squashfs: xz: read the options of old OpenWrt images
+
+The vendor firmware of the Phicomm K3C has a squashfs whose xz options are 12
+bytes with the dictionary size at the end. Read as the usual 8 bytes the size
+makes no sense, and the mount fails with -EIO. Everything else in it is as usual.
+
+Needed to take the firmware of the Wi-Fi cards out of the vendor's bank B.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/fs/squashfs/xz_wrapper.c
++++ b/fs/squashfs/xz_wrapper.c
+@@ -31,6 +31,17 @@
+ 	__le32 flags;
+ };
+ 
++/*
++ * What the mksquashfs of old OpenWrt releases wrote, and so the firmware of
++ * vendors who built on them. Told from the usual one by its length.
++ */
++struct disk_comp_opts_old {
++	__le32 flags;
++	__le16 bit_opts;
++	__le16 fb;
++	__le32 dictionary_size;
++};
++
+ struct comp_opts {
+ 	int dict_size;
+ };
+@@ -55,7 +66,11 @@
+ 			goto out;
+ 		}
+ 
+-		opts->dict_size = le32_to_cpu(comp_opts->dictionary_size);
++		if (len == sizeof(struct disk_comp_opts_old))
++			opts->dict_size = le32_to_cpu(((struct disk_comp_opts_old *)
++						       buff)->dictionary_size);
++		else
++			opts->dict_size = le32_to_cpu(comp_opts->dictionary_size);
+ 
+ 		/* the dictionary size should be positive and 2^n or 2^n+2^(n+1) */
+ 		n = ffs(opts->dict_size) - 1;
