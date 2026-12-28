@@ -1,0 +1,206 @@
+From: racy <racyon@gmail.com>
+Date: Mon, 28 Dec 2026 12:00:00 +0900
+Subject: [PATCH] net: xrx500: remove the sessions of a flow table that goes away
+
+nf_tables unbinds the devices of a flow table before it forgets the flows, so the
+driver never hears that they end. Their sessions stayed in the routing engine after
+a firewall reload and went on to forward, whatever the new rules say. If the last
+user went, the engine cleared its table, but the conduit's list kept the entries,
+with handles that later belong to other sessions.
+
+Remember from which table a session came, and remove it with the last device of the
+table. Multicast streams do not come from one and stay.
+
+Switch: xrx500_cbm.flow_cleanup (on). Counter: xrx500_cbm.flow_cleaned.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -3124,6 +3124,7 @@
+ 	int owner;		/* registrant slot that claimed it, or -1 */
+ 	int iifindex;
+ 	int oifindex;
++	u32 table;		/* xrx500_cbm_bind.table, 0: multicast */
+ 	u8 feats;		/* BIT(enum xrx500_cbm_feat) */
+ 	u64 total;		/* bytes, for the class */
+ 	struct gswip_xrx500_rt_flow flow;
+@@ -3511,7 +3512,8 @@
+ /* @feats: which of the switched features the flow needs, also on failure.
+  * Caller holds xrx500_cbm_rt_lock.
+  */
+-static int __xrx500_cbm_flow_replace(struct flow_cls_offload *f, u8 *feats)
++static int __xrx500_cbm_flow_replace(struct flow_cls_offload *f, u32 table,
++				     u8 *feats)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct xrx500_cbm_wrap wrap = { };
+@@ -3788,6 +3790,7 @@
+ 	entry->owner = owner;
+ 	entry->iifindex = iifindex;
+ 	entry->oifindex = odev->ifindex;
++	entry->table = table;
+ 	entry->feats = *feats;
+ 	entry->flow = flow;
+ 	list_add_tail(&entry->node, &xrx500_cbm_flows);
+@@ -3799,12 +3802,12 @@
+ }
+ 
+ /* caller holds xrx500_cbm_rt_lock */
+-static int xrx500_cbm_flow_replace(struct flow_cls_offload *f)
++static int xrx500_cbm_flow_replace(struct flow_cls_offload *f, u32 table)
+ {
+ 	u8 feats = 0;
+ 	int err;
+ 
+-	err = __xrx500_cbm_flow_replace(f, &feats);
++	err = __xrx500_cbm_flow_replace(f, table, &feats);
+ 	/* the same flow is offered once for each device: not counted twice */
+ 	if (err != -EEXIST)
+ 		xrx500_cbm_feats_count(err ? xrx500_cbm_feat_refused :
+@@ -4166,24 +4169,31 @@
+ 	}
+ 	return -ENODEV;
+ }
++
++/* One device in one flow table, or tc block */
++struct xrx500_cbm_bind {
++	struct net_device *dev;
++	u32 table;		/* the same number for all devices of a table */
++};
+ 
+ static int xrx500_cbm_setup_tc_block_cb(enum tc_setup_type type,
+ 					void *type_data, void *cb_priv)
+ {
+ 	struct flow_cls_offload *cls = type_data;
++	struct xrx500_cbm_bind *bind = cb_priv;
+ 	int err;
+ 
+ 	if (type != TC_SETUP_CLSFLOWER)
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&xrx500_cbm_rt_lock);
+-	err = xrx500_wlan_tc_flow(cb_priv, cls);
++	err = xrx500_wlan_tc_flow(bind->dev, cls);
+ 	if (err != -ENODEV)
+ 		goto unlock;
+ 
+ 	switch (cls->command) {
+ 	case FLOW_CLS_REPLACE:
+-		err = xrx500_cbm_flow_replace(cls);
++		err = xrx500_cbm_flow_replace(cls, bind->table);
+ 		break;
+ 	case FLOW_CLS_DESTROY:
+ 		err = xrx500_cbm_flow_destroy(cls);
+@@ -4306,10 +4316,90 @@
+ module_param_cb(lan_relay, &xrx500_cbm_relay_ops, NULL, 0444);
+ MODULE_PARM_DESC(lan_relay, "whether LAN receive runs through the routing macro");
+ 
++/*
++ * A flow table that goes away takes its devices out first and forgets its flows
++ * then, so nobody asks to remove their sessions. A firewall reload does that, and
++ * as the new table comes before the old one goes, the engine is not switched off
++ * in between either: the old sessions would stay, and go on to forward what the
++ * new rules may not allow. So take them out with the last device of their table.
++ */
++static bool flow_cleanup = true;
++module_param(flow_cleanup, bool, 0644);
++MODULE_PARM_DESC(flow_cleanup, "remove the sessions of a flow table when it goes away");
++
++static unsigned int flow_cleaned;
++module_param(flow_cleaned, uint, 0444);
++MODULE_PARM_DESC(flow_cleaned, "sessions that flow_cleanup removed");
++
++/* The number of a table that has a device of ours, else 0. The caller holds the lock
++ * that callbacks run under.
++ */
++static u32 xrx500_cbm_block_table(struct flow_block *block)
++{
++	struct flow_block_cb *block_cb;
++
++	list_for_each_entry(block_cb, &block->cb_list, list) {
++		const struct xrx500_cbm_bind *bind;
++
++		if (block_cb->cb != xrx500_cbm_setup_tc_block_cb)
++			continue;
++		bind = flow_block_cb_priv(block_cb);
++		return bind->table;
++	}
++
++	return 0;
++}
++
++static void xrx500_cbm_table_flush(u32 table)
++{
++	struct xrx500_cbm_flow *fl, *tmp;
++
++	if (!READ_ONCE(flow_cleanup))
++		return;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	list_for_each_entry_safe(fl, tmp, &xrx500_cbm_flows, node) {
++		if (fl->table != table)
++			continue;
++		xrx500_cbm_flow_drop(fl);
++		flow_cleaned++;
++	}
++	mutex_unlock(&xrx500_cbm_rt_lock);
++}
++
++static void xrx500_cbm_bind_free(void *cb_priv)
++{
++	kfree(cb_priv);
++}
++
++static struct flow_block_cb *xrx500_cbm_bind_alloc(struct net_device *dev,
++						   struct flow_block *block)
++{
++	static atomic_t last = ATOMIC_INIT(0);
++	struct flow_block_cb *block_cb;
++	struct xrx500_cbm_bind *bind;
++
++	bind = kzalloc(sizeof(*bind), GFP_KERNEL);
++	if (!bind)
++		return ERR_PTR(-ENOMEM);
++	bind->dev = dev;
++	bind->table = xrx500_cbm_block_table(block);
++	while (!bind->table)
++		bind->table = atomic_inc_return(&last);
++
++	block_cb = flow_block_cb_alloc(xrx500_cbm_setup_tc_block_cb, dev, bind,
++				       xrx500_cbm_bind_free);
++	if (IS_ERR(block_cb))
++		kfree(bind);
++
++	return block_cb;
++}
++
+ static int xrx500_cbm_setup_tc_block(struct net_device *dev,
+ 				     struct flow_block_offload *f)
+ {
+ 	static LIST_HEAD(block_cb_list);
++	const struct xrx500_cbm_bind *bind;
+ 	struct flow_block_cb *block_cb;
+ 	flow_setup_cb_t *cb = xrx500_cbm_setup_tc_block_cb;
+ 
+@@ -4322,7 +4412,7 @@
+ 			flow_block_cb_incref(block_cb);
+ 			return 0;
+ 		}
+-		block_cb = flow_block_cb_alloc(cb, dev, dev, NULL);
++		block_cb = xrx500_cbm_bind_alloc(dev, f->block);
+ 		if (IS_ERR(block_cb))
+ 			return PTR_ERR(block_cb);
+ 		flow_block_cb_incref(block_cb);
+@@ -4337,6 +4427,11 @@
+ 		if (!flow_block_cb_decref(block_cb)) {
+ 			flow_block_cb_remove(block_cb, f);
+ 			list_del(&block_cb->driver_list);
++			/* before the engine may go off and lose the sessions */
++			if (!xrx500_cbm_block_table(f->block)) {
++				bind = flow_block_cb_priv(block_cb);
++				xrx500_cbm_table_flush(bind->table);
++			}
+ 			xrx500_cbm_rt_put();
+ 		}
+ 		return 0;
