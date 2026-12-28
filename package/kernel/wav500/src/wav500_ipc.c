@@ -1380,6 +1380,18 @@ void wav500_umi_set_max_mpdu(struct wav500_priv *priv)
 		dev_info(&priv->pdev->dev, "UMI MAX_MPDU(%u) cfm: ok\n", len);
 }
 
+/*
+ * Ask before a burst (RTS) and send it only when the station answers. A phone
+ * shares its 2.4 GHz antenna with Bluetooth and is deaf to Wi-Fi for moments: with
+ * no protection a fifth to a third of the bursts to an iPhone got no answer, and
+ * the firmware took that for a bad link and went down to the lowest rates. With RTS
+ * only the short question is lost.
+ */
+static uint protection_2g = 2;
+module_param(protection_2g, uint, 0644);
+MODULE_PARM_DESC(protection_2g,
+		 "2.4 GHz: 0 none, 1 not forced, 2 RTS/CTS before each burst, read when an access point starts (2)");
+
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -1390,7 +1402,8 @@ int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 	int ret;
 
 	req[0] = vap_id;
-	req[1] = 0; /* protection_mode = none */
+	/* protection_mode; none on 5 GHz, where there is no Bluetooth */
+	req[1] = priv->is_5ghz ? 0 : min(READ_ONCE(protection_2g), 2U);
 	req[2] = 1; /* short_slot = 1 */
 	/* 0x03..0x22: basic rates in 500kbps units (no 0x80 bit), 0x23: count */
 	if (priv->is_5ghz) {
@@ -1884,9 +1897,10 @@ static struct rate_info wav500_rate(u8 mode, u8 bw, bool sgi, u8 mcs, u8 nss)
 	nss = nss ?: 1;
 	if (mode == WAV500_MODE_AG && mcs < ARRAY_SIZE(ag)) {
 		r.legacy = ag[mcs];
-	} else if (mode == WAV500_MODE_HT && mcs < 8) {
+	} else if (mode == WAV500_MODE_HT && mcs < 32) {
+		/* with two streams the firmware says 8 to 15, as the standard does */
 		r.flags = RATE_INFO_FLAGS_MCS;
-		r.mcs = mcs + 8 * (nss - 1);
+		r.mcs = mcs < 8 ? mcs + 8 * (nss - 1) : mcs;
 	} else if (mode == WAV500_MODE_VHT && mcs < 10) {
 		r.flags = RATE_INFO_FLAGS_VHT_MCS;
 		r.mcs = mcs;

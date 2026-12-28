@@ -1686,6 +1686,19 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 						   (priv->is_5ghz ? 5180 : 2437);
 					int sig_mbm = rssi_dbm * 100;
 
+					/* A station says it receives with fewer antennas or on a
+					 * narrower channel. The firmware is not told yet; the log
+					 * shows whether any station does this.
+					 */
+					if (flen >= 27 && f[0] == 0xd0 &&
+					    ((f[24] == WLAN_CATEGORY_VHT && f[25] == 2) ||
+					     (f[24] == WLAN_CATEGORY_HT && f[25] == 1)))
+						dev_info_ratelimited(&priv->pdev->dev,
+								     "%pM says: %s 0x%02x\n", f + 10,
+								     f[24] == WLAN_CATEGORY_VHT ?
+								     "operating mode" : "SM power save",
+								     f[26]);
+
 					if (wav500_is_bcast_unaligned(f + 4)) {
 						int v;
 
