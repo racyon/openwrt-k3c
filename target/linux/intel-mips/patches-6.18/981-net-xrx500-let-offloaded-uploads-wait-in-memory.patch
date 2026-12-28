@@ -13,8 +13,8 @@ port. The packet MAC stops the channel while the port's queue in the switch is
 full. The queue in memory gets a longer limit for these frames; 32 buffers, the
 default, are less than a burst.
 
-Off by default. Switch: xrx500_cbm.wan_buffer=N, the length in buffers (64 to 1024,
-0: off), at run time, too. Off puts the tables back. It pauses by itself while QoS
+Switch: xrx500_cbm.wan_buffer=N, the length in buffers (64 to 1024, 0: off, 256 by
+default), at run time, too. Off puts the tables back. It pauses by itself while QoS
 is on, which needs the same queues, and from the first offloaded flow of a WAN VLAN
 on until offload is switched off, as a frame that comes to the port twice might get
 its tag twice. State, tables and counters: debugfs gswip-xrx500-rt/wan_queue.
@@ -661,7 +661,7 @@ Signed-off-by: racy <racyon@gmail.com>
  } xrx500_cbm_qos;
 +
 +/* Written under xrx500_cbm_rt_lock, see xrx500_cbm_wan_buffer_set() */
-+static unsigned int xrx500_cbm_wan_buffer;
++static unsigned int xrx500_cbm_wan_buffer = 256;
  
  /* caller holds xrx500_cbm_rt_lock */
  static struct xrx500_wlan *xrx500_wlan_get(int i)
@@ -797,7 +797,7 @@ Signed-off-by: racy <racyon@gmail.com>
 +	.get = xrx500_cbm_wan_buffer_get,
 +};
 +module_param_cb(wan_buffer, &xrx500_cbm_wan_buffer_ops, NULL, 0644);
-+MODULE_PARM_DESC(wan_buffer, "let offloaded uploads wait in memory, up to this many buffers (64 to 1024, 0: off). Not while QoS is on, nor from the first offloaded flow of a WAN VLAN on until offload is switched off");
++MODULE_PARM_DESC(wan_buffer, "let offloaded uploads wait in memory, up to this many buffers (64 to 1024, 0: off, default 256). Not while QoS is on, nor from the first offloaded flow of a WAN VLAN on until offload is switched off");
 +
  /* caller holds xrx500_cbm_rt_lock */
  static int xrx500_cbm_flow_destroy(struct flow_cls_offload *f)
