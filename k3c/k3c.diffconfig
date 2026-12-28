@@ -1,0 +1,11 @@
+CONFIG_TARGET_intel_mips=y
+CONFIG_TARGET_intel_mips_xrx500=y
+CONFIG_TARGET_intel_mips_xrx500_DEVICE_phicomm_k3c-a1=y
+CONFIG_TARGET_INITRAMFS_COMPRESSION_NONE=y
+CONFIG_TARGET_ROOTFS_INITRAMFS=y
+CONFIG_LUCI_LANG_ko=y
+# a locked-up or hung kernel restarts and leaves a record (sysctl.d/10-k3c-hang.conf)
+CONFIG_KERNEL_SOFTLOCKUP_DETECTOR=y
+CONFIG_KERNEL_DETECT_HUNG_TASK=y
+# ad blocking (DNS); LUCI_LANG_ko adds the Korean page
+CONFIG_PACKAGE_luci-app-adblock-fast=y
