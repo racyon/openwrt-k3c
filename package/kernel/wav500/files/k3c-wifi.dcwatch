@@ -102,6 +102,12 @@ while sleep 5; do
 			*) others="$others$w " ;;
 			esac
 		done
+		# it waits for an upload to end: the time counts from then on
+		case $s in
+		*"why=uploads wait in the buffer pool"*)
+			waited="$others"
+			continue ;;
+		esac
 		t=$((t + 5))
 		waited="$others$IF:$t "
 		[ $t -lt $UP_MAX ] || fall_back "$IF: not up after $t s: ${s:-no status}"

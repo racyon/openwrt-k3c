@@ -27,12 +27,6 @@
 #include "dc5_hw.h"
 #include "wav500_dc_pae.h"
 
-/*
- * probe78: the value and address registers of the packet MAC tables exist once.
- * Two slots and the receive side's ingress entries share them.
- */
-DEFINE_SPINLOCK(wav500_pmac_lock);
-
 #define PMAC_TABLE_EGRESS	2
 /* egress entry: word 1 bits 3:0 receive channel, word 2 bit 0 PMAC header */
 #define DC_PAE_CHAN		5

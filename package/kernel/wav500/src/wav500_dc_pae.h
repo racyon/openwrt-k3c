@@ -6,6 +6,7 @@
 #include <linux/io.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/xrx500_dc.h>
 
 #define DC_PAE_EG_ENTRIES	64	/* a port: 16 traffic classes x 4 flow ids */
 /*
@@ -15,8 +16,11 @@
  */
 #define DC_PAE_WM_HWM(wm)	(((wm) >> 16) & 0x3fff)
 
-/* the packet MAC table registers, of both slots and of the ingress entries */
-extern spinlock_t wav500_pmac_lock;
+/*
+ * the packet MAC table registers, of both slots and of the ingress entries. The
+ * switch driver writes the tables, too, so the lock is the kernel's.
+ */
+#define wav500_pmac_lock	xrx500_pmac_tbl_lock
 
 struct wav500_pae_hw {
 	u8 port;		/* the slot's switch port, set in create */

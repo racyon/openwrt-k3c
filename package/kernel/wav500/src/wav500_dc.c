@@ -87,6 +87,7 @@
 #include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/gswip_xrx500_rt.h>
 #include <linux/xrx500_dc.h>
 #include <net/ip.h>
 
@@ -2066,6 +2067,9 @@ static void dc_check_pool(struct wav500_dc *dc)
 	/* the packet engine's frames are in none of the CPU's records */
 	if (limit && gone > (int)limit && READ_ONCE(dc->pae) == DC_PAE_ON)
 		gone = dc->free_base - now - dc_queued_frames(dc);
+	/* nor are uploads that wait for the WAN port (xrx500_cbm.wan_buffer) */
+	if (limit && gone > (int)limit)
+		gone -= max(gswip_xrx500_cbm_wan_waiting(), 0);
 	/* what the other slot holds is not lost either */
 	if (limit && abs(gone) > (int)limit / 2)
 		gone -= dc_peer_held(dc, true);
@@ -2213,9 +2217,10 @@ static void dc_pae_off(struct wav500_dc *dc, const char *why)
 /*
  * Every tick. Queue 32's threshold is on its average length, so with the packet
  * engine's frames it holds far more than its 640 segments at times (1658 seen,
- * under the port's 2304): what waits there, in the port window or at the card
- * is not lost. If the free count keeps falling beyond that, stop the frames
- * before the pool is empty and the wired side dies with it.
+ * under the port's 2304): what waits there, in the port window, at the card or
+ * for the WAN port (xrx500_cbm.wan_buffer) is not lost. If the free count keeps
+ * falling beyond that, stop the frames before the pool is empty and the wired
+ * side dies with it.
  */
 static void dc_pae_watch(struct wav500_dc *dc)
 {
@@ -2238,7 +2243,8 @@ static void dc_pae_watch(struct wav500_dc *dc)
 		return;
 	}
 	/* a read of the traffic manager: only when the plain count is over */
-	queued = dc_queued_frames(dc) + dc_peer_held(dc, true);
+	queued = dc_queued_frames(dc) + dc_peer_held(dc, true) +
+		 max(gswip_xrx500_cbm_wan_waiting(), 0);
 	if (gone - queued <= (int)limit) {
 		dc->pae_bad = 0;
 		return;
@@ -3228,7 +3234,7 @@ static int dc_pae_on(struct wav500_dc *dc)
 	const char *why;
 	u32 oct[3], hwm, nbufs;
 	unsigned int i;
-	int err;
+	int err, wan;
 
 	why = dc_arm_refusal(dc);
 	if (!why && (dc->msg1 != DC_MSG1_OFF || dc_ann_now(dc) == DC_ANN_HW ||
@@ -3302,7 +3308,13 @@ static int dc_pae_on(struct wav500_dc *dc)
 	m->eqpc = q.eqpc;
 	m->dicc = q.dicc;
 	m->pocc = q.pocc & 0x3fff;
-	m->free = xrx500_cbm_free_count() + dc_peer_held(dc, true);
+	/*
+	 * Uploads that wait for the WAN port come back, too. Read first: a mark
+	 * that is a little high does no harm, a low one looks like buffers freed
+	 * twice.
+	 */
+	wan = max(gswip_xrx500_cbm_wan_waiting(), 0);
+	m->free = wan + xrx500_cbm_free_count() + dc_peer_held(dc, true);
 
 	dc_step(dc, "PAE: write QIDT endpoint %u, 256 words = 0x%08x",
 		dc->hw->ep, DC_QIDT_QUEUE(dc->hw->qid));
@@ -5167,6 +5179,9 @@ static bool dc_auto_ap_started(struct wav500_priv *priv)
 	return false;
 }
 
+/* ends when the upload does, so it is no reason to give up */
+static const char dc_auto_uploads[] = "uploads wait in the buffer pool";
+
 /* what has to hold before the mode is entered; NULL: go on */
 static const char *dc_auto_blocked(struct wav500_dc *dc)
 {
@@ -5187,7 +5202,9 @@ static const char *dc_auto_blocked(struct wav500_dc *dc)
 	held = dc->free_base - xrx500_cbm_free_count() - dc_peer_held(dc, true);
 	if (held > DC_AUTO_BUSY) {
 		dc->auto_calm = 0;
-		return "the buffer pool is busy";
+		held -= max(gswip_xrx500_cbm_wan_waiting(), 0);
+		return held > DC_AUTO_BUSY ? "the buffer pool is busy" :
+					     dc_auto_uploads;
 	}
 	if (++dc->auto_calm < DC_AUTO_CALM)
 		return "the buffer pool has to stay idle";
@@ -5281,6 +5298,8 @@ static void dc_auto_work(struct work_struct *w)
 		why = READ_ONCE(dc->tx_off) ?: dc_auto_blocked(dc);
 		if (why) {
 			dc->auto_why = why;
+			if (why == dc_auto_uploads)
+				dc->auto_tries = 0;
 			/*
 			 * Without an access point it just waits: a scan alone
 			 * also starts the radio.

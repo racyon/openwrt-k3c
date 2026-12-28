@@ -1,0 +1,914 @@
+From: racy <racyon@gmail.com>
+Date: Mon, 28 Dec 2026 12:00:00 +0900
+Subject: [PATCH] net: xrx500: let offloaded uploads wait in memory
+
+A frame that the routing engine forwards to the WAN port waits in the switch,
+which has room for little. A radio of 5 GHz delivers in longer bursts, and what
+does not fit is lost.
+
+Take the way round that the vendor's firmware takes: the WAN port redirects such a
+frame to the packet MAC, it waits in the traffic manager's queue in memory, comes
+back over transmit channel 15 with a mark in its header, and only then leaves the
+port. The packet MAC stops the channel while the port's queue in the switch is
+full. The queue in memory gets a longer limit for these frames; 32 buffers, the
+default, are less than a burst.
+
+Off by default. Switch: xrx500_cbm.wan_buffer=N, the length in buffers (64 to 1024,
+0: off), at run time, too. Off puts the tables back. It pauses by itself while QoS
+is on, which needs the same queues, and from the first offloaded flow of a WAN VLAN
+on until offload is switched off, as a frame that comes to the port twice might get
+its tag twice. State, tables and counters: debugfs gswip-xrx500-rt/wan_queue.
+
+The packet MAC tables were written during setup only. Now that they are written
+later, too, the routing module and the WLAN driver need a common lock for their
+registers.
+
+The table values follow the vendor's tmu_hal_qos_init_cfg() and the port to the
+TP-Link Archer AX50 (commit 83b330090ee9 of mordesku/openwrt-tp-link-ax50 by
+Mateusz Przybylski, GPL-2.0-only).
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/drivers/net/dsa/lantiq/Kconfig
++++ b/drivers/net/dsa/lantiq/Kconfig
+@@ -41,6 +41,7 @@
+ config NET_DSA_LANTIQ_GSWIP_XRX500_RT
+ 	tristate "Lantiq / Intel GSWIP 3.0 routing-session tables (experimental)"
+ 	depends on NET_DSA_LANTIQ_GSWIP_XRX500
++	depends on INTEL_XRX500_CBM_CONDUIT
+ 	depends on DEBUG_FS
+ 	help
+ 	  Debugfs access to the routing-session tables of the WAN switch macro
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500_rt.c
+@@ -28,6 +28,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
++#include <linux/xrx500_dc.h>
+ #include <net/ipv6.h>
+ 
+ #include "lantiq_gswip.h"
+@@ -234,6 +235,33 @@
+ #define RT_SHAPER_MANT(i)		(0x144 + 5 * (i))
+ #define RT_SHAPER_UP			0
+ #define RT_SHAPER_DOWN			1
++
++/* The tables of the packet MAC, see rt_wan_on(). Rows: a transmit channel, or a
++ * destination port with the class in bits 7:4 and two bits of the flow above it.
++ */
++#define RT_PMAC_TBL_VAL(x)		(0xd44 - (x))
++#define RT_PMAC_TBL_ADDR		0xd45
++#define RT_PMAC_TBL_CTRL		0xd46
++#define  RT_PMAC_TBL_CTRL_BAS		BIT(15)
++#define  RT_PMAC_TBL_CTRL_WRITE		BIT(5)
++#define RT_PMAC_VALS			5
++#define RT_PMAC_PAUSE			0
++#define RT_PMAC_INGRESS			1
++#define  RT_PMAC_IG_VAL4_SUBID_DEFAULT	BIT(2)
++#define  RT_PMAC_IG_VAL4_PMAP_ENA	BIT(4)
++#define  RT_PMAC_IG_VAL4_PMAP_DEFAULT	BIT(6)
++#define RT_PMAC_EGRESS			2
++#define RT_PMAC_EG_ROWS			64
++#define RT_PMAC_EG_ROW(p, i)		((p) | (i) << 4)
++/* the receive channel to the buffer manager, as for the jacks */
++#define  RT_PMAC_EG_VAL1_RELAY		5
++#define RT_BM_TBL_REDIRECT		0x18
++/* of a queue's port entry: the port, and where it redirects to, in two parts */
++#define RT_BM_QPORT_MASK		(GENMASK(11, 8) | BIT(4) | GENMASK(2, 0))
++/* the two queues of the external port */
++#define RT_WAN_Q_FIRST			(2 * RT_PORT_EXT)
++#define RT_WAN_Q_OUT			(2 * RT_PORT_EXT + 1)
++#define RT_WAN_QMAP(tc)			(RT_PORT_EXT << 4 | (tc))
+ 
+ /* The class field of a frame. The low three bits are what the WLAN firmware
+  * takes for its own priority, so downstream they name best effort and video.
+@@ -333,6 +361,20 @@
+ 	u16 qport[RT_QUEUES];
+ 	u16 weight[RT_QUEUES];
+ 	u16 wred[RT_QUEUES][2];
++};
++
++/* Uploads that wait in memory, and how the driver found what they need. Read once
++ * after a reset, so that it can never be what this has written itself.
++ */
++struct rt_wan {
++	bool want;
++	bool on;
++	bool saved;
++	u8 qmap[2][RT_TCS];	/* second: of frames with the mark */
++	u16 qport[2];
++	u16 pause[RT_PMAC_VALS];
++	u16 ingress[RT_PMAC_VALS];
++	u16 egress[RT_PMAC_VALS];
+ };
+ 
+ struct rt_mac {
+@@ -369,7 +411,11 @@
+ 	bool qos_again;		/* a reset took the queues while QoS was on */
+ 	struct gswip_xrx500_rt_qos qos;
+ 	struct rt_queues saved;
++	struct rt_wan wan;
+ };
++
++static int rt_wan_off(struct gswip_xrx500_rt *rt);
++static int rt_wan_sync(struct gswip_xrx500_rt *rt);
+ 
+ static int rt_wait(struct gswip_priv *priv, unsigned int reg)
+ {
+@@ -845,6 +891,13 @@
+ 			regmap_write(map, RT_EGVLAN_CTRL(port), 0);
+ 		rt->vlan_on = false;
+ 		return 0;
++	}
++
++	/* A frame that came to the port twice might get its tag twice. */
++	if (rt->wan.on) {
++		err = rt_wan_off(rt);
++		if (err)
++			return err;
+ 	}
+ 
+ 	err = rt_egvlan_write(rt, RT_PORT_EXT, 0, RT_EGVLAN_VAL0_KEEP, 0);
+@@ -856,8 +909,10 @@
+ 			err = rt_egvlan_write(rt, port, i,
+ 					      RT_EGVLAN_VAL0_REMOVE,
+ 					      RT_EGVLAN_VAL1_ALL);
+-	if (err)
++	if (err) {
++		rt_wan_sync(rt);
+ 		return err;
++	}
+ 
+ 	for_each_set_bit(port, &ports, 16)
+ 		regmap_write(map, RT_EGVLAN_CTRL(port),
+@@ -1434,6 +1489,7 @@
+ 
+ 	rt->enabled = false;
+ 	rt_vlan_mode(rt, false);
++	rt_wan_sync(rt);
+ 
+ 	return rt_sessions_clear(rt);
+ }
+@@ -1479,6 +1535,7 @@
+ 		if (rt_qos_set(rt, &cfg))
+ 			dev_warn(rt->priv->dev, "QoS is off after the reset\n");
+ 	}
++	rt_wan_sync(rt);
+ 
+ 	return 0;
+ }
+@@ -1770,12 +1827,18 @@
+ 	rt->qos_again = false;
+ 	if (!cfg->on) {
+ 		rt->qos.on = false;
+-		return was ? rt_qos_off(rt) : 0;
++		err = was ? rt_qos_off(rt) : 0;
++		rt_wan_sync(rt);
++		return err;
+ 	}
+ 	if (!was) {
+-		err = rt_queues_save(rt);
++		/* the queues of the external port are needed for the classes */
++		err = rt->wan.on ? rt_wan_off(rt) : 0;
+ 		if (err)
+ 			return err;
++		err = rt_queues_save(rt);
++		if (err)
++			goto out;
+ 	}
+ 
+ 	rt->qos = *cfg;
+@@ -1783,11 +1846,354 @@
+ 	if (err) {
+ 		rt->qos.on = false;
+ 		rt_qos_off(rt);
++	}
++out:
++	rt_wan_sync(rt);
++
++	return err;
++}
++
++/* ---- uploads that wait in memory ---- */
++
++/* The WLAN driver uses the same registers, and not only from a thread. */
++static int rt_pmac_access(struct gswip_xrx500_rt *rt, u8 table, u16 index,
++			  bool write, u16 val[RT_PMAC_VALS])
++{
++	struct regmap *map = rt->priv->gswip;
++	unsigned int i;
++	u32 tmp;
++	int err;
++
++	guard(spinlock_irqsave)(&xrx500_pmac_tbl_lock);
++
++	err = regmap_read_poll_timeout_atomic(map, RT_PMAC_TBL_CTRL, tmp,
++					      !(tmp & RT_PMAC_TBL_CTRL_BAS),
++					      1, 2000);
++	if (err)
++		return err;
++
++	regmap_write(map, RT_PMAC_TBL_ADDR, index);
++	for (i = 0; write && i < RT_PMAC_VALS; i++)
++		regmap_write(map, RT_PMAC_TBL_VAL(i), val[i]);
++	regmap_write(map, RT_PMAC_TBL_CTRL, RT_PMAC_TBL_CTRL_BAS |
++		     (write ? RT_PMAC_TBL_CTRL_WRITE : 0) | table);
++	err = regmap_read_poll_timeout_atomic(map, RT_PMAC_TBL_CTRL, tmp,
++					      !(tmp & RT_PMAC_TBL_CTRL_BAS),
++					      1, 2000);
++	for (i = 0; !err && !write && i < RT_PMAC_VALS; i++) {
++		regmap_read(map, RT_PMAC_TBL_VAL(i), &tmp);
++		val[i] = tmp;
++	}
++
++	return err;
++}
++
++/* Nothing tells whether a row has been written, and a wrong one could send the
++ * frames in circles: read it back, with another row in between so that the
++ * registers do not just hold the words still.
++ */
++static int rt_pmac_write(struct gswip_xrx500_rt *rt, u8 table, u16 index,
++			 const u16 val[RT_PMAC_VALS])
++{
++	/* the others have only three words */
++	unsigned int n = table == RT_PMAC_INGRESS ? RT_PMAC_VALS : 3;
++	u16 row[RT_PMAC_VALS];
++	int err;
++
++	memcpy(row, val, sizeof(row));
++	err = rt_pmac_access(rt, table, index, true, row);
++	if (!err)
++		err = rt_pmac_access(rt, table, index ^ 1, false, row);
++	if (!err)
++		err = rt_pmac_access(rt, table, index, false, row);
++	if (!err && memcmp(row, val, n * sizeof(*val)))
++		err = -EIO;
++
++	return err;
++}
++
++static int rt_wan_qmap(struct gswip_xrx500_rt *rt, unsigned int index, u8 q)
++{
++	struct rt_row row = { };
++	int err;
++
++	err = rt_qmap_write(rt, index, q);
++	if (!err)
++		err = rt_pce_access(rt, RT_PCE_TBL_QMAP, index ^ 1, false,
++				    false, &row);
++	if (!err)
++		err = rt_pce_access(rt, RT_PCE_TBL_QMAP, index, false, false,
++				    &row);
++	if (!err && ((row.val[0] ^ q) & (RT_QUEUES - 1)))
++		err = -EIO;
++
++	return err;
++}
++
++static int rt_wan_qport(struct gswip_xrx500_rt *rt, unsigned int q, u16 qport)
++{
++	u16 val[2] = { qport };
++	int err;
++
++	err = rt_bm_access(rt, RT_BM_TBL_QPORT, q, true, val);
++	if (!err)
++		err = rt_bm_access(rt, RT_BM_TBL_QPORT, q ^ 1, false, val);
++	if (!err)
++		err = rt_bm_access(rt, RT_BM_TBL_QPORT, q, false, val);
++	if (!err && ((val[0] ^ qport) & RT_BM_QPORT_MASK))
++		err = -EIO;
++
++	return err;
++}
++
++static int rt_wan_save(struct gswip_xrx500_rt *rt)
++{
++	struct rt_wan *w = &rt->wan;
++	unsigned int i;
++	u16 val[2];
++	int err = 0;
++
++	if (w->saved)
++		return 0;
++
++	for (i = 0; !err && i < 2 * RT_TCS; i++) {
++		struct rt_row row;
++
++		err = rt_pce_access(rt, RT_PCE_TBL_QMAP,
++				    (i < RT_TCS ? 0 : RT_QMAP_BYPASS) |
++				    RT_WAN_QMAP(i % RT_TCS), false, false,
++				    &row);
++		w->qmap[i / RT_TCS][i % RT_TCS] = row.val[0];
+ 	}
++	for (i = 0; !err && i < 2; i++) {
++		err = rt_bm_access(rt, RT_BM_TBL_QPORT, RT_WAN_Q_FIRST + i,
++				   false, val);
++		w->qport[i] = val[0];
++	}
++	if (!err)
++		err = rt_pmac_access(rt, RT_PMAC_PAUSE, RT_PORT_EXT, false,
++				     w->pause);
++	if (!err)
++		err = rt_pmac_access(rt, RT_PMAC_INGRESS, RT_PORT_EXT, false,
++				     w->ingress);
++	/* the switch driver writes all rows of a port alike */
++	if (!err)
++		err = rt_pmac_access(rt, RT_PMAC_EGRESS,
++				     RT_PMAC_EG_ROW(RT_PORT_EXT, 0), false,
++				     w->egress);
++	w->saved = !err;
+ 
+ 	return err;
+ }
+ 
++/* Put the second half of the way back. Nothing may be on it any more. */
++static void rt_wan_restore(struct gswip_xrx500_rt *rt)
++{
++	struct rt_wan *w = &rt->wan;
++	unsigned int i;
++	int err, ret = 0;
++
++	for (i = 0; i < RT_PMAC_EG_ROWS; i++) {
++		err = rt_pmac_write(rt, RT_PMAC_EGRESS,
++				    RT_PMAC_EG_ROW(RT_PORT_EXT, i), w->egress);
++		ret = ret ?: err;
++	}
++	err = rt_pmac_write(rt, RT_PMAC_PAUSE, RT_PORT_EXT, w->pause);
++	ret = ret ?: err;
++	err = rt_pmac_write(rt, RT_PMAC_INGRESS, RT_PORT_EXT, w->ingress);
++	ret = ret ?: err;
++	for (i = 0; i < RT_TCS; i++) {
++		err = rt_wan_qmap(rt, RT_QMAP_BYPASS | RT_WAN_QMAP(i),
++				  w->qmap[1][i]);
++		ret = ret ?: err;
++	}
++	err = rt_wan_qport(rt, RT_WAN_Q_OUT, w->qport[1]);
++	ret = ret ?: err;
++	if (ret)
++		dev_err(rt->priv->dev, "WAN queues not restored: %d\n", ret);
++}
++
++/* The way there and back again, as the vendor's firmware has it:
++ *
++ *  a session's frame for the external port, not marked: queue 30, whose
++ *  redirection goes to port 0, the packet MAC; its egress table sends it out on
++ *  the receive channel to the buffer manager, there the queue of the WAN port
++ *  in memory; transmit channel 15 and the packet MAC again, which reads the mark
++ *  in the frame's header; marked: queue 31 and out of the port.
++ *
++ * While queue 31 is full the packet MAC stops the channel, and the frames stay in
++ * memory.
++ *
++ * The second half is set up first: a frame that is redirected without it would
++ * go round for ever. The conduit marks the processor's frames, they need the
++ * second half only.
++ */
++static int rt_wan_on(struct gswip_xrx500_rt *rt)
++{
++	static const u16 pause[RT_PMAC_VALS] = {
++		0, lower_16_bits(BIT(RT_WAN_Q_OUT)),
++		upper_16_bits(BIT(RT_WAN_Q_OUT)),
++	};
++	struct rt_wan *w = &rt->wan;
++	u16 row[RT_PMAC_VALS];
++	unsigned int i;
++	int err;
++
++	err = rt_wan_save(rt);
++	if (err)
++		goto fail;
++
++	for (i = 0; !err && i < RT_TCS; i++)
++		err = rt_wan_qmap(rt, RT_QMAP_BYPASS | RT_WAN_QMAP(i),
++				  RT_WAN_Q_OUT);
++	if (!err)
++		err = rt_wan_qport(rt, RT_WAN_Q_OUT, RT_PORT_EXT << 8 |
++				   (RT_PORT_EXT & 7) | (RT_PORT_EXT >> 3) << 4);
++
++	/* The header that comes back with a frame has the mark next to the
++	 * sub-interface, and names no destination.
++	 */
++	memcpy(row, w->ingress, sizeof(row));
++	row[4] &= ~RT_PMAC_IG_VAL4_SUBID_DEFAULT;
++	row[4] |= RT_PMAC_IG_VAL4_PMAP_ENA | RT_PMAC_IG_VAL4_PMAP_DEFAULT;
++	if (!err)
++		err = rt_pmac_write(rt, RT_PMAC_INGRESS, RT_PORT_EXT, row);
++	if (!err)
++		err = rt_pmac_write(rt, RT_PMAC_PAUSE, RT_PORT_EXT, pause);
++
++	memcpy(row, w->egress, sizeof(row));
++	row[1] = RT_PMAC_EG_VAL1_RELAY;
++	for (i = 0; !err && i < RT_PMAC_EG_ROWS; i++)
++		err = rt_pmac_write(rt, RT_PMAC_EGRESS,
++				    RT_PMAC_EG_ROW(RT_PORT_EXT, i), row);
++	if (err) {
++		rt_wan_restore(rt);
++		goto fail;
++	}
++
++	gswip_xrx500_cbm_wan_redirect(true);
++
++	for (i = 0; !err && i < RT_TCS; i++)
++		err = rt_wan_qmap(rt, RT_WAN_QMAP(i), RT_WAN_Q_FIRST);
++	if (!err)
++		err = rt_wan_qport(rt, RT_WAN_Q_FIRST,
++				   RT_PORT_EXT << 8 | RT_PORT_CPU);
++	w->on = true;
++	if (!err)
++		return 0;
++	rt_wan_off(rt);
++fail:
++	dev_warn(rt->priv->dev, "uploads do not wait in memory: %d\n", err);
++
++	return err;
++}
++
++/* Send new frames straight out, wait for those on their way, then put the rest
++ * back. While the first step has not worked, frames still go the way round and
++ * need all of it: leave everything as it is then.
++ */
++static int rt_wan_off(struct gswip_xrx500_rt *rt)
++{
++	struct rt_wan *w = &rt->wan;
++	unsigned int i;
++	int err;
++
++	err = rt_wan_qport(rt, RT_WAN_Q_FIRST, w->qport[0]);
++	if (err)
++		err = rt_wan_qport(rt, RT_WAN_Q_FIRST, w->qport[0]);
++	if (err) {
++		dev_err(rt->priv->dev, "uploads still wait in memory: %d\n",
++			err);
++		return err;
++	}
++	w->on = false;
++
++	/* Both queues lead straight out now, so an error here does no harm. */
++	for (i = 0; i < RT_TCS; i++)
++		if (rt_wan_qmap(rt, RT_WAN_QMAP(i), w->qmap[0][i]))
++			dev_err(rt->priv->dev, "WAN queue map not restored\n");
++	gswip_xrx500_cbm_wan_redirect(false);
++
++	gswip_xrx500_cbm_wan_drain();
++	/* what has left the queue but not the switch */
++	msleep(10);
++	rt_wan_restore(rt);
++
++	return 0;
++}
++
++/* Bring it in line with the wish and with what else goes on */
++static int rt_wan_sync(struct gswip_xrx500_rt *rt)
++{
++	bool on = rt->wan.want && rt->enabled && !rt->qos.on && !rt->vlan_on;
++
++	if (on == rt->wan.on)
++		return 0;
++
++	return on ? rt_wan_on(rt) : rt_wan_off(rt);
++}
++
++static void rt_wan_show_pmac(struct seq_file *m, struct gswip_xrx500_rt *rt,
++			     const char *name, u8 table)
++{
++	u16 row[RT_PMAC_VALS];
++	int err;
++
++	err = rt_pmac_access(rt, table, RT_PORT_EXT, false, row);
++	if (err)
++		seq_printf(m, "%s error %d\n", name, err);
++	else
++		seq_printf(m, "%s %04x %04x %04x %04x %04x\n", name, row[0],
++			   row[1], row[2], row[3], row[4]);
++}
++
++static int rt_wan_show(struct seq_file *m, void *v)
++{
++	static const struct {
++		const char *name;
++		u8 index;
++	} cnt[] = {
++		{ "in", 0 }, { "in lost", 1 }, { "out", 4 }, { "out lost", 5 },
++	};
++	struct gswip_xrx500_rt *rt = m->private;
++	unsigned int i, marked;
++	u16 val[2];
++
++	mutex_lock(&rt->lock);
++	seq_printf(m, "wanted %d on %d%s%s%s\n", rt->wan.want, rt->wan.on,
++		   rt->enabled ? "" : ", engine off", rt->qos.on ? ", QoS" : "",
++		   rt->vlan_on ? ", VLAN" : "");
++	seq_printf(m, "waiting in memory %d\n", gswip_xrx500_cbm_wan_waiting());
++	for (marked = 0; marked < 2; marked++) {
++		seq_printf(m, "queues%s", marked ? " marked" : "");
++		for (i = 0; i < RT_TCS; i++) {
++			struct rt_row row;
++
++			if (rt_pce_access(rt, RT_PCE_TBL_QMAP, RT_WAN_QMAP(i) |
++					  (marked ? RT_QMAP_BYPASS : 0),
++					  false, false, &row))
++				break;
++			seq_printf(m, " %u", row.val[0]);
++		}
++		seq_putc(m, '\n');
++	}
++	for (i = RT_WAN_Q_FIRST; i <= RT_WAN_Q_OUT; i++)
++		if (!rt_bm_access(rt, RT_BM_TBL_QPORT, i, false, val))
++			seq_printf(m, "queue %u port %04x\n", i, val[0]);
++	rt_wan_show_pmac(m, rt, "pause", RT_PMAC_PAUSE);
++	rt_wan_show_pmac(m, rt, "ingress", RT_PMAC_INGRESS);
++	rt_wan_show_pmac(m, rt, "egress", RT_PMAC_EGRESS);
++	for (i = 0; i < ARRAY_SIZE(cnt); i++)
++		if (!rt_bm_access(rt, RT_BM_TBL_REDIRECT, cnt[i].index, false,
++				  val))
++			seq_printf(m, "redirected %s %u\n", cnt[i].name,
++				   val[0] | (u32)val[1] << 16);
++	mutex_unlock(&rt->lock);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rt_wan);
++
+ static int rt_enable_get(void *data, u64 *val)
+ {
+ 	struct gswip_xrx500_rt *rt = data;
+@@ -2093,6 +2499,19 @@
+ 
+ 	mutex_lock(&rt->lock);
+ 	ret = rt_qos_set(rt, cfg);
++	mutex_unlock(&rt->lock);
++
++	return ret;
++}
++
++static int rt_cbm_wan_queue(void *ctx, bool on)
++{
++	struct gswip_xrx500_rt *rt = ctx;
++	int ret;
++
++	mutex_lock(&rt->lock);
++	rt->wan.want = on;
++	ret = rt_wan_sync(rt);
+ 	mutex_unlock(&rt->lock);
+ 
+ 	return ret;
+@@ -2105,6 +2524,7 @@
+ 	.enable = rt_cbm_enable,
+ 	.session_class = rt_cbm_class,
+ 	.qos = rt_cbm_qos,
++	.wan_queue = rt_cbm_wan_queue,
+ };
+ 
+ struct gswip_xrx500_rt *gswip_xrx500_rt_create(struct gswip_priv *priv,
+@@ -2129,6 +2549,7 @@
+ 	debugfs_create_file_unsafe("path", 0600, rt->dir, rt, &rt_path_fops);
+ 	debugfs_create_file("sessions", 0600, rt->dir, rt, &rt_sessions_fops);
+ 	debugfs_create_file("qos", 0400, rt->dir, rt, &rt_qos_fops);
++	debugfs_create_file("wan_queue", 0400, rt->dir, rt, &rt_wan_fops);
+ 
+ 	rt->cbm_registered = !gswip_xrx500_cbm_rt_register(&rt_cbm_ops, rt);
+ 	if (!rt->cbm_registered)
+@@ -2152,10 +2573,12 @@
+ 	debugfs_remove_recursive(rt->dir);
+ 
+ 	mutex_lock(&rt->lock);
++	rt->wan.want = false;
+ 	if (rt->enabled)
+ 		rt_disable(rt);
+ 	if (rt->qos.on)
+ 		rt_qos_off(rt);
++	rt_wan_sync(rt);
+ 	mutex_unlock(&rt->lock);
+ 
+ 	kvfree(rt);
+@@ -2178,6 +2601,10 @@
+ 	rt->vlan_on = false;
+ 	rt->qos_again |= rt->qos.on;
+ 	rt->qos.on = false;
++	if (rt->wan.on)
++		gswip_xrx500_cbm_wan_redirect(false);
++	rt->wan.on = false;
++	rt->wan.saved = false;
+ 	rt_shadow_clear(rt);
+ 	mutex_unlock(&rt->lock);
+ }
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -736,6 +736,10 @@
+ static DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
+ static DEFINE_SPINLOCK(xrx500_cbm_tmu_lock);
+ 
++/* For the routing module and the WLAN driver, see linux/xrx500_dc.h */
++DEFINE_SPINLOCK(xrx500_pmac_tbl_lock);
++EXPORT_SYMBOL_GPL(xrx500_pmac_tbl_lock);
++
+ /*
+  * Take ownership of the buffer manager: seed both segment pools, program the
+  * pool bases and enable both managers. Off by default, because the shipped
+@@ -1750,6 +1754,11 @@
+  */
+ /* Whether the WAN port has queues for more than one class now */
+ static bool xrx500_cbm_qos_tx;
++
++/* What byte 4 of the switch header of a frame to the WAN port has to say now, see
++ * gswip_xrx500_cbm_wan_redirect()
++ */
++static u8 xrx500_cbm_wan_mark;
+ 
+ /* What a rule set with "meta priority" for a class; major 1 as for a qdisc */
+ #define XRX500_CBM_PRIO_URGENT		0x10001U
+@@ -1891,18 +1900,20 @@
+ {
+ 	struct netdev_queue *txq = netdev_get_tx_queue(priv->ndev, queue);
+ 	u32 segs = skb->len / skb_shinfo(skb)->gso_size + 1;
+-	u8 class = 0;
++	u8 class = 0, mark = 0;
+ 
+ 	if (xrx500_cbm_free_segs(priv) < segs + XRX500_CBM_TSO_RESERVE) {
+ 		scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock)
+ 			xrx500_cbm_tx_wait(priv, txq);
+ 		return NETDEV_TX_BUSY;
+ 	}
+-	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN)
++	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN) {
+ 		class = xrx500_cbm_tx_class(skb);
++		mark = READ_ONCE(xrx500_cbm_wan_mark);
++	}
+ 
+ 	switch (xrx500_tso_xmit(priv->tso, skb, txq, xrx500_cbm_tx_dw1(eg),
+-				class)) {
++				class, mark)) {
+ 	case 0:
+ 		return NETDEV_TX_OK;
+ 	case -EBUSY:
+@@ -2015,8 +2026,10 @@
+ 		priv->stats.csum++;
+ 	}
+ 	/* the low half of byte 2 of the switch header, which the tagger left 0 */
+-	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN)
++	if (eg->dp_port == GSWIP_XRX500_RT_PORT_WAN) {
+ 		buf[XRX500_CBM_TX_OFFSET + 2] |= xrx500_cbm_tx_class(skb);
++		buf[XRX500_CBM_TX_OFFSET + 4] |= READ_ONCE(xrx500_cbm_wan_mark);
++	}
+ 
+ 	/*
+ 	 * The segment pool is a reserved region carried with no kernel page
+@@ -3135,6 +3148,9 @@
+ 	u64 bulk_bytes;		/* from here on a session is bulk; 0: never */
+ 	int err;		/* of the last attempt to set it up */
+ } xrx500_cbm_qos;
++
++/* Written under xrx500_cbm_rt_lock, see xrx500_cbm_wan_buffer_set() */
++static unsigned int xrx500_cbm_wan_buffer;
+ 
+ /* caller holds xrx500_cbm_rt_lock */
+ static struct xrx500_wlan *xrx500_wlan_get(int i)
+@@ -3212,6 +3228,8 @@
+ 	} else {
+ 		xrx500_cbm_rt_ops = ops;
+ 		xrx500_cbm_rt_ctx = ctx;
++		if (ops->wan_queue)
++			ops->wan_queue(ctx, xrx500_cbm_wan_buffer);
+ 	}
+ 	mutex_unlock(&xrx500_cbm_rt_lock);
+ 
+@@ -3949,6 +3967,127 @@
+ module_param_cb(qos, &xrx500_cbm_qos_param_ops, NULL, 0644);
+ MODULE_PARM_DESC(qos, "hardware QoS: \"UP DOWN [BULK]\" in kbit/s and MiB, or \"off\"");
+ 
++/* ---- uploads that wait in memory ---- */
++
++/*
++ * A frame that the routing engine sends to the WAN port waits in the switch, and
++ * that has room for little. The radio of 5 GHz delivers in bursts that are longer,
++ * and what does not fit is lost. The vendor's firmware lets these frames take a
++ * way round: the first time the port redirects them to the packet MAC, they go to
++ * the queue in memory that the processor's frames wait in, and from there to the
++ * port again, this time with a mark in the header that says so. The switch part of
++ * it is in the routing module.
++ *
++ * The queue's limit for frames of no colour, which is what these are, is 32
++ * buffers. That is less than one burst, so it has to grow, too.
++ */
++#define XRX500_CBM_WAN_BUFFER_MIN	64
++#define XRX500_CBM_WAN_BUFFER_MAX	1024
++
++/* 0: as the driver sets up every queue */
++static void xrx500_cbm_wan_queue_len(unsigned int buffers)
++{
++	u32 qid = xrx500_cbm_egress_wan[0].tmu_qid;
++	u32 units = buffers / 8;
++	u32 lo = max_t(u32, TMU_QTHT1_DEFAULT, units / 2);
++	u32 hi = max_t(u32, TMU_QTHT2_DEFAULT, units);
++	u32 qtht[5];
++	int err;
++
++	err = xrx500_tmu_queue_thresholds_get(qid, qtht);
++	if (!err) {
++		qtht[1] = lo << 16 | lo;
++		qtht[2] = hi << 16 | hi;
++		qtht[4] = units ? units << 16 | units :
++			  TMU_QTHT4_1_DEFAULT << 16 | TMU_QTHT4_0_DEFAULT;
++		err = xrx500_tmu_queue_thresholds_set(qid, qtht);
++	}
++	if (err)
++		pr_warn("xrx500-cbm: length of the WAN queue not set: %d\n", err);
++}
++
++/* The processor's frames have been through memory already. Without the mark they
++ * would do it twice.
++ */
++void gswip_xrx500_cbm_wan_redirect(bool on)
++{
++	xrx500_cbm_wan_queue_len(on ? READ_ONCE(xrx500_cbm_wan_buffer) : 0);
++	WRITE_ONCE(xrx500_cbm_wan_mark, on ? PMAC_TX4_REDIRECT : 0);
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_cbm_wan_redirect);
++
++/* The processor goes on to fill the queue, so count what leaves it. A line of
++ * 10 Mbit/s needs more than a second for a full one.
++ */
++void gswip_xrx500_cbm_wan_drain(void)
++{
++	u32 qid = xrx500_cbm_egress_wan[0].tmu_qid;
++	void __iomem *cnt = g_cbm_qdqcnt_base;
++	u32 first = cnt ? cbm_r32(cnt, qid * 4) : 0;
++	int before = xrx500_tmu_queue_occupancy(qid);
++	unsigned int i;
++
++	if (before < 0)
++		before = XRX500_CBM_WAN_BUFFER_MAX;
++	for (i = 0; before && i < 150; i++) {
++		msleep(10);
++		if (cnt && cbm_r32(cnt, qid * 4) - first >= (u32)before)
++			break;
++		if (!xrx500_tmu_queue_occupancy(qid))
++			break;
++	}
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_cbm_wan_drain);
++
++int gswip_xrx500_cbm_wan_waiting(void)
++{
++	return xrx500_tmu_queue_occupancy(xrx500_cbm_egress_wan[0].tmu_qid);
++}
++EXPORT_SYMBOL_GPL(gswip_xrx500_cbm_wan_waiting);
++
++static int xrx500_cbm_wan_buffer_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	unsigned int n;
++	int err;
++
++	err = kstrtouint(val, 0, &n);
++	if (err)
++		return err;
++	if (n && (n < XRX500_CBM_WAN_BUFFER_MIN ||
++		  n > XRX500_CBM_WAN_BUFFER_MAX))
++		return -ERANGE;
++
++	mutex_lock(&xrx500_cbm_rt_lock);
++	WRITE_ONCE(xrx500_cbm_wan_buffer, n);
++	/* before the switch driver is there it is applied later */
++	if (xrx500_cbm_rt_ops && xrx500_cbm_rt_ops->wan_queue)
++		err = xrx500_cbm_rt_ops->wan_queue(xrx500_cbm_rt_ctx, n);
++	/* only the length is another one */
++	if (n && READ_ONCE(xrx500_cbm_wan_mark))
++		xrx500_cbm_wan_queue_len(n);
++	mutex_unlock(&xrx500_cbm_rt_lock);
++
++	return err;
++}
++
++static int xrx500_cbm_wan_buffer_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int n = READ_ONCE(xrx500_cbm_wan_buffer);
++
++	if (!n)
++		return sysfs_emit(buf, "0\n");
++	return sysfs_emit(buf, "%u %s\n", n, READ_ONCE(xrx500_cbm_wan_mark) ?
++			  "active" : "not active");
++}
++
++static const struct kernel_param_ops xrx500_cbm_wan_buffer_ops = {
++	.set = xrx500_cbm_wan_buffer_set,
++	.get = xrx500_cbm_wan_buffer_get,
++};
++module_param_cb(wan_buffer, &xrx500_cbm_wan_buffer_ops, NULL, 0644);
++MODULE_PARM_DESC(wan_buffer, "let offloaded uploads wait in memory, up to this many buffers (64 to 1024, 0: off). Not while QoS is on, nor from the first offloaded flow of a WAN VLAN on until offload is switched off");
++
+ /* caller holds xrx500_cbm_rt_lock */
+ static int xrx500_cbm_flow_destroy(struct flow_cls_offload *f)
+ {
+--- a/drivers/net/ethernet/lantiq/xrx500-tso.c
++++ b/drivers/net/ethernet/lantiq/xrx500-tso.c
+@@ -459,7 +459,7 @@
+ }
+ 
+ int xrx500_tso_xmit(struct xrx500_tso *t, struct sk_buff *skb,
+-		    struct netdev_queue *txq, u32 dw1, u8 class)
++		    struct netdev_queue *txq, u32 dw1, u8 class, u8 mark)
+ {
+ 	struct tso_job j = { .dw1 = dw1, .mss = skb_shinfo(skb)->gso_size };
+ 	u32 noff = skb_network_offset(skb), toff, hl, len, cut, segs;
+@@ -502,6 +502,7 @@
+ 
+ 	memcpy(h, skb->data, hl);
+ 	h[2] |= class;
++	h[4] |= mark;
+ 	th = (struct tcphdr *)(h + toff);
+ 	split = th->psh || th->fin;
+ 	if (split) {
+--- a/drivers/net/ethernet/lantiq/xrx500-tso.h
++++ b/drivers/net/ethernet/lantiq/xrx500-tso.h
+@@ -18,6 +18,7 @@
+ #define PMAC_TX1_IP_WORDS		3	/* byte 1, shift: IP header length */
+ #define PMAC_TX1_IPV6			BIT(1)
+ #define PMAC_TX1_UDP			BIT(0)
++#define PMAC_TX4_REDIRECT		BIT(6)	/* byte 4: has been redirected */
+ 
+ struct xrx500_tso_stats {
+ 	u64 jobs, segs, bytes;
+@@ -47,10 +48,11 @@
+ /*
+  * 0: taken, @txq is stopped until the engine is done. -EBUSY: working on
+  * another one, @txq is stopped as well. Anything else: the skb is still the
+- * caller's and will not work here.
++ * caller's and will not work here. @class and @mark go into bytes 2 and 4 of
++ * the switch header.
+  */
+ int xrx500_tso_xmit(struct xrx500_tso *t, struct sk_buff *skb,
+-		    struct netdev_queue *txq, u32 dw1, u8 class);
++		    struct netdev_queue *txq, u32 dw1, u8 class, u8 mark);
+ void xrx500_tso_get_stats(struct xrx500_tso *t, struct xrx500_tso_stats *s);
+ 
+ /* dma/hdma.c: a channel of the engine's DMA controller, reset and started */
+--- a/include/linux/gswip_xrx500_rt.h
++++ b/include/linux/gswip_xrx500_rt.h
+@@ -106,6 +106,9 @@
+  * @session_class: move a session to the queues of another class
+  * @qos: set up the queues; may sleep for some 50 ms. Sessions keep the class
+  *	they have: tell @session_class again for each after it
++ * @wan_queue: let the frames of sessions to the WAN port wait in memory or not.
++ *	Only a wish: the module does it while nothing speaks against it and
++ *	tells with gswip_xrx500_cbm_wan_redirect(). May sleep for 1.5 seconds
+  *
+  * @ctx is the module's own state, passed back on every call.
+  */
+@@ -117,12 +120,21 @@
+ 	int (*enable)(void *ctx, bool on);
+ 	int (*session_class)(void *ctx, unsigned int handle, u8 qos_class);
+ 	int (*qos)(void *ctx, const struct gswip_xrx500_rt_qos *cfg);
++	int (*wan_queue)(void *ctx, bool on);
+ };
+ 
+ #if IS_ENABLED(CONFIG_INTEL_XRX500_CBM_CONDUIT)
+ int gswip_xrx500_cbm_rt_register(const struct gswip_xrx500_rt_ops *ops,
+ 				 void *ctx);
+ void gswip_xrx500_cbm_rt_unregister(void);
++/* The WAN port redirects the frames now that do not say they have been through
++ * memory, or is about to stop it.
++ */
++void gswip_xrx500_cbm_wan_redirect(bool on);
++/* Wait until the frames have left that wait for the WAN port in memory now */
++void gswip_xrx500_cbm_wan_drain(void);
++/* Frames that wait for the WAN port in memory, or a negative errno */
++int gswip_xrx500_cbm_wan_waiting(void);
+ #else
+ static inline int
+ gswip_xrx500_cbm_rt_register(const struct gswip_xrx500_rt_ops *ops, void *ctx)
+@@ -131,6 +143,9 @@
+ }
+ 
+ static inline void gswip_xrx500_cbm_rt_unregister(void) { }
++static inline void gswip_xrx500_cbm_wan_redirect(bool on) { }
++static inline void gswip_xrx500_cbm_wan_drain(void) { }
++static inline int gswip_xrx500_cbm_wan_waiting(void) { return -EOPNOTSUPP; }
+ #endif
+ 
+ #endif /* __LINUX_GSWIP_XRX500_RT_H */
+--- a/include/linux/xrx500_dc.h
++++ b/include/linux/xrx500_dc.h
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/netdevice.h>
++#include <linux/spinlock_types.h>
+ #include <linux/types.h>
+ 
+ struct flow_cls_offload;
+@@ -35,6 +36,12 @@
+ extern void __iomem *g_cbm_fsqm_base[2];
+ extern void __iomem *g_cbm_dma_desc_base;
+ 
++/*
++ * The packet MAC tables of the routing macro have one set of address and value
++ * registers. Whoever uses them holds this, with interrupts off.
++ */
++extern spinlock_t xrx500_pmac_tbl_lock;
++
+ /* ---- Frames from the CPU into a buffer manager queue (conduit) ---- */
+ 
+ #define XRX500_CBM_DW1_CLASS		GENMASK(3, 0)
