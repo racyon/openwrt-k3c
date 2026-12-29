@@ -154,6 +154,7 @@ struct wav500_priv;
 struct wav500_dc;
 struct wav500_dc_flow;
 struct wav500_dc_l2;
+struct wav500_link;
 
 struct wav500_vif {
 	struct wireless_dev wdev;
@@ -166,6 +167,7 @@ struct wav500_vif {
 	bool wmm_set;
 	bool ap_started;
 	bool no_11b;	/* its stations get no 802.11b rates, see rates_11b */
+	struct wav500_link *link;	/* client only, see wav500_sta.c */
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
 	size_t beacon_alloc_len;
@@ -456,6 +458,21 @@ static inline void wav500_irq_kill(struct wav500_priv *priv)
 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
 }
 
+/* a client interface: its one station is the access point it joins */
+static inline bool wav500_vif_is_client(const struct wav500_vif *vif)
+{
+	return vif->wdev.iftype == NL80211_IFTYPE_STATION;
+}
+
+static inline bool wav500_vap_is_client(const struct wav500_priv *priv,
+					u8 vap_id)
+{
+	const struct wav500_vif *vif = vap_id < WAV500_MAX_VAPS ?
+				       READ_ONCE(priv->vifs[vap_id]) : NULL;
+
+	return vif && wav500_vif_is_client(vif);
+}
+
 /* wav500_ipc.c */
 int wav500_chi_parse(struct wav500_priv *priv);
 void wav500_ipc_poll_rx(struct wav500_priv *priv);
@@ -488,6 +505,7 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 			   const u8 *bssid, const u8 *ssid, size_t ssid_len,
 			   u16 beacon_int);
+int wav500_umi_activate_sta(struct wav500_priv *priv, u8 vap_id, const u8 *mac);
 int wav500_heard_rssi(struct wav500_priv *priv, const u8 *mac);
 void wav500_umi_set_max_mpdu(struct wav500_priv *priv);
 bool wav500_drop_11b(struct wav500_priv *priv);
@@ -666,7 +684,8 @@ int wav500_sta_touch_rx(struct wav500_priv *priv, u8 hw_vap_id, u8 hw_sid,
 			u32 len, __be16 proto, bool *auth_out);
 
 /* wav500_cfg.c */
-extern const struct cfg80211_ops wav500_cfg80211_ops;
+const struct cfg80211_ops *wav500_cfg_ops(void);
+bool wav500_cfg_client(void);	/* is the client role offered? */
 int wav500_cfg_init_wiphy(struct wav500_priv *priv);
 int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
@@ -674,5 +693,58 @@ void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
 bool wav500_any_ap_started(struct wav500_priv *priv);
 /* the VAP an interface of this radio is, or -ENODEV */
 int wav500_netdev_vap(struct wav500_priv *priv, const struct net_device *dev);
+/* shared with the client role */
+int wav500_radio_up(struct wav500_priv *priv, u32 freq, u8 width,
+		    u32 center_freq, bool *turned_on);
+void wav500_radio_off(struct wav500_priv *priv);
+void wav500_cfg_full_antennas(struct wav500_priv *priv);
+void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+			u16 sid);
+void wav500_vif_clear_igtk(struct wav500_vif *vif);
+bool wav500_bip_ok(struct wav500_vif *vif, const u8 *f, size_t len);
+
+/* wav500_sta.c, the client role; vif->link is NULL for an access point */
+enum wav500_link_state {
+	WAV500_LINK_IDLE,
+	WAV500_LINK_AUTH,
+	WAV500_LINK_ASSOC,
+	WAV500_LINK_UP,
+};
+
+int wav500_sta_open(struct wav500_vif *vif);
+void wav500_sta_stop(struct wav500_vif *vif);
+int wav500_sta_auth(struct wiphy *wiphy, struct net_device *dev,
+		    struct cfg80211_auth_request *req);
+int wav500_sta_assoc(struct wiphy *wiphy, struct net_device *dev,
+		     struct cfg80211_assoc_request *req);
+int wav500_sta_deauth(struct wiphy *wiphy, struct net_device *dev,
+		      struct cfg80211_deauth_request *req);
+int wav500_sta_disassoc(struct wiphy *wiphy, struct net_device *dev,
+			struct cfg80211_disassoc_request *req);
+/* NAPI; true: taken */
+bool wav500_sta_rx_mgmt(struct wav500_priv *priv, const u8 *f, size_t len,
+			int rssi_dbm);
+/* data path, no lock */
+int wav500_sta_tx_sid(const struct wav500_vif *vif, u16 *sid,
+		      bool *authorized);
+/* false: our own echo */
+bool wav500_sta_rx_ok(const struct wav500_vif *vif, const u8 *eth);
+void wav500_sta_rx_nosid(struct wav500_priv *priv, u8 vap_id, u8 sid);
+int wav500_sta_peer_sid(const struct wav500_vif *vif, const u8 *da, u16 *sid);
+bool wav500_sta_is_up(const struct wav500_vif *vif);
+/* an AP is started or a client interface is open */
+bool wav500_any_vif_active(struct wav500_priv *priv);
+bool wav500_sta_has_peer(struct wav500_priv *priv);
+bool wav500_sta_waiting(struct wav500_priv *priv);
+bool wav500_sta_radio_settled(struct wav500_priv *priv);
+void wav500_sta_tx_queued(struct wav500_vif *vif, u32 slot, const u8 *buf,
+			  bool eapol);
+void wav500_sta_tx_done(struct wav500_vif *vif, u32 slot);
+void wav500_sta_wait_tx(struct wav500_vif *vif);
+void wav500_sta_key_installed(struct wav500_vif *vif);
+void wav500_sta_ap_starting(struct wav500_priv *priv, u32 freq, u8 width,
+			    u32 center_freq);
+void wav500_sta_fw_dead(struct wav500_priv *priv);
+extern struct device_attribute dev_attr_uplink;
 
 #endif /* _WAV500_H_ */

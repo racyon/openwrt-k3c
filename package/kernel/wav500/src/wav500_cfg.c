@@ -11,6 +11,7 @@
  */
 
 #include <crypto/aes.h>
+#include <crypto/utils.h>
 #include <linux/etherdevice.h>
 #include <linux/icmpv6.h>
 #include <linux/ieee80211.h>
@@ -76,6 +77,10 @@ static struct ieee80211_channel wav500_5ghz_channels[] = {
 static bool dfs_channels;
 module_param(dfs_channels, bool, 0444);
 MODULE_PARM_DESC(dfs_channels, "offer the DFS channels 52-144 (radar handling untested: N)");
+
+static bool client = true;
+module_param(client, bool, 0444);
+MODULE_PARM_DESC(client, "offer the client (station) role, to join another access point (Y)");
 
 /*
  * A station that does not hear that the access point goes away stays
@@ -216,6 +221,16 @@ static int wav500_ndo_open(struct net_device *ndev)
 			napi_schedule(&priv->napi);
 	}
 	priv->open_vifs++;
+	if (wav500_vif_is_client(vif)) {
+		wiphy_lock(priv->wiphy);
+		ret = wav500_sta_open(vif);
+		wiphy_unlock(priv->wiphy);
+		if (ret) {
+			if (--priv->open_vifs == 0)
+				napi_disable(&priv->napi);
+			return ret;
+		}
+	}
 	netif_start_queue(ndev);
 	return 0;
 }
@@ -237,6 +252,7 @@ static int wav500_ndo_stop(struct net_device *ndev)
 		wiphy_delayed_work_cancel(priv->wiphy, &priv->scan_work);
 		wav500_scan_finish(priv, true);
 	}
+	wav500_sta_stop(vif);
 	wiphy_unlock(priv->wiphy);
 
 	if (priv->open_vifs > 0 && --priv->open_vifs == 0)
@@ -316,14 +332,16 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 	u32 len = skb->len;
 	int ret;
 
-	if (!priv->dp_inited || !vif->ap_started) {
+	if (!priv->dp_inited ||
+	    !(vif->ap_started || wav500_sta_is_up(vif))) {
 		wav500_dma_tx_flush_db(priv);
 		ndev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
 
-	if (unlikely(wav500_is_group_query(skb)))
+	/* a client has one peer, which gets every group frame as it is */
+	if (vif->ap_started && unlikely(wav500_is_group_query(skb)))
 		wav500_group_query_to_stas(vif, skb);
 
 	ret = wav500_dma_tx_data(priv, vif->vap_id, skb, xmit_more);
@@ -486,6 +504,13 @@ static int wav500_cfg_change_virtual_intf(struct wiphy *wiphy,
 	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION)
 		return -EOPNOTSUPP;
 
+	/* the VAP in the firmware is of one kind */
+	if (type != vif->wdev.iftype) {
+		if (netif_running(dev))
+			return -EBUSY;
+		if (vif->vap_added || vif->vap_activated)
+			wav500_umi_teardown_vap(vif->priv, vif->vap_id);
+	}
 	vif->wdev.iftype = type;
 	return 0;
 }
@@ -522,9 +547,6 @@ bool wav500_cfg_radio_settled(struct wav500_priv *priv)
 	       wav500_any_ap_started(priv);
 }
 
-static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
-			       const u8 *mac, u16 sid);
-
 /* The power limit of a channel: what the regulatory domain allows, lowered by
  * the user's txpower. The reduction for heat is a separate thing (an offset
  * below this limit, SET_TX_PWR_LIM in dB), so neither replaces the other.
@@ -536,6 +558,98 @@ static int wav500_txpower_limit(struct wav500_priv *priv,
 	int user = READ_ONCE(priv->user_txpower_dbm);
 
 	return user && user < dbm ? user : dbm;
+}
+
+/*
+ * The radio on and on this channel, for an access point as for a client.
+ * @turned_on is set if it was off, for the caller's rollback.
+ */
+int wav500_radio_up(struct wav500_priv *priv, u32 freq, u8 width,
+		    u32 center_freq, bool *turned_on)
+{
+	u8 ch = (u8)ieee80211_frequency_to_channel(freq);
+	bool need_chan_set;
+	int ret;
+
+	need_chan_set = !priv->radio_on ||
+			priv->op_freq != freq ||
+			priv->op_width != width ||
+			priv->op_cf1 != center_freq;
+
+	if (!priv->radio_on) {
+		ret = wav500_umi_set_radio_mode(priv, true);
+		if (ret)
+			return ret;
+		*turned_on = true;
+		msleep(200);
+
+		if (!priv->calibrated) {
+			ret = wav500_umi_calibrate(priv, ch, width);
+			if (ret)
+				return ret;
+
+			WRITE_ONCE(priv->radio_on, true);
+			priv->calibrated = true;
+		} else {
+			WRITE_ONCE(priv->radio_on, true);
+		}
+		wav500_umi_set_antennas(priv, priv->cur_tx_ant ?: priv->ant_mask,
+					priv->cur_rx_ant ?: priv->ant_mask);
+		if (READ_ONCE(priv->tx_power_offset))
+			wav500_umi_set_tx_power_offset(priv,
+				READ_ONCE(priv->tx_power_offset));
+	}
+
+	if (need_chan_set) {
+		struct ieee80211_channel *ch_obj =
+			ieee80211_get_channel(priv->wiphy, freq);
+
+		wav500_umi_set_tpc_config(priv,
+					  wav500_txpower_limit(priv, ch_obj));
+		wav500_umi_set_tpc_gen5(priv, ch);
+
+		ret = wav500_umi_set_chan(priv, freq, width, center_freq);
+		if (ret)
+			return ret;
+
+		priv->op_freq = freq;
+		priv->op_width = width;
+		priv->op_cf1 = center_freq;
+
+		if (ch_obj && (ch_obj->flags & IEEE80211_CHAN_RADAR)) {
+			if (!priv->radar_enabled)
+				wav500_umi_enable_radar(priv, true);
+		} else if (priv->radar_enabled) {
+			wav500_umi_enable_radar(priv, false);
+		}
+	}
+	return 0;
+}
+
+/* nothing is left on the radio */
+void wav500_radio_off(struct wav500_priv *priv)
+{
+	if (wav500_dc_of(priv))
+		wav500_dc_leave_idle(priv);
+	WRITE_ONCE(priv->radio_on, false);
+	if (priv->fw_ready) {
+		if (priv->radar_enabled)
+			wav500_umi_enable_radar(priv, false);
+		wav500_umi_set_radio_mode(priv, false);
+	}
+}
+
+/*
+ * Back to all chains where the power saving has taken some. It runs only with
+ * an access point, so nothing would give them back to a client alone.
+ */
+void wav500_cfg_full_antennas(struct wav500_priv *priv)
+{
+	if (!priv->coc_enabled || !priv->fw_ready || !priv->radio_on ||
+	    (priv->cur_tx_ant == priv->ant_mask &&
+	     priv->cur_rx_ant == priv->ant_mask))
+		return;
+	wav500_umi_set_antennas(priv, priv->ant_mask, priv->ant_mask);
 }
 
 static int wav500_cfg_set_tx_power(struct wiphy *wiphy,
@@ -573,8 +687,6 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	u32 freq = priv->is_5ghz ? 5180 : 2437;
 	u32 center_freq = freq;
 	u8 width = 0;
-	u8 ch;
-	bool need_chan_set;
 	int ret;
 
 	/* Serialize against an in-flight scan or CAC before touching SET_CHAN /
@@ -596,7 +708,8 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		center_freq = settings->chandef.center_freq1 ?: freq;
 		width = wav500_nl_width_to_umi(settings->chandef.width);
 	}
-	ch = (u8)ieee80211_frequency_to_channel(freq);
+
+	wav500_sta_ap_starting(priv, freq, width, center_freq);
 
 	/* not started yet: a rule left for this number goes */
 	wav500_dc_l2_vaps(priv);
@@ -631,58 +744,9 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		activated_vap = true;
 	}
 
-	need_chan_set = !priv->radio_on ||
-			priv->op_freq != freq ||
-			priv->op_width != width ||
-			priv->op_cf1 != center_freq;
-
-	if (!priv->radio_on) {
-		ret = wav500_umi_set_radio_mode(priv, true);
-		if (ret)
-			goto err_rollback;
-		turned_radio_on = true;
-		msleep(200);
-
-		if (!priv->calibrated) {
-			ret = wav500_umi_calibrate(priv, ch, width);
-			if (ret)
-				goto err_rollback;
-
-			WRITE_ONCE(priv->radio_on, true);
-			priv->calibrated = true;
-		} else {
-			WRITE_ONCE(priv->radio_on, true);
-		}
-		wav500_umi_set_antennas(priv, priv->cur_tx_ant ?: priv->ant_mask,
-					priv->cur_rx_ant ?: priv->ant_mask);
-		if (READ_ONCE(priv->tx_power_offset))
-			wav500_umi_set_tx_power_offset(priv,
-				READ_ONCE(priv->tx_power_offset));
-	}
-
-	if (need_chan_set) {
-		struct ieee80211_channel *ch_obj =
-			ieee80211_get_channel(priv->wiphy, freq);
-
-		wav500_umi_set_tpc_config(priv,
-					  wav500_txpower_limit(priv, ch_obj));
-		wav500_umi_set_tpc_gen5(priv, ch);
-
-		ret = wav500_umi_set_chan(priv, freq, width, center_freq);
-		if (ret)
-			goto err_rollback;
-
-		priv->op_freq = freq;
-		priv->op_width = width;
-		priv->op_cf1 = center_freq;
-
-		if (ch_obj && (ch_obj->flags & IEEE80211_CHAN_RADAR)) {
-			if (!priv->radar_enabled)
-				wav500_umi_enable_radar(priv, true);
-		} else if (priv->radar_enabled) {
-			wav500_umi_enable_radar(priv, false);
-		}
-	}
+	ret = wav500_radio_up(priv, freq, width, center_freq, &turned_radio_on);
+	if (ret)
+		goto err_rollback;
 
 	priv->beacon_interval = settings->beacon_interval ?: 100;
 
@@ -752,7 +816,7 @@ static int wav500_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	return 0;
 }
 
-static void wav500_vif_clear_igtk(struct wav500_vif *vif)
+void wav500_vif_clear_igtk(struct wav500_vif *vif)
 {
 	unsigned long flags;
 
@@ -801,14 +865,11 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	wav500_umi_teardown_vap(priv, vif->vap_id);
 
 	if (!wav500_any_ap_started(priv)) {
-		if (wav500_dc_of(priv))
-			wav500_dc_leave_idle(priv);
-		WRITE_ONCE(priv->radio_on, false);
-		if (priv->fw_ready) {
-			if (priv->radar_enabled)
-				wav500_umi_enable_radar(priv, false);
-			wav500_umi_set_radio_mode(priv, false);
-		}
+		/* a client stays on the radio */
+		if (wav500_any_vif_active(priv))
+			wav500_cfg_full_antennas(priv);
+		else
+			wav500_radio_off(priv);
 	}
 	return 0;
 }
@@ -906,13 +967,14 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 	if (priv->cac_active && priv->cac_ndev == ndev)
 		wav500_cac_abort(priv, true);
 	wav500_csa_cancel_vif(vif);
+	wav500_sta_stop(vif);	/* ndo_stop has done it */
 
 	if (vif->ap_started)
 		wav500_cfg_stop_ap(wiphy, ndev, 0);
 	else if (vif->vap_activated || vif->vap_added)
 		wav500_umi_teardown_vap(priv, vap_id);
 
-	if (!wav500_any_ap_started(priv) && priv->radio_on) {
+	if (!wav500_any_vif_active(priv) && priv->radio_on) {
 		WRITE_ONCE(priv->radio_on, false);
 		wav500_coc_stop(priv);
 		if (priv->fw_ready) {
@@ -954,9 +1016,14 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct wav500_vif *vif = netdev_priv(netdev);
 	struct wav500_priv *priv = vif->priv;
 	u16 sid = 0x3ffa;
+	int ret;
 
 	if (!priv->fw_ready || !vif->vap_added)
 		return -ENODEV;
+
+	/* message 4 of 4 has to be out before its key would encrypt it */
+	if (wav500_vif_is_client(vif))
+		wav500_sta_wait_tx(vif);
 
 	/* IEEE 802.11w broadcast management key (IGTK, key_idx 4..5) is handled
 	 * in software via BIP-CMAC-128; FW UMI_SET_KEY crashes on idx > 3.
@@ -991,8 +1058,11 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 		if (!mac_addr || wav500_sta_find_sid(priv, vif->vap_id, mac_addr, &sid))
 			return -ENOENT;
 	}
-	return wav500_umi_set_key(priv, vif->vap_id, sid, key_index,
-				  pairwise, params);
+	ret = wav500_umi_set_key(priv, vif->vap_id, sid, key_index,
+				 pairwise, params);
+	if (!ret && pairwise && wav500_vif_is_client(vif))
+		wav500_sta_key_installed(vif);
+	return ret;
 }
 
 static int wav500_cfg_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
@@ -1087,8 +1157,12 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct wireless_dev *wdev
 		int v;
 
 		for (v = 0; v < WAV500_MAX_VAPS; v++) {
-			if (!wav500_sta_find_sid(priv, (u8)v, mac, &sid))
-				wav500_del_one_sta(priv, (u8)v, mac, sid);
+			if (wav500_sta_find_sid(priv, (u8)v, mac, &sid))
+				continue;
+			/* the access point the client has joined stays */
+			if (wav500_vap_is_client(priv, (u8)v))
+				return -EBUSY;
+			wav500_del_one_sta(priv, (u8)v, mac, sid);
 		}
 	}
 
@@ -1136,6 +1210,9 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 		 */
 		if (wav500_sta_set_authorized(vif->priv, vif->vap_id, mac,
 					      auth))
+			return 0;
+		/* the client's peer has no entry in the L2 table */
+		if (wav500_vif_is_client(vif))
 			return 0;
 		if (!auth) {
 			wav500_dc_l2_sta_del(vif->priv, mac);
@@ -1232,8 +1309,8 @@ static void wav500_gone_work(struct wiphy *wiphy, struct wiphy_work *work)
 					 WAV500_GONE_INTERVAL);
 }
 
-static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
-			       const u8 *mac, u16 sid)
+void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
+			const u8 *mac, u16 sid)
 {
 	/* probe77: dc_leave keeps mixed mode for the others; dc_l2 has entries */
 	bool keep = wav500_dc_of(priv) && wav500_dc_leave_begin(priv);
@@ -1385,6 +1462,61 @@ static int wav500_aes128_cmac_bip(const u8 key[16],
 	return 0;
 }
 
+/*
+ * 802.11w: is this group addressed frame of the access point the client has
+ * joined signed with its IGTK, and newer than the last one?
+ */
+bool wav500_bip_ok(struct wav500_vif *vif, const u8 *f, size_t len)
+{
+	u8 aad[20], mmie[18], mic[8], key[16];
+	unsigned long flags;
+	u64 ipn = 0, last;
+	const u8 *tail;
+	__le16 aad_fc;
+	bool valid;
+	u16 key_idx;
+	int i, ret;
+
+	if (len < 24 + sizeof(mmie))
+		return false;
+	tail = f + len - sizeof(mmie);
+	if (tail[0] != WLAN_EID_MMIE || tail[1] != 16)
+		return false;
+	key_idx = get_unaligned_le16(tail + 2);
+	if (key_idx != 4 && key_idx != 5)
+		return false;
+	for (i = 0; i < 6; i++)
+		ipn |= (u64)tail[4 + i] << (8 * i);
+
+	spin_lock_irqsave(&vif->igtk_lock, flags);
+	valid = vif->igtk_valid[key_idx - 4];
+	last = vif->igtk_ipn[key_idx - 4];
+	memcpy(key, vif->igtk[key_idx - 4], sizeof(key));
+	spin_unlock_irqrestore(&vif->igtk_lock, flags);
+	if (!valid || ipn <= last) {
+		memzero_explicit(key, sizeof(key));
+		return false;
+	}
+
+	aad_fc = get_unaligned((const __le16 *)f) &
+		 ~cpu_to_le16(IEEE80211_FCTL_RETRY | IEEE80211_FCTL_PM |
+			      IEEE80211_FCTL_MOREDATA);
+	memcpy(aad, &aad_fc, 2);
+	memcpy(aad + 2, f + 4, 3 * ETH_ALEN);
+	memcpy(mmie, tail, 10);
+	memset(mmie + 10, 0, 8);
+	ret = wav500_aes128_cmac_bip(key, aad, f + 24,
+				     len - 24 - sizeof(mmie), mmie, mic);
+	memzero_explicit(key, sizeof(key));
+	if (ret || crypto_memneq(mic, tail + 10, sizeof(mic)))
+		return false;
+
+	spin_lock_irqsave(&vif->igtk_lock, flags);
+	vif->igtk_ipn[key_idx - 4] = ipn;
+	spin_unlock_irqrestore(&vif->igtk_lock, flags);
+	return true;
+}
+
 static bool wav500_is_robust_mgmt_bcast(const u8 *buf, size_t len)
 {
 	__le16 fc;
@@ -1421,13 +1553,19 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 {
 	struct wav500_vif *vif = container_of(wdev, struct wav500_vif, wdev);
 	struct wav500_priv *priv = vif->priv;
+	bool is_client = wav500_vif_is_client(vif);
 	u64 c;
 
 	if (!priv->dp_inited || !params->buf || !params->len)
 		return -ENODEV;
 
-	wav500_gone_mgmt_tx(vif, params->buf, params->len);
-	if (wav500_is_robust_mgmt_bcast(params->buf, params->len)) {
+	/* a client has no radio to send on before it has an access point */
+	if (is_client && !wav500_sta_has_peer(priv))
+		return -ENOTCONN;
+	if (!is_client)
+		wav500_gone_mgmt_tx(vif, params->buf, params->len);
+	if (!is_client &&
+	    wav500_is_robust_mgmt_bcast(params->buf, params->len)) {
 		unsigned long flags;
 		u8 key[16];
 		u64 ipn = 0;
@@ -1691,7 +1829,7 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 	if (priv->op_freq && priv->radio_on && priv->fw_ready)
 		wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
 				    priv->op_cf1);
-	else if (!wav500_any_ap_started(priv) && !priv->cac_active &&
+	else if (!wav500_any_vif_active(priv) && !priv->cac_active &&
 		 READ_ONCE(priv->radio_on)) {
 		WRITE_ONCE(priv->radio_on, false);
 		if (priv->fw_ready)
@@ -1770,7 +1908,7 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		 request ? request->n_channels : 0);
 	if (!priv->fw_ready)
 		return -EBUSY;
-	if (priv->scanning || priv->cac_active)
+	if (priv->scanning || priv->cac_active || wav500_sta_waiting(priv))
 		return -EBUSY;
 	if (!request || !request->n_channels)
 		return -EINVAL;
@@ -1808,7 +1946,11 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 			added_vap = true;
 		}
 		if (!svif || !svif->vap_activated) {
-			ret = wav500_umi_activate_ap(priv, svap, mac, "", 0, 100);
+			if (svif && wav500_vif_is_client(svif))
+				ret = wav500_umi_activate_sta(priv, svap, mac);
+			else
+				ret = wav500_umi_activate_ap(priv, svap, mac,
+							     "", 0, 100);
 			if (ret)
 				goto err_scan_rollback;
 			activated_vap = true;
@@ -2063,6 +2205,12 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 			wav500_scan_finish(priv, true);
 		}
 		wav500_cac_abort(priv, true);
+		/* a client cannot come along */
+		wav500_sta_ap_starting(priv,
+				       params->chandef.chan->center_freq,
+				       wav500_nl_width_to_umi(params->chandef.width),
+				       params->chandef.center_freq1 ?:
+				       params->chandef.chan->center_freq);
 	}
 
 	wav500_csa_free_vif_beacon(vif);
@@ -2334,7 +2482,7 @@ static void wav500_cfg_end_cac(struct wiphy *wiphy, struct net_device *dev,
 	if (dev->ieee80211_ptr &&
 	    link_id < ARRAY_SIZE(dev->ieee80211_ptr->links))
 		dev->ieee80211_ptr->links[link_id].cac_started = false;
-	if (!wav500_any_ap_started(priv) && READ_ONCE(priv->radio_on)) {
+	if (!wav500_any_vif_active(priv) && READ_ONCE(priv->radio_on)) {
 		WRITE_ONCE(priv->radio_on, false);
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
@@ -2386,6 +2534,21 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	[NL80211_IFTYPE_AP] = {
 		.tx = 0xffff,
 		.rx = 0xffff,
+	},
+};
+
+/* with the client role; rx: what mac80211 offers for a station */
+static const struct ieee80211_txrx_stypes
+wav500_mgmt_stypes_client[NUM_NL80211_IFTYPES] = {
+	[NL80211_IFTYPE_AP] = {
+		.tx = 0xffff,
+		.rx = 0xffff,
+	},
+	[NL80211_IFTYPE_STATION] = {
+		.tx = 0xffff,
+		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_AUTH >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
 	},
 };
 
@@ -2566,7 +2729,7 @@ static int wav500_cfg_set_antenna(struct wiphy *wiphy, int radio_idx,
 	if (!priv->fw_ready || !priv->radio_on)
 		return -ENETDOWN;
 	/* K3C: with stations there the firmware stops sending for good */
-	if (wav500_any_ap_started(priv))
+	if (wav500_any_ap_started(priv) || wav500_sta_has_peer(priv))
 		return -EBUSY;
 	return wav500_umi_set_antennas(priv, (u8)tx_ant, (u8)rx_ant);
 }
@@ -2581,39 +2744,64 @@ static int wav500_cfg_get_antenna(struct wiphy *wiphy, int radio_idx,
 	return 0;
 }
 
-const struct cfg80211_ops wav500_cfg80211_ops = {
-	.add_virtual_intf = wav500_cfg_add_virtual_intf,
-	.del_virtual_intf = wav500_cfg_del_virtual_intf,
-	.change_virtual_intf = wav500_cfg_change_virtual_intf,
-	.scan = wav500_cfg_scan,
-	.abort_scan = wav500_cfg_abort_scan,
-	.start_radar_detection = wav500_cfg_start_radar_detection,
-	.end_cac = wav500_cfg_end_cac,
-	.start_ap = wav500_cfg_start_ap,
-	.change_beacon = wav500_cfg_change_beacon,
-	.stop_ap = wav500_cfg_stop_ap,
-	.add_station = wav500_cfg_add_station,
-	.change_station = wav500_cfg_change_station,
-	.del_station = wav500_cfg_del_station,
-	.get_station = wav500_cfg_get_station,
-	.dump_station = wav500_cfg_dump_station,
-	.add_key = wav500_cfg_add_key,
-	.del_key = wav500_cfg_del_key,
-	.set_default_key = wav500_cfg_set_default_key,
-	.set_default_mgmt_key = wav500_cfg_set_default_mgmt_key,
-	.set_wiphy_params = wav500_cfg_set_wiphy_params,
+#define WAV500_COMMON_OPS \
+	.add_virtual_intf = wav500_cfg_add_virtual_intf, \
+	.del_virtual_intf = wav500_cfg_del_virtual_intf, \
+	.change_virtual_intf = wav500_cfg_change_virtual_intf, \
+	.scan = wav500_cfg_scan, \
+	.abort_scan = wav500_cfg_abort_scan, \
+	.start_radar_detection = wav500_cfg_start_radar_detection, \
+	.end_cac = wav500_cfg_end_cac, \
+	.start_ap = wav500_cfg_start_ap, \
+	.change_beacon = wav500_cfg_change_beacon, \
+	.stop_ap = wav500_cfg_stop_ap, \
+	.add_station = wav500_cfg_add_station, \
+	.change_station = wav500_cfg_change_station, \
+	.del_station = wav500_cfg_del_station, \
+	.get_station = wav500_cfg_get_station, \
+	.dump_station = wav500_cfg_dump_station, \
+	.add_key = wav500_cfg_add_key, \
+	.del_key = wav500_cfg_del_key, \
+	.set_default_key = wav500_cfg_set_default_key, \
+	.set_default_mgmt_key = wav500_cfg_set_default_mgmt_key, \
+	.set_wiphy_params = wav500_cfg_set_wiphy_params, \
+	.set_tx_power = wav500_cfg_set_tx_power, \
+	.get_tx_power = wav500_cfg_get_tx_power, \
+	.get_channel = wav500_cfg_get_channel, \
+	.dump_survey = wav500_cfg_dump_survey, \
+	.channel_switch = wav500_cfg_channel_switch, \
+	.set_antenna = wav500_cfg_set_antenna, \
+	.get_antenna = wav500_cfg_get_antenna, \
+	.mgmt_tx = wav500_cfg_mgmt_tx, \
+	.update_mgmt_frame_registrations = wav500_cfg_update_mgmt_frame_reg
+
+static const struct cfg80211_ops wav500_cfg80211_ops = {
+	WAV500_COMMON_OPS,
 	.connect = wav500_cfg_connect,
 	.disconnect = wav500_cfg_disconnect,
-	.set_tx_power = wav500_cfg_set_tx_power,
-	.get_tx_power = wav500_cfg_get_tx_power,
-	.get_channel = wav500_cfg_get_channel,
-	.dump_survey = wav500_cfg_dump_survey,
-	.channel_switch = wav500_cfg_channel_switch,
-	.set_antenna = wav500_cfg_set_antenna,
-	.get_antenna = wav500_cfg_get_antenna,
-	.mgmt_tx = wav500_cfg_mgmt_tx,
-	.update_mgmt_frame_registrations = wav500_cfg_update_mgmt_frame_reg,
 };
+
+/*
+ * With the client role: userspace does the MLME. No .connect and .disconnect,
+ * or cfg80211 would not call .deauth when the interface goes down.
+ */
+static const struct cfg80211_ops wav500_cfg80211_client_ops = {
+	WAV500_COMMON_OPS,
+	.auth = wav500_sta_auth,
+	.assoc = wav500_sta_assoc,
+	.deauth = wav500_sta_deauth,
+	.disassoc = wav500_sta_disassoc,
+};
+
+const struct cfg80211_ops *wav500_cfg_ops(void)
+{
+	return client ? &wav500_cfg80211_client_ops : &wav500_cfg80211_ops;
+}
+
+bool wav500_cfg_client(void)
+{
+	return client;
+}
 
 static void wav500_reg_notifier(struct wiphy *wiphy,
 				struct regulatory_request *request)
@@ -2658,6 +2846,25 @@ static const struct ieee80211_iface_combination wav500_if_comb[] = {
 	},
 };
 
+/* with the client role: one station beside the access points, one channel */
+static const struct ieee80211_iface_limit wav500_if_limits_client[] = {
+	{ .max = WAV500_MAX_VAPS, .types = BIT(NL80211_IFTYPE_AP) },
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
+};
+
+static const struct ieee80211_iface_combination wav500_if_comb_client[] = {
+	{
+		.limits = wav500_if_limits_client,
+		.n_limits = ARRAY_SIZE(wav500_if_limits_client),
+		.max_interfaces = WAV500_MAX_VAPS,
+		.num_different_channels = 1,
+		.radar_detect_widths = BIT(NL80211_CHAN_WIDTH_20_NOHT) |
+				       BIT(NL80211_CHAN_WIDTH_20) |
+				       BIT(NL80211_CHAN_WIDTH_40) |
+				       BIT(NL80211_CHAN_WIDTH_80),
+	},
+};
+
 int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 {
 	struct wiphy *wiphy = priv->wiphy;
@@ -2673,6 +2880,14 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	wiphy->mgmt_stypes = wav500_mgmt_stypes;
 	wiphy->cipher_suites = wav500_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(wav500_cipher_suites);
+	if (client) {
+		wiphy->interface_modes |= BIT(NL80211_IFTYPE_STATION);
+		wiphy->iface_combinations = wav500_if_comb_client;
+		wiphy->n_iface_combinations = ARRAY_SIZE(wav500_if_comb_client);
+		wiphy->mgmt_stypes = wav500_mgmt_stypes_client;
+		/* wpa_supplicant does SAE, over .auth */
+		wiphy->features |= NL80211_FEATURE_SAE;
+	}
 	wiphy->max_scan_ssids = 4;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy_delayed_work_init(&priv->scan_work, wav500_scan_work);

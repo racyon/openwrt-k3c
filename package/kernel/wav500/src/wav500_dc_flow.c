@@ -157,6 +157,11 @@ static int dc_flow_add(void *ctx, struct flow_cls_offload *cls,
 				 netdev_name(odev));
 		return -ENODEV;
 	}
+	/* what goes to the access point a client has joined stays with the CPU */
+	if (wav500_vap_is_client(f->priv, vap)) {
+		f->rejected++;
+		return -EOPNOTSUPP;
+	}
 	/* not -ENODEV: a station that is gone gets no session by any path */
 	if (wav500_sta_find_tx(f->priv, vap, flow->dmac, &sid, &auth) || !auth) {
 		f->rejected++;

@@ -525,6 +525,7 @@ int wav500_sta_touch_rx(struct wav500_priv *priv,
 			return hw_vap_id;
 		}
 	}
+	wav500_sta_rx_nosid(priv, hw_vap_id, hw_sid);
 	if (auth_out)
 		*auth_out = false;
 	return -1;
@@ -833,7 +834,11 @@ static void wav500_sta_link_timer(struct timer_list *t)
 		u32 tx_pkts = READ_ONCE(s->tx_pkts_since_rx);
 		int n;
 
-		if (!s->used || !READ_ONCE(s->authorized))
+		/* not the access point a client has joined: its silence is
+		 * not a station's
+		 */
+		if (!s->used || !READ_ONCE(s->authorized) ||
+		    wav500_vap_is_client(priv, s->vap_id))
 			continue;
 		if (s->asked) {
 			/* it has some time to answer */
@@ -1406,6 +1411,8 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 		ndev->stats.rx_dropped++;
 		return -EACCES;
 	}
+	if (!wav500_sta_rx_ok(vif, data))
+		return -EACCES;
 
 	skb = build_skb(seg_va, XRX500_CBM_ZC_SEG_SIZE);
 	if (unlikely(!skb)) {
@@ -1457,6 +1464,8 @@ static int wav500_deliver_eth_zc(struct wav500_priv *priv,
 		ndev->stats.rx_dropped++;
 		return -EACCES;
 	}
+	if (!wav500_sta_rx_ok(vif, data))
+		return -EACCES;
 
 	skb = napi_alloc_skb(&priv->napi, WAV500_RX_HDR_COPY);
 	if (unlikely(!skb)) {
@@ -1530,6 +1539,8 @@ void wav500_deliver_eth_frame(struct wav500_priv *priv,
 		vif->ndev->stats.rx_dropped++;
 		return;
 	}
+	if (!wav500_sta_rx_ok(vif, data))
+		return;
 	ndev = vif->ndev;
 
 	skb = use_gro ? napi_alloc_skb(&priv->napi, len) :
@@ -1638,8 +1649,12 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 					priv->mgmt_log_head++;
 					spin_unlock_irqrestore(&priv->mgmt_log_lock, lf);
 				}
-				if (priv->scanning && priv->scan_req &&
-				    priv->scan_chan_idx < priv->scan_req->n_channels) {
+				if (wav500_sta_rx_mgmt(priv,
+						       buf + WAV500_BSS_RX_HDR_LEN,
+						       flen, rssi_dbm)) {
+					/* the client's */
+				} else if (priv->scanning && priv->scan_req &&
+					   priv->scan_chan_idx < priv->scan_req->n_channels) {
 					const u8 *f = buf + WAV500_BSS_RX_HDR_LEN;
 					struct cfg80211_bss *bss = NULL;
 
@@ -1718,7 +1733,9 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 							struct wav500_vif *tv =
 								READ_ONCE(priv->vifs[v]);
 
-							if (!tv || !tv->ndev)
+							/* a client's frames are taken above */
+							if (!tv || !tv->ndev ||
+							    wav500_vif_is_client(tv))
 								continue;
 							if (wav500_ether_addr_equal(tv->ndev->dev_addr, f + 4) ||
 							    wav500_ether_addr_equal(tv->ndev->dev_addr, f + 16)) {
@@ -1728,7 +1745,7 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 						}
 						if (!target)
 							target = READ_ONCE(priv->primary_vif);
-						if (target)
+						if (target && !wav500_vif_is_client(target))
 							cfg80211_rx_mgmt(&target->wdev, freq,
 									 sig_mbm, f, flen, 0);
 					}
@@ -1805,6 +1822,8 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 				cfg80211_mgmt_tx_status(&vif->wdev, cookie,
 							fbuf, flen, true,
 							GFP_ATOMIC);
+			if (vif)
+				wav500_sta_tx_done(vif, idx);
 			clear_bit(idx, ring->in_use);
 		}
 		consumed++;
@@ -2200,6 +2219,8 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 				bool is_eapol, u64 cookie)
 {
 	struct wav500_dp_ring *ring = &priv->bss_tx_ring;
+	struct wav500_vif *vif = wav500_vif_by_vap_strict(priv, vap_id);
+	bool client = vif && wav500_vif_is_client(vif);
 	struct wav500_hd hd = { };
 	dma_addr_t dma;
 	u32 w0, slot;
@@ -2212,14 +2233,17 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 	if (is_eapol) {
 		if (len < ETH_HLEN || is_multicast_ether_addr(buf))
 			return -EINVAL;
-		if (wav500_sta_find_sid(priv, vap_id, buf, &sid))
+		if (client ? wav500_sta_peer_sid(vif, NULL, &sid) :
+			     wav500_sta_find_sid(priv, vap_id, buf, &sid))
 			return -ENOENT;
 		is_mcast = false;
 	} else {
 		if (len < 16)
 			return -EINVAL;
 		is_mcast = is_multicast_ether_addr(buf + 4);
-		if (!is_mcast)
+		if (!is_mcast && client)
+			wav500_sta_peer_sid(vif, buf + 4, &sid);
+		else if (!is_mcast)
 			wav500_sta_find_sid(priv, vap_id, buf + 4, &sid);
 	}
 
@@ -2233,6 +2257,8 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 	ring->cookies[slot] = cookie;
 	ring->tx_lens[slot] = (u16)len;
 	ring->tx_vaps[slot] = vap_id;
+	if (client)
+		wav500_sta_tx_queued(vif, slot, buf, is_eapol);
 
 	memcpy((u8 *)ring->buf_pool + slot * ring->buf_stride, buf, len);
 	dma = ring->buf_pool_dma + slot * ring->buf_stride;
@@ -2299,12 +2325,21 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	u8 tid, ac;
 	bool is_mcast, authorized = false;
 	static const u8 tid_to_ac[8] = { 0, 1, 1, 0, 2, 2, 3, 3 };
+	struct wav500_vif *vif = wav500_vif_by_vap_strict(priv, vap_id);
+	bool client = vif && wav500_vif_is_client(vif);
 
 	if (!priv->dp_inited || skb->len < ETH_HLEN || skb->len > ring->buf_stride)
 		return -EINVAL;
 
 	if (skb_is_nonlinear(skb) && skb_linearize(skb))
 		return -ENOMEM;
+
+	/* An access point takes a client's frames from the client's address
+	 * only; the vendor driver drops all others here.
+	 */
+	if (client && !ether_addr_equal_unaligned(skb->data + ETH_ALEN,
+						  vif->ndev->dev_addr))
+		return -EPERM;
 
 	/* Route 802.1X EAPOL frames over BSS_TX for reliable control delivery */
 	if (skb->protocol == htons(ETH_P_PAE)) {
@@ -2317,10 +2352,12 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		return eret;
 	}
 
-	is_mcast = is_multicast_ether_addr(skb->data);
+	/* a client sends all to its peer, group frames like the others */
+	is_mcast = !client && is_multicast_ether_addr(skb->data);
 	if (!is_mcast) {
-		if (wav500_sta_find_tx(priv, vap_id, skb->data, &sid,
-				       &authorized)) {
+		if (client ? wav500_sta_tx_sid(vif, &sid, &authorized) :
+			     wav500_sta_find_tx(priv, vap_id, skb->data, &sid,
+						&authorized)) {
 			pr_debug_ratelimited("wav500 tx: no sid for %pM vap=%u, sent=%u\n",
 					     skb->data, vap_id, priv->tx_data_count);
 			return -ENOENT;

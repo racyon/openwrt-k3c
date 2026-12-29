@@ -437,7 +437,11 @@ static int l2_station(struct wav500_priv *priv, const u8 *mac, u16 *subif)
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		const struct wav500_sta_entry *s = &priv->stas[i];
 
-		if (s->used && s->authorized && ether_addr_equal(s->mac, mac)) {
+		/* not the access point a client has joined: it is no station
+		 * of the LAN
+		 */
+		if (s->used && s->authorized && ether_addr_equal(s->mac, mac) &&
+		    !wav500_vap_is_client(priv, s->vap_id)) {
 			*subif = s->vap_id << 8 | (s->sid & 0xff);
 			ret = 0;
 			break;
@@ -992,7 +996,8 @@ static void l2_sta_all_locked(struct wav500_dc_l2 *l2)
 
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		spin_lock_irqsave(&priv->sta_lock, flags);
-		used = priv->stas[i].used && priv->stas[i].authorized;
+		used = priv->stas[i].used && priv->stas[i].authorized &&
+		       !wav500_vap_is_client(priv, priv->stas[i].vap_id);
 		if (used)
 			ether_addr_copy(mac, priv->stas[i].mac);
 		spin_unlock_irqrestore(&priv->sta_lock, flags);

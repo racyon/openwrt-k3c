@@ -672,13 +672,30 @@ static bool dc_rx_hook(void *ctx, struct sk_buff *skb, struct napi_struct *napi,
 	 * another network.
 	 */
 	vap = subif >> 8;
-	if (vap < WAV500_MAX_VAPS)
-		found = !wav500_sta_find_tx(priv, vap, eh->h_source, &sid,
-					    &auth);
-	for (i = 0; !found && i < WAV500_MAX_VAPS; i++) {
-		if (!wav500_sta_find_tx(priv, i, eh->h_source, &sid, &auth)) {
-			x->st.hook_vap_diff++;
+	vif = vap < WAV500_MAX_VAPS ? READ_ONCE(priv->vifs[vap]) : NULL;
+	if (vif && wav500_vif_is_client(vif)) {
+		/* The sender may be any host behind the access point joined:
+		 * what the card says counts, and our own echo is dropped.
+		 */
+		if (!wav500_sta_rx_ok(vif, skb->data))
 			goto drop;
+		if (wav500_sta_tx_sid(vif, &sid, &auth) ||
+		    subif != ((vap << 8) | (sid & 0xff))) {
+			wav500_sta_rx_nosid(priv, vap, subif & 0xff);
+			x->st.hook_nosta++;
+			goto drop;
+		}
+		found = true;
+	} else {
+		if (vap < WAV500_MAX_VAPS)
+			found = !wav500_sta_find_tx(priv, vap, eh->h_source,
+						    &sid, &auth);
+		for (i = 0; !found && i < WAV500_MAX_VAPS; i++) {
+			if (!wav500_sta_find_tx(priv, i, eh->h_source, &sid,
+						&auth)) {
+				x->st.hook_vap_diff++;
+				goto drop;
+			}
 		}
 	}
 	if (x->hook_logged < DC_RX_LOG) {

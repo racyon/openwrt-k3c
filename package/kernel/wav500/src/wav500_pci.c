@@ -791,7 +791,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
-	wiphy = wiphy_new(&wav500_cfg80211_ops, sizeof(*priv));
+	wiphy = wiphy_new(wav500_cfg_ops(), sizeof(*priv));
 	if (!wiphy)
 		return -ENOMEM;
 
@@ -912,6 +912,8 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	device_create_file(&pdev->dev, &dev_attr_coc_enable);
 	device_create_file(&pdev->dev, &dev_attr_coc_state);
 	device_create_file(&pdev->dev, &dev_attr_temp_raw);
+	if (wav500_cfg_client())
+		device_create_file(&pdev->dev, &dev_attr_uplink);
 	if (IS_REACHABLE(CONFIG_HWMON)) {
 		struct device *hwmon_dev;
 
@@ -978,6 +980,8 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	}
 	wav500_dc_umt_peer_gone(priv);
 	wav500_dc_unregister_sysfs(priv);
+	if (wav500_cfg_client())
+		device_remove_file(&pdev->dev, &dev_attr_uplink);
 	device_remove_file(&pdev->dev, &dev_attr_temp_raw);
 	device_remove_file(&pdev->dev, &dev_attr_coc_state);
 	device_remove_file(&pdev->dev, &dev_attr_coc_enable);

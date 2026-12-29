@@ -5173,7 +5173,8 @@ static bool dc_auto_ap_started(struct wav500_priv *priv)
 	for (v = 0; v < WAV500_MAX_VAPS; v++) {
 		struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
 
-		if (vif && READ_ONCE(vif->ap_started))
+		/* or a client that is connected: it sends through DC too */
+		if (vif && (READ_ONCE(vif->ap_started) || wav500_sta_is_up(vif)))
 			return true;
 	}
 	return false;

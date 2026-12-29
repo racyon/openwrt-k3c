@@ -334,6 +334,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 						}
 					}
 				}
+				wav500_sta_fw_dead(priv);
 				if (priv->man_pending) {
 					priv->man_err = -EIO;
 					priv->man_pending = false;
@@ -1120,7 +1121,9 @@ void wav500_umi_deactivate_vap(struct wav500_priv *priv, u8 vap_id)
 	if (!vif || !vif->vap_activated)
 		return;
 	vif->vap_activated = false;
-	traffic = vif->beacon_set && vif->wmm_set;
+	/* a client has no beacon; the vendor driver stops its VAP as well */
+	traffic = vif->wmm_set &&
+		  (vif->beacon_set || wav500_vif_is_client(vif));
 	vif->beacon_set = false;
 	vif->wmm_set = false;
 
@@ -1283,15 +1286,33 @@ int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable)
 	return 0;
 }
 
+/* ACTIVATE with the basic rates of the band; the rest of @req is the caller's */
+static int wav500_umi_activate(struct wav500_priv *priv, u8 vap_id, u8 *req,
+			       u8 *rsp)
+{
+	static const u8 basic_5g[] = { 0x0c, 0x18, 0x30 };       /* 6, 12, 24 Mbps */
+	static const u8 basic_2g[] = { 0x02, 0x04, 0x0b, 0x16 }; /* 1, 2, 5.5, 11 Mbps */
+	const u8 *rates = priv->is_5ghz ? basic_5g : basic_2g;
+	size_t rlen = priv->is_5ghz ? sizeof(basic_5g) : sizeof(basic_2g);
+	int ret;
+
+	req[10] = vap_id;
+	/* 0x0c..0x2b: basic rates in 500kbps units (no 0x80 bit), 0x2c: count */
+	memcpy(&req[12], rates, rlen);
+	req[44] = (u8)rlen;
+
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_ACTIVATE_REQ, vap_id,
+				      req, 63, rsp, 63, 5000);
+	if (!ret && vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
+		priv->vifs[vap_id]->vap_activated = true;
+	return ret;
+}
+
 int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 			   const u8 *bssid, const u8 *ssid, size_t ssid_len,
 			   u16 beacon_int)
 {
 	struct device *dev = &priv->pdev->dev;
-	static const u8 basic_5g[] = { 0x0c, 0x18, 0x30 };       /* 6, 12, 24 Mbps */
-	static const u8 basic_2g[] = { 0x02, 0x04, 0x0b, 0x16 }; /* 1, 2, 5.5, 11 Mbps */
-	const u8 *rates = priv->is_5ghz ? basic_5g : basic_2g;
-	size_t rlen = priv->is_5ghz ? sizeof(basic_5g) : sizeof(basic_2g);
 	u8 req[64] = { };
 	u8 rsp[64] = { };
 	u16 st;
@@ -1300,24 +1321,40 @@ int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 	memcpy(&req[0], bssid, ETH_ALEN);
 	put_unaligned_le16(beacon_int ? beacon_int : 100, &req[6]); /* beacon_period */
 	put_unaligned_le16(2, &req[8]);                             /* dtim_period */
-	req[10] = vap_id;
 	req[11] = 0; /* AP mode */
-	/* 0x0c..0x2b: basic rates in 500kbps units (no 0x80 bit), 0x2c: count */
-	memcpy(&req[12], rates, rlen);
-	req[44] = (u8)rlen;
 
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_ACTIVATE_REQ, vap_id,
-				      req, 63, rsp, 63, 5000);
+	ret = wav500_umi_activate(priv, vap_id, req, rsp);
 	if (ret) {
 		dev_err(dev, "UMI ACTIVATE_AP(vap=%u) failed: %d\n", vap_id, ret);
 		return ret;
 	}
 
 	st = rsp[6] | ((u16)rsp[7] << 8);
-	dev_info(dev, "UMI ACTIVATE_AP(vap=%u bssid=%pM rates=%zu) cfm: bcn_int=%u\n",
-		 vap_id, bssid, rlen, st);
-	if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
-		priv->vifs[vap_id]->vap_activated = true;
+	dev_info(dev, "UMI ACTIVATE_AP(vap=%u bssid=%pM rates=%u) cfm: bcn_int=%u\n",
+		 vap_id, bssid, req[44], st);
+	return 0;
+}
+
+/*
+ * The VAP of a client: its own address, no beacon period and DTIM, mode 3, as
+ * the vendor driver sends it (NOTES-wireless-uplink.md).
+ */
+int wav500_umi_activate_sta(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[64] = { };
+	u8 rsp[64] = { };
+	int ret;
+
+	memcpy(&req[0], mac, ETH_ALEN);
+	req[11] = 3; /* station */
+
+	ret = wav500_umi_activate(priv, vap_id, req, rsp);
+	if (ret) {
+		dev_err(dev, "UMI ACTIVATE_STA(vap=%u) failed: %d\n", vap_id, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI ACTIVATE_STA(vap=%u %pM) done\n", vap_id, mac);
 	return 0;
 }
 
@@ -1505,7 +1542,8 @@ int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3])
 	 * waited for: a busy radio is not asked.
 	 */
 	if (mutex_trylock(&priv->wiphy->mtx)) {
-		if (wav500_cfg_radio_settled(priv))
+		if (wav500_cfg_radio_settled(priv) ||
+		    wav500_sta_radio_settled(priv))
 			ret = wav500_ipc_send_man_req(priv,
 					WAV500_UMI_MAN_GET_TEMPERATURE_REQ,
 					0, req, sizeof(req), rsp, sizeof(rsp),
@@ -2496,6 +2534,7 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	 */
 	u8 flags = 0x06;
 	int ret, rssi;
+	u16 aid;
 
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
 		flags |= 0x08; /* bit 3 = MFP */
@@ -2518,10 +2557,10 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	req[5] = 0; /* BSS_Coex_20/40 */
 	req[6] = 0; /* UAPSD_Queues (U-APSD disabled) */
 	req[7] = 0; /* Max_SP */
-	if (params && params->aid)
-		put_unaligned_le16(params->aid, &req[8]);
-	else
-		put_unaligned_le16(sid + 1, &req[8]);
+	/* the access point a client has joined has no AID: 0, as the vendor */
+	aid = params && params->aid ? params->aid :
+	      wav500_vap_is_client(priv, vap_id) ? 0 : sid + 1;
+	put_unaligned_le16(aid, &req[8]);
 
 	memcpy(&req[10], mac, ETH_ALEN);
 
@@ -2575,8 +2614,7 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		return ret;
 	}
 	dev_info(dev, "UMI STA_ADD(vap=%u sid=%u %pM flags=0x%02x aid=%u li=%d %d dBm) cfm: st=%u\n",
-		 vap_id, sid, mac, flags,
-		 (params && params->aid) ? params->aid : (unsigned)(sid + 1),
+		 vap_id, sid, mac, flags, aid,
 		 params ? params->listen_interval : -1000, rssi, rsp[3]);
 	return rsp[3] ? -EIO : 0;
 }
