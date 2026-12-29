@@ -11,8 +11,10 @@ in hardware, until nothing was sent for 30 s.
 
 Every second the gc looks whether the host a flow sends to by way of a
 device that is no bridge port is known on the bridge the other direction
-goes to, and ends the flow then. Only flows without address translation are
-looked at: with it the next hop is a router.
+goes to, and ends the flow then. It has to be heard of there within 30 s: a
+host that walks the other way may leave its entry behind. Only flows
+without address translation are looked at: with it the next hop is a
+router.
 
 Signed-off-by: racy <racyon@gmail.com>
 ---
@@ -29,11 +31,14 @@ Signed-off-by: racy <racyon@gmail.com>
  extern const struct nf_br_utils __rcu *nf_br_utils_hook;
 --- a/net/bridge/br_nf_utils.c
 +++ b/net/bridge/br_nf_utils.c
-@@ -23,8 +23,29 @@
+@@ -23,8 +23,33 @@
  	return !f || READ_ONCE(f->dst) == p;
  }
  
-+/* Is @addr behind any port of the bridge that @dev is a port of? */
++/*
++ * Is @addr behind any port of the bridge that @dev is a port of? Only a host
++ * heard of lately counts: one that left without a word stays known for minutes.
++ */
 +static bool nf_br_fdb_has(const struct net_device *dev,
 +			  const unsigned char *addr)
 +{
@@ -50,7 +55,8 @@ Signed-off-by: racy <racyon@gmail.com>
 +
 +	f = br_fdb_find_rcu(p->br, addr, vid);
 +
-+	return f && READ_ONCE(f->dst);
++	return f && READ_ONCE(f->dst) &&
++	       time_before(jiffies, READ_ONCE(f->updated) + 30 * HZ);
 +}
 +
  static const struct nf_br_utils nf_br_utils = {

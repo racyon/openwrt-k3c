@@ -32,6 +32,8 @@ const PROCSYS = getenv('WAV500_PROCSYS') ?? '/proc/sys';
 const UCODE = '/usr/bin/ucode';
 // ms to look for the main router before the access points start without it
 const FIND_MS = +(getenv('WAV500_FIND_MS') ?? 8000);
+// one look at all channels of a band takes 2 to 3 s
+const SCAN_MS = +(getenv('WAV500_SCAN_MS') ?? 3500);
 // netifd kills a handler after 30 s: nothing of the uplink waits past this,
 // counted from the start of the setup
 const START_MS = +(getenv('WAV500_START_MS') ?? 18000);
@@ -791,14 +793,21 @@ function own_addresses(uci) {
 function find_main(up, want, own, budget) {
 	let start = clock(true), seen = [];
 
-	while (budget > 0) {
-		let left = max(1, min(5, int((budget - ms_since(start) + 999) / 1000)));
-		let list = parse_scan(output(`timeout ${left} iw dev ${up} scan flush 2>/dev/null`));
-		seen = filter(list, (b) => b.ssid == want.ssid);
-		let main = pick_main(seen, want, own);
-		if (main || ms_since(start) + 1000 >= budget)
+	// No scan is begun that may not get done in time, and one that has to be
+	// cut short is ended in the driver too: hostapd cannot start an access
+	// point while the radio is scanning.
+	while (budget - ms_since(start) >= SCAN_MS) {
+		let list = parse_scan(output(`timeout 5 iw dev ${up} scan flush 2>/dev/null || iw dev ${up} scan abort >/dev/null 2>&1`));
+		let now = filter(list, (b) => b.ssid == want.ssid);
+		if (length(now))
+			seen = now;
+		let main = pick_main(now, want, own);
+		if (main)
 			return { main, seen };
-		sleep(1000);
+		if (budget - ms_since(start) >= SCAN_MS + 1000)
+			sleep(1000);
+		else
+			break;
 	}
 	return { main: null, seen };
 }
