@@ -1,0 +1,402 @@
+#!/bin/sh
+# K3C: the wireless uplink (another router's Wi-Fi), for the LuCI page
+# "Network > wireless extension".
+#
+#   k3c-uplink apply	make the settings match /etc/config/k3c (uplink)
+#   k3c-uplink off	turn it off: apply with "enabled 0"
+#   k3c-uplink status	JSON: what the supervisor says, and what is set
+#   k3c-uplink scan	JSON: the networks in reach
+#
+# The page leaves the chosen network in k3c.uplink (device, ssid, bssid,
+# encryption, key); apply moves it into wireless.k3c_uplink, and the password
+# into the option "k3c_key" there: netifd does not know that one, so it is on
+# no command line and in no status of netifd.
+#
+# What apply changes in network, firewall and dhcp it notes in "list undo":
+# turning it off puts a value back only if it is still the one put there.
+#
+# uci is only ever used on copies under other names: every uci command sees the
+# changes others have pending in /tmp/.uci, and a commit would write them.
+#
+# The K3C_ variables are for the test on copies.
+CONF=${K3C_CONF:-/etc/config}
+UCI=${K3C_UCI:-uci}
+RUN=${K3C_RUN:-/var/run/wav500}
+TMP=${K3C_TMP:-/tmp}
+LOCK=${K3C_LOCK:-/var/lock/k3c-uplink.lock}
+JSHN=${K3C_JSHN:-/usr/share/libubox/jshn.sh}
+UBUS=${K3C_UBUS:-ubus}
+UPLINK=${K3C_UPLINK:-/usr/lib/k3c-wifi/uplink.uc}
+CFGS="network firewall dhcp wireless k3c"
+# values are split into words here and there: never into file names
+set -f
+
+die() { echo "$*" >&2; exit 1; }
+
+# the copies
+u() { $UCI -c "$W/c" -t "$W/save" -q "$@"; }
+get() { u get "k3cup_$1"; }
+# for reading what is there
+real() { $UCI -c "$CONF" -q get "$1"; }
+
+# a value without the characters that separate the fields of an undo note
+enc() { printf '%s' "$1" | sed "s/%/%25/g; s/|/%7C/g; s/ /%20/g; s/'/%27/g"; }
+dec() { printf '%s' "$1" | sed "s/%27/'/g; s/%20/ /g; s/%7C/|/g; s/%25/%/g"; }
+# a value for "uci batch", read on stdin: not on a command line
+quoted() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+
+note() { u add_list "k3cup_k3c.uplink.undo=$1"; }
+
+# <config> <section> <option> <value>: set it, and note what it was
+put() {
+	local cur had=1
+
+	cur=$(get "$1.$2.$3") || had=0
+	[ $had = 1 ] && [ "$cur" = "$4" ] && return 0
+	u set "k3cup_$1.$2.$3=$4" || die "cannot set $1.$2.$3"
+	note "opt|$1|$2|$3|$had|$(enc "$cur")|$(enc "$4")"
+}
+
+# <zone name>: its section
+zone() {
+	local i=0
+
+	while u get "k3cup_firewall.@zone[$i]" >/dev/null; do
+		[ "$(get "firewall.@zone[$i].name")" = "$1" ] && { echo "@zone[$i]"; return 0; }
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# <zone section>: its networks, one word each
+zone_nets() { get "firewall.$1.network"; }
+
+# <net> <zone section>
+in_zone() {
+	case " $(zone_nets "$2") " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# <net>: the names of the zones it is in
+zones_of() {
+	local i=0
+
+	while u get "k3cup_firewall.@zone[$i]" >/dev/null; do
+		! in_zone "$1" "@zone[$i]" || get "firewall.@zone[$i].name"
+		i=$((i + 1))
+	done
+}
+
+# is that option "option network 'a b'" rather than a list
+as_string() { case $(u -d '|' get "k3cup_firewall.$1.network") in *" "*) return 0 ;; esac; return 1; }
+
+# <zone section> <net>
+net_add() {
+	if as_string "$1"; then
+		u set "k3cup_firewall.$1.network=$(zone_nets "$1") $2"
+	else
+		u add_list "k3cup_firewall.$1.network=$2"
+	fi
+}
+
+net_del() {
+	local n rest=
+
+	if as_string "$1"; then
+		for n in $(zone_nets "$1"); do
+			[ "$n" = "$2" ] || rest="$rest${rest:+ }$n"
+		done
+		u set "k3cup_firewall.$1.network=$rest"
+	elif [ "$(zone_nets "$1")" = "$2" ]; then
+		u delete "k3cup_firewall.$1.network"
+	else
+		u del_list "k3cup_firewall.$1.network=$2"
+	fi
+}
+
+# <zone name> <net>, with a note
+zone_add() {
+	local z
+
+	z=$(zone "$1") || return 0
+	in_zone "$2" "$z" && return 0
+	net_add "$z" "$2"
+	note "zadd|$1|$2"
+}
+
+zone_del() {
+	local z
+
+	z=$(zone "$1") || return 0
+	in_zone "$2" "$z" || return 0
+	net_del "$z" "$2"
+	note "zdel|$1|$2"
+}
+
+# take back what the notes say, the newest first
+undo() {
+	local rec all= kind a b c had old was z cur
+
+	for rec in $(get k3c.uplink.undo); do
+		all="$rec $all"
+	done
+	for rec in $all; do
+		IFS='|' read -r kind a b c had old was <<-EOF
+		$rec
+		EOF
+		case $kind in
+		opt)
+			cur=$(get "$a.$b.$c") || continue
+			[ "$cur" = "$(dec "$was")" ] || continue
+			if [ "$had" = 1 ]; then
+				u set "k3cup_$a.$b.$c=$(dec "$old")"
+			else
+				u delete "k3cup_$a.$b.$c"
+			fi ;;
+		sec)
+			# ours, unless somebody added to it
+			[ -n "$(u show "k3cup_$a.$b" | sed 1d)" ] || u delete "k3cup_$a.$b" ;;
+		zadd)
+			z=$(zone "$a") || continue
+			! in_zone "$b" "$z" || net_del "$z" "$b" ;;
+		zdel)
+			# not if it has been put somewhere since
+			z=$(zone "$a") || continue
+			[ -n "$(zones_of "$b")" ] || net_add "$z" "$b" ;;
+		esac
+	done
+	u delete k3cup_k3c.uplink.undo
+}
+
+# <routed|same>
+redo() {
+	local z
+
+	if ! u get k3cup_network.wwan >/dev/null; then
+		u set k3cup_network.wwan=interface
+		note "sec|network|wwan"
+	fi
+	put network wwan proto dhcp
+	put network wwan metric 20
+	# a cable to the internet goes first
+	! u get k3cup_network.wan >/dev/null || put network wan metric 10
+
+	if [ "$1" = same ]; then
+		# one network over both: relayd (the supervisor runs it), the
+		# addresses are the main router's
+		for z in $(zones_of wwan); do
+			[ "$z" = lan ] || zone_del "$z" wwan
+		done
+		zone_add lan wwan
+		if u get k3cup_dhcp.lan >/dev/null; then
+			put dhcp lan ignore 1
+			put dhcp lan ra disabled
+			put dhcp lan dhcpv6 disabled
+		fi
+	else
+		zone_del lan wwan
+		[ -n "$(zones_of wwan)" ] || zone_add wan wwan
+	fi
+}
+
+drop_choice() {
+	local o
+
+	for o in device ssid encryption bssid key; do
+		u delete "k3cup_k3c.uplink.$o"
+	done
+}
+
+# the network the page chose, from k3c into wireless
+take_over() {
+	local ssid device enc key bssid old radio
+
+	ssid=$(get k3c.uplink.ssid) || return 0
+	device=$(get k3c.uplink.device)
+	enc=$(get k3c.uplink.encryption)
+	bssid=$(get k3c.uplink.bssid)
+	key=$(get k3c.uplink.key)
+
+	case $ssid in
+	""|*[[:cntrl:]]*) die "bad network name" ;;
+	esac
+	case $device in
+	""|*[!A-Za-z0-9_]*) die "bad radio" ;;
+	esac
+	radio=$(u get "k3cup_wireless.$device")
+	[ "$radio" = wifi-device ] || die "no such radio: $device"
+	case $enc in
+	none|psk2|sae|sae-mixed) ;;
+	*) die "this encryption is not supported" ;;
+	esac
+	case $key in
+	*[[:cntrl:]]*) die "bad password" ;;
+	esac
+	[ -z "$key" ] || [ ${#key} -ge 8 ] || die "the password is too short"
+	case $bssid in
+	*[!0-9A-Fa-f:]*) die "bad address" ;;
+	esac
+
+	old=$(get wireless.k3c_uplink.ssid)
+	u set k3cup_wireless.k3c_uplink=wifi-iface
+	u set "k3cup_wireless.k3c_uplink.device=$device"
+	u set k3cup_wireless.k3c_uplink.mode=sta
+	u set k3cup_wireless.k3c_uplink.network=wwan
+	u set "k3cup_wireless.k3c_uplink.ssid=$ssid"
+	u set "k3cup_wireless.k3c_uplink.encryption=$enc"
+	if [ -n "$bssid" ]; then
+		u set "k3cup_wireless.k3c_uplink.bssid=$bssid"
+	else
+		u delete k3cup_wireless.k3c_uplink.bssid
+	fi
+	# the password of another network is of no use
+	[ "$old" = "$ssid" ] && [ "$enc" != none ] || u delete k3cup_wireless.k3c_uplink.k3c_key
+	u delete k3cup_wireless.k3c_uplink.key
+	if [ -n "$key" ] && [ "$enc" != none ]; then
+		printf "set k3cup_wireless.k3c_uplink.k3c_key='%s'\n" "$(quoted "$key")" | u batch || die "cannot store the password"
+	fi
+	drop_choice
+}
+
+# what netifd and the daemons have to read again; <changed configs> <radios>
+reload() {
+	local changed=" $1 " r
+
+	case $changed in
+	*" network "*|*" wireless "*)
+		$UBUS call network reload ;;
+	esac
+	# again also when only the password changed, which netifd does not see,
+	# and for the supervisor to take up its network
+	case $changed in
+	*" wireless "*|*" network "*)
+		for r in $2; do
+			$UBUS call network.wireless down "{\"device\":\"$r\"}"
+			$UBUS call network.wireless up "{\"device\":\"$r\"}"
+		done ;;
+	esac
+	case $changed in
+	*" network "*|*" firewall "*)
+		/etc/init.d/firewall reload ;;
+	esac
+	case $changed in
+	*" dhcp "*)
+		/etc/init.d/dnsmasq reload
+		[ ! -x /etc/init.d/odhcpd ] || /etc/init.d/odhcpd reload ;;
+	esac
+}
+
+# a sorted list of everything in a copy: order says nothing here
+contents() { u show "k3cup_$1" | sort; }
+
+apply() {	# [off]
+	local c enabled style changed= before radios old_radio
+
+	exec 9>"$LOCK" || die "cannot lock"
+	flock 9 || die "cannot lock"
+	umask 077
+	W=$(mktemp -d "$TMP/k3c-uplink.XXXXXX") || die "no room in $TMP"
+	trap 'rm -rf "$W"' EXIT
+	mkdir "$W/c" "$W/save" "$W/before"
+	for c in $CFGS; do
+		if [ -f "$CONF/$c" ]; then
+			sed '/^[[:space:]]*package[[:space:]]/d' "$CONF/$c" > "$W/c/k3cup_$c"
+		else
+			: > "$W/c/k3cup_$c"
+		fi
+		contents $c > "$W/before/$c"
+	done
+
+	old_radio=$(get wireless.k3c_uplink.device)
+	u get k3cup_k3c.uplink >/dev/null || u set k3cup_k3c.uplink=uplink
+	[ "$1" != off ] || u set k3cup_k3c.uplink.enabled=0
+	enabled=$(get k3c.uplink.enabled)
+	style=$(get k3c.uplink.style)
+	[ "$style" = same ] || style=routed
+
+	undo
+	if [ "$enabled" = 1 ]; then
+		take_over
+	else
+		# turning it off must work whatever was left there
+		( take_over ) 2>/dev/null || drop_choice
+	fi
+	if [ "$enabled" = 1 ]; then
+		[ "$(get wireless.k3c_uplink)" = wifi-iface ] || die "no network chosen"
+		u delete k3cup_wireless.k3c_uplink.disabled
+		redo $style
+		# wireless.uc reads it from k3c: here so that a change of it shows as
+		# one of wireless, and the radio is set up again
+		u set "k3cup_wireless.k3c_uplink.k3c_keep_ap=$(get k3c.uplink.keep_ap || echo 1)"
+	elif u get k3cup_wireless.k3c_uplink >/dev/null; then
+		u set k3cup_wireless.k3c_uplink.disabled=1
+	fi
+
+	for c in $CFGS; do
+		u commit "k3cup_$c"
+		contents $c > "$W/after"
+		cmp -s "$W/before/$c" "$W/after" && continue
+		changed="$changed $c"
+		# whole or not at all, with the mode it had
+		[ ! -f "$CONF/$c" ] || cp -p "$CONF/$c" "$CONF/.$c.k3cup"
+		sed '/^[[:space:]]*package[[:space:]]/d' "$W/c/k3cup_$c" > "$CONF/.$c.k3cup" || die "cannot write $CONF"
+		# the password is in the one, undo notes in the other
+		case $c in
+		wireless|k3c) chmod 600 "$CONF/.$c.k3cup" ;;
+		esac
+		mv -f "$CONF/.$c.k3cup" "$CONF/$c" || die "cannot write $CONF/$c"
+	done
+	sync
+
+	# the radios of the uplink, the one before and the one now
+	radios=$(get wireless.k3c_uplink.device)
+	[ -z "$old_radio" ] || [ "$old_radio" = "$radios" ] || radios="$radios $old_radio"
+	case " $changed " in
+	*" network "*|*" firewall "*|*" dhcp "*|*" wireless "*) ;;
+	*) return 0 ;;
+	esac
+	if [ -n "$K3C_RELOAD" ]; then
+		$K3C_RELOAD "$changed" "$radios"
+	else
+		# after the answer to the page: it may come over one of these
+		( sleep 1; reload "$changed" "$radios" ) </dev/null >/dev/null 2>&1 9>&- &
+	fi
+}
+
+status() {
+	local lan enabled style keep
+
+	. "$JSHN"
+	json_init
+	json_add_string state off
+	# a file that cannot be read leaves that
+	[ ! -s "$RUN/uplink.json" ] || json_load "$(cat "$RUN/uplink.json")" 2>/dev/null
+	enabled=$(real k3c.uplink.enabled)
+	style=$(real k3c.uplink.style)
+	keep=$(real k3c.uplink.keep_ap)
+	json_add_boolean enabled "${enabled:-0}"
+	json_add_string style "${style:-routed}"
+	json_add_boolean keep_ap "${keep:-1}"
+	lan=$($UBUS call network.interface.lan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+	json_add_string lan_ip "$lan"
+	json_add_object set
+	json_add_string ssid "$(real wireless.k3c_uplink.ssid)"
+	json_add_string device "$(real wireless.k3c_uplink.device)"
+	json_add_string encryption "$(real wireless.k3c_uplink.encryption)"
+	json_add_boolean has_key "$([ -n "$(real wireless.k3c_uplink.k3c_key)$(real wireless.k3c_uplink.key)" ] && echo 1 || echo 0)"
+	json_close_object
+	json_dump
+}
+
+case "$1" in
+apply) apply ;;
+off) apply off ;;
+status) status ;;
+scan) exec ucode "$UPLINK" scan ;;
+*)
+	echo "usage: $0 apply|off|status|scan" >&2
+	exit 1
+	;;
+esac

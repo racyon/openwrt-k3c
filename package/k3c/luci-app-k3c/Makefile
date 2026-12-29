@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-k3c
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -12,7 +12,7 @@ define Package/luci-app-k3c
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Phicomm K3C: acceleration switches, temperatures
-  DEPENDS:=@TARGET_intel_mips +luci-base +wav500-k3c +k3c-qos +jshn
+  DEPENDS:=@TARGET_intel_mips +luci-base +wav500-k3c +k3c-qos +jshn +relayd
   PKGARCH:=all
 endef
 
@@ -27,6 +27,7 @@ define Package/luci-app-k3c/install
 	$(INSTALL_DATA) ./files/acl.json $(1)/usr/share/rpcd/acl.d/luci-app-k3c.json
 	$(INSTALL_BIN) ./files/k3c-status $(1)/usr/libexec/k3c-status
 	$(INSTALL_BIN) ./files/k3c-action $(1)/usr/libexec/k3c-action
+	$(INSTALL_BIN) ./files/k3c-uplink $(1)/usr/libexec/k3c-uplink
 endef
 
 $(eval $(call BuildPackage,luci-app-k3c))
