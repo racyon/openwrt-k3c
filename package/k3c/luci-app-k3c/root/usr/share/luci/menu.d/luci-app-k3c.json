@@ -1,6 +1,6 @@
 {
 	"admin/status/k3c": {
-		"title": "K3C 가속·온도",
+		"title": "K3C Acceleration & Temperature",
 		"order": 2,
 		"action": {
 			"type": "view",
@@ -11,7 +11,7 @@
 		}
 	},
 	"admin/network/k3c-uplink": {
-		"title": "무선 확장",
+		"title": "Wireless Extension",
 		"order": 16,
 		"action": {
 			"type": "view",

@@ -1,0 +1,824 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:222
+msgid "%s (in %s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:217
+msgid "%s (turned off by itself at 2)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:207
+msgid "%s (turned off by itself at 3)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:167
+msgid "%s / routing acceleration: upload %s, download %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:193
+msgid "%s MHz (fixed)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:241
+msgctxt "k3c"
+msgid "%s and %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:112
+msgid "%s not available"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:112
+msgid "%s off"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:112
+msgid "%s on"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:179
+msgid "(choose)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:179
+msgid "(no networks seen)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:178
+msgid "(press Scan for the list)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:175
+msgid "(saved)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:175
+msgid "(saved, not seen now)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:168
+msgid "(unreadable name)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:373
+msgid "5 GHz beamforming"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:307
+msgid ""
+"A change takes effect after a reboot. A firmware upgrade is refused while it "
+"is on. After a fault the router reboots into the normal driver by itself."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:362
+msgid ""
+"A connection that has sent or received this much is moved down to bulk. 0: "
+"never."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:329
+msgid "A network of their own (default, the most stable)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:233
+msgid ""
+"After confirming, the next boot uses this firmware too and nothing goes back "
+"to the vendor firmware by itself. Have you checked the LAN, this web page, "
+"the internet and Wi-Fi?"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:360
+msgid "Applies only to the connections the hardware handles."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:278
+msgid "Applying. It can take about 30 seconds for the status to change."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:372
+msgctxt "k3c"
+msgid "Band"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:192
+msgid "Boot confirmation (update_chk %s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:193
+msgid "CPU clock"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:260
+msgid "Cancel the trial timer"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:216
+msgid "Choose the main Wi-Fi."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:267
+msgid "Clear the DirectConnect failure count"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:270
+msgid "Clear the crypto engine failure count"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:234
+msgid "Confirm this firmware"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:58
+msgid ""
+"Confirmed. The next boot uses this firmware too. DirectConnect and the "
+"crypto engine can come up from the next boot on."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:112
+msgid "Connected: %s (%s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:114
+msgid "Connecting: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:311
+msgid "Crypto engine (EIP97)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:215
+msgctxt "table row"
+msgid "Crypto engine (EIP97)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:217
+msgid "Crypto engine load failures"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:328
+msgid "Devices behind K3C"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:207
+msgid "DirectConnect failures"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:132
+msgid "DirectConnect found a fault and rebooted"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:34
+msgid "DirectConnect is loaded"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:225
+msgid "DirectConnect trial timer"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:60
+msgid "Done."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:359
+msgid "Enter about 90% of the speed the line really gives. 0: no limit."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:225
+msgid "Enter the password."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:54
+msgid "Failed: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:213
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:355
+msgid "Hardware QoS"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:212
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:317
+msgid "Hardware acceleration beyond IPv4"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:330
+msgctxt "k3c"
+msgid "Hardware flow offloading"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:319
+msgid ""
+"Joins the Wi-Fi of another router (the main router) so that the devices "
+"behind K3C get to the internet. The channel of the K3C Wi-Fi follows the "
+"main router."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/root/usr/share/luci/menu.d/luci-app-k3c.json:3
+msgid "K3C Acceleration & Temperature"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:385
+msgid "K3C: acceleration and temperatures"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:332
+msgid "Keep the K3C Wi-Fi on too in the band used for joining"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:214
+msgid "LAN receive relay / upload offload"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:219
+msgid "Last shutdown"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:222
+msgid "Logs of bad shutdowns"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:116
+msgid "Looking for the main router"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:323
+msgid "Main Wi-Fi"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:347
+msgid "Must be 0 (no limit) or at least 1"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:210
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:326
+msgid "NAT offload"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:269
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:282
+msgid "Not applied: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:118
+msgid "Not joining"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:27
+msgid "Not seen. A main router on channels 52 to 144 of 5 GHz is not supported"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:201
+msgid "One band could not be scanned. The K3C Wi-Fi of that band has to be on."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:378
+msgid "Only with the DirectConnect driver."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:327
+msgctxt "k3c"
+msgid "Password"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/root/usr/share/rpcd/acl.d/luci-app-k3c.json:3
+msgid "Phicomm K3C: acceleration switches, temperatures, wireless extension"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:264
+msgid "Prepare a firmware upgrade (reboot without DirectConnect)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:56
+msgid "Rebooting. Connect again in 2 to 3 minutes and upload the firmware."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:360
+msgid "Receive speed (Mbit/s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:240
+msgid ""
+"SQM (speed limiting) is on, but %s is on too, so the speed limits have no "
+"effect. Turn both off; DirectConnect needs a reboot."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:337
+msgctxt "k3c"
+msgid "Save and apply"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:325
+msgctxt "k3c"
+msgid "Scan"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:194
+msgctxt "k3c"
+msgid "Scanning..."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:359
+msgid "Send speed (Mbit/s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:356
+msgid ""
+"Sends urgent connections first when the line is full. It works with hardware "
+"acceleration on. Connections marked as urgent, such as DNS, ping and calls, "
+"go first; connections that have received much are bulk; the rest are normal. "
+"It cannot be used together with SQM."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:361
+msgid "Size from which a connection is bulk (MB)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:74
+msgid "SoC sensor %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:329
+msgctxt "k3c"
+msgid "Software flow offloading"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:122
+msgid "Starting, or stopped (check that the K3C Wi-Fi of that band is on)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:321
+msgctxt "k3c"
+msgid "Status"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:248
+msgid ""
+"Take the 11 files listed in /usr/lib/k3c-wifi/firmware.sha256 out of /opt/"
+"lantiq/wave/images of the vendor firmware (33.1.33.197), put them into /lib/"
+"firmware/wav500 and reboot."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:196
+msgid "Temperature: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:326
+msgid "The K3C Wi-Fi can pause for 2 to 3 seconds during a scan."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:335
+msgid "The K3C Wi-Fi drops for a moment while this is applied."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:32
+msgid "The address ranges overlap, so K3C is not joining the main router"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:280
+msgid ""
+"The addresses the devices get change. Unplug the cable of wired devices on "
+"K3C and plug it in again, and turn Wi-Fi off and on on wireless devices. "
+"Left alone, they can take a long time to get a new address."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:34
+msgid ""
+"The driver was loaded without the wireless extension (uplink_driver in /etc/"
+"config/k3c)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:313
+msgid ""
+"The hardware does the encryption of IPsec and OpenVPN (DCO). WireGuard is "
+"not affected. A change takes effect after a reboot."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:131
+msgid ""
+"The main router and K3C use the same address range (%s). Change the LAN "
+"address of K3C. It joins again after the change"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:30
+msgid "The main router did not let K3C in. Trying again in a moment"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:31
+msgid "The main router is connected by cable too, so relaying has stopped"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:223
+msgid "The password must be 8 to 63 characters."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:33
+msgid ""
+"The program that manages the connection kept stopping, so the wireless "
+"extension was turned off. Save and apply tries again"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:263
+msgid "The router reboots once without DirectConnect. Continue?"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:330
+msgid "The same network as the main router"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:35
+msgid "The saved settings are not valid. Choose the main Wi-Fi again"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:199
+msgid "The scan failed. Press the button again in a moment."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:102
+msgid "The status could not be read"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:188
+msgid "The status could not be read."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:231
+msgid ""
+"This is still a trial boot. A reboot now goes back to the vendor firmware."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:254
+msgid "Turn Wi-Fi on again"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:121
+msgctxt "k3c"
+msgid "Turned off"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:252
+msgid "Twice in a row a boot did not last 2 minutes, so Wi-Fi was not started."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:29
+msgid "Unsupported kind of encryption"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:322
+msgctxt "k3c"
+msgid "Use"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:306
+msgid "Use DirectConnect"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:357
+msgid "Use hardware QoS"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:312
+msgid "Use the crypto engine"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:173
+msgid "VLAN filtering is on for br-lan"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:310
+msgid ""
+"While the main router is off, new devices get no address. Give a device an "
+"address in %s by hand to reach this page."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:201
+msgid "Wi-Fi hardware forwarding"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:305
+msgid "Wi-Fi hardware path (DirectConnect)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:370
+msgid "Wi-Fi options"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:246
+msgid ""
+"Wi-Fi was not turned on, because no firmware for the Wi-Fi chips was found: "
+"%s. The wired ports work as usual."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:317
+#: package/k3c/luci-app-k3c/root/usr/share/luci/menu.d/luci-app-k3c.json:14
+msgid "Wireless Extension"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:318
+msgid ""
+"With hardware flow offloading on, the switch handles these connections too. "
+"If the internet misbehaves, turn them off one by one; the processor handles "
+"them then."
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:28
+msgid "Wrong password"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:175
+msgid "a Wi-Fi network is outside br-lan (a guest SSID, for instance)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:176
+msgid "a wired port is outside br-lan (a guest port, for instance)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:219
+msgid "abnormal: %s (log in %s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:111
+msgid "address %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:45
+msgid "bad address"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:40
+msgid "bad network name"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:43
+msgid "bad password"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:41
+msgid "bad radio"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:192
+msgid "cannot be read"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:79
+msgid "cannot be read (the radio is off)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:47
+msgid "cannot lock"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:54
+msgid "cannot set %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:46
+msgid "cannot store the password"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:55
+msgid "cannot write %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:108
+msgid "channel %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:180
+msgid "confirmed (the next boot uses this firmware too)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:36
+msgid "could not write the boot loader's environment"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:94
+msgid "driver with DirectConnect (being checked)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:93
+msgid "driver with DirectConnect (passed the 10 minute check)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:133
+msgid ""
+"ended without a proper reboot (a hang and then the watchdog, for instance)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:35
+msgid "expected OpenWrt in bank A only"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:146
+msgctxt "k3c"
+msgid "failed"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:119
+msgid "failed (%s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:211
+msgctxt "k3c"
+msgid "hardware"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:237
+msgid "hardware flow offloading"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:102
+msgid "in use (speeds up IPsec and OpenVPN DCO)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:141
+msgid "it could not be copied from bank B (the storage may be full)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:130
+msgid "kernel panic"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:123
+msgid "no limit"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:48
+msgid "no network chosen"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:23
+msgid "no password"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:53
+msgid "no room in %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:52
+msgid "no such radio: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:97
+msgid "normal driver"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:97
+msgid "normal driver: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:181
+msgid "not confirmed: the next boot is the vendor firmware (bank B)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:104
+msgid "not in use (encryption in software)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:104
+msgid "not in use (encryption in software): %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:33
+msgid "not running from flash"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:23
+msgid "not supported"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:121
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:145
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:166
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:211
+msgctxt "k3c"
+msgid "off"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:122
+msgid "off (it did not start; see k3c-qos in the system log)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:85
+msgid ""
+"off until the boot is confirmed: it comes up after that and a reboot (%s)"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:202
+msgid "off, the processor does it: %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:121
+msgid "off: SQM is on and the two cannot be used together"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:166
+msgctxt "k3c"
+msgid "on"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:226
+msgid ""
+"on (%s s). Unless it is removed, DirectConnect is turned off and the router "
+"reboots"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:145
+msgctxt "k3c"
+msgid "running"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:125
+msgid ""
+"running · send %s, receive %s · accelerated connections: urgent %s / normal "
+"%s / bulk %s"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:110
+msgid "signal %s dBm"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:211
+msgctxt "k3c"
+msgid "software"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:145
+msgctxt "k3c"
+msgid "starting"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:146
+msgctxt "k3c"
+msgid "stopped"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:96
+msgid "the Wi-Fi driver is not loaded"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:139
+msgid "the firmware in bank B has no Wi-Fi files"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:183
+msgid "the next boot tries bank B once"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:182
+msgid "the next boot tries the new firmware once"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:44
+msgid "the password is too short"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:189
+msgid "the saved password is used"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:138
+msgid "the vendor firmware in bank B cannot be read"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:140
+msgid "the vendor firmware in bank B is not the version that was tried"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:174
+msgid "there is a VLAN interface on the LAN or the Wi-Fi"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:137
+msgid "there is no bank B, where the vendor firmware was"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:172
+msgid "there is no bridge br-lan"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:42
+msgid "this encryption is not supported"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:87
+msgid "turned off in the settings"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:37
+msgid "update_chk did not read back as 0"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:44
+msgid "update_chk is '%s', not the trial state 2: not touched"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:111
+msgid "waiting for an address"
+msgstr ""
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:131
+msgid "watchdog reboot"
+msgstr ""

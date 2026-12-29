@@ -1,0 +1,783 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ko\n"
+"MIME-Version: 1.0\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:222
+msgid "%s (in %s)"
+msgstr "%s개 (%s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:217
+msgid "%s (turned off by itself at 2)"
+msgstr "%s (2이면 자동으로 꺼 둠)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:207
+msgid "%s (turned off by itself at 3)"
+msgstr "%s (3이면 자동으로 꺼 둠)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:167
+msgid "%s / routing acceleration: upload %s, download %s"
+msgstr "%s / 라우팅 가속: 올리기 %s, 내려받기 %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:193
+msgid "%s MHz (fixed)"
+msgstr "%s MHz (고정)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:241
+msgctxt "k3c"
+msgid "%s and %s"
+msgstr "%s와 %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:112
+msgid "%s not available"
+msgstr "%s 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:112
+msgid "%s off"
+msgstr "%s 꺼짐"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:112
+msgid "%s on"
+msgstr "%s 켜짐"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:179
+msgid "(choose)"
+msgstr "(고르세요)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:179
+msgid "(no networks seen)"
+msgstr "(보이는 네트워크 없음)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:178
+msgid "(press Scan for the list)"
+msgstr "(검색을 누르면 목록이 나옵니다)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:175
+msgid "(saved)"
+msgstr "(저장됨)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:175
+msgid "(saved, not seen now)"
+msgstr "(저장됨, 지금 안 보임)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:168
+msgid "(unreadable name)"
+msgstr "(읽을 수 없는 이름)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:373
+msgid "5 GHz beamforming"
+msgstr "5 GHz 빔포밍"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:307
+msgid "A change takes effect after a reboot. A firmware upgrade is refused while it is on. After a fault the router reboots into the normal driver by itself."
+msgstr "바꾼 뒤에는 재부팅해야 적용됩니다. 켜져 있는 동안에는 펌웨어 업그레이드가 거부됩니다. 문제가 생기면 일반 드라이버로 자동 재부팅합니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:362
+msgid "A connection that has sent or received this much is moved down to bulk. 0: never."
+msgstr "한 연결이 이만큼 보내거나 받으면 대량으로 내립니다. 0이면 내리지 않습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:329
+msgid "A network of their own (default, the most stable)"
+msgstr "따로 둔 네트워크 (기본, 가장 안정적)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:233
+msgid "After confirming, the next boot uses this firmware too and nothing goes back to the vendor firmware by itself. Have you checked the LAN, this web page, the internet and Wi-Fi?"
+msgstr "확정하면 다음 부팅도 이 펌웨어로 올라오고, 순정 펌웨어로 자동으로 돌아가지 않습니다. LAN, 웹 화면, 인터넷, Wi-Fi를 확인했나요?"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:360
+msgid "Applies only to the connections the hardware handles."
+msgstr "하드웨어가 처리하는 연결에만 걸립니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:278
+msgid "Applying. It can take about 30 seconds for the status to change."
+msgstr "적용합니다. 상태가 바뀌기까지 30초쯤 걸릴 수 있습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:372
+msgctxt "k3c"
+msgid "Band"
+msgstr "대역"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:192
+msgid "Boot confirmation (update_chk %s)"
+msgstr "부팅 확정 (update_chk %s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:193
+msgid "CPU clock"
+msgstr "CPU 클럭"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:260
+msgid "Cancel the trial timer"
+msgstr "시험 타이머 취소"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:216
+msgid "Choose the main Wi-Fi."
+msgstr "메인 Wi-Fi를 고르세요."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:267
+msgid "Clear the DirectConnect failure count"
+msgstr "DirectConnect 실패 기록 지우기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:270
+msgid "Clear the crypto engine failure count"
+msgstr "암호 엔진 실패 기록 지우기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:234
+msgid "Confirm this firmware"
+msgstr "이 펌웨어로 확정"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:58
+msgid "Confirmed. The next boot uses this firmware too. DirectConnect and the crypto engine can come up from the next boot on."
+msgstr "확정했습니다. 다음 부팅도 이 펌웨어입니다. DirectConnect와 암호 엔진은 다음 부팅부터 올라갈 수 있습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:112
+msgid "Connected: %s (%s)"
+msgstr "연결됨: %s (%s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:114
+msgid "Connecting: %s"
+msgstr "연결하는 중: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:311
+msgid "Crypto engine (EIP97)"
+msgstr "암호 엔진 (EIP97)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:215
+msgctxt "table row"
+msgid "Crypto engine (EIP97)"
+msgstr "암호 엔진(EIP97)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:217
+msgid "Crypto engine load failures"
+msgstr "암호 엔진 적재 실패 횟수"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:328
+msgid "Devices behind K3C"
+msgstr "K3C 아래 기기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:207
+msgid "DirectConnect failures"
+msgstr "DirectConnect 실패 횟수"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:132
+msgid "DirectConnect found a fault and rebooted"
+msgstr "DirectConnect가 고장을 감지해 재부팅"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:34
+msgid "DirectConnect is loaded"
+msgstr "DirectConnect가 올라와 있음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:225
+msgid "DirectConnect trial timer"
+msgstr "DirectConnect 시험 타이머"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:60
+msgid "Done."
+msgstr "했습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:359
+msgid "Enter about 90% of the speed the line really gives. 0: no limit."
+msgstr "회선에서 실제로 나오는 속도의 90% 정도를 넣으세요. 0이면 제한하지 않습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:225
+msgid "Enter the password."
+msgstr "비밀번호를 넣으세요."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:54
+msgid "Failed: %s"
+msgstr "실패: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:213
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:355
+msgid "Hardware QoS"
+msgstr "하드웨어 QoS"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:212
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:317
+msgid "Hardware acceleration beyond IPv4"
+msgstr "IPv4 밖의 하드웨어 가속"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:330
+msgctxt "k3c"
+msgid "Hardware flow offloading"
+msgstr "하드웨어 플로 오프로드"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:319
+msgid "Joins the Wi-Fi of another router (the main router) so that the devices behind K3C get to the internet. The channel of the K3C Wi-Fi follows the main router."
+msgstr "다른 공유기(메인)의 Wi-Fi에 접속해 K3C 아래 기기들이 인터넷을 쓰게 합니다. K3C Wi-Fi의 채널은 메인을 따라갑니다."
+
+#: package/k3c/luci-app-k3c/root/usr/share/luci/menu.d/luci-app-k3c.json:3
+msgid "K3C Acceleration & Temperature"
+msgstr "K3C 가속·온도"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:385
+msgid "K3C: acceleration and temperatures"
+msgstr "K3C: 가속과 온도"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:332
+msgid "Keep the K3C Wi-Fi on too in the band used for joining"
+msgstr "접속에 쓰는 대역에서 K3C Wi-Fi도 켜기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:214
+msgid "LAN receive relay / upload offload"
+msgstr "LAN 수신 우회(relay) / 올리기 오프로드"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:219
+msgid "Last shutdown"
+msgstr "지난번 종료"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:222
+msgid "Logs of bad shutdowns"
+msgstr "비정상 종료 기록"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:116
+msgid "Looking for the main router"
+msgstr "메인을 찾는 중"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:323
+msgid "Main Wi-Fi"
+msgstr "메인 Wi-Fi"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:347
+msgid "Must be 0 (no limit) or at least 1"
+msgstr "0(제한 없음)이거나 1 이상이어야 합니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:210
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:326
+msgid "NAT offload"
+msgstr "NAT 오프로드"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:269
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:282
+msgid "Not applied: %s"
+msgstr "적용하지 못했습니다: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:118
+msgid "Not joining"
+msgstr "접속을 멈춤"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:27
+msgid "Not seen. A main router on channels 52 to 144 of 5 GHz is not supported"
+msgstr "안 보임. 메인의 5GHz가 52~144번 채널이면 지원하지 않습니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:201
+msgid "One band could not be scanned. The K3C Wi-Fi of that band has to be on."
+msgstr "검색하지 못한 대역이 있습니다. 그 대역의 K3C Wi-Fi가 켜져 있어야 합니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:378
+msgid "Only with the DirectConnect driver."
+msgstr "DirectConnect 드라이버에서만 됩니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:327
+msgctxt "k3c"
+msgid "Password"
+msgstr "비밀번호"
+
+#: package/k3c/luci-app-k3c/root/usr/share/rpcd/acl.d/luci-app-k3c.json:3
+msgid "Phicomm K3C: acceleration switches, temperatures, wireless extension"
+msgstr "Phicomm K3C: 가속 스위치, 온도, 무선 확장"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:264
+msgid "Prepare a firmware upgrade (reboot without DirectConnect)"
+msgstr "펌웨어 업그레이드 준비 (DirectConnect 없이 재부팅)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:56
+msgid "Rebooting. Connect again in 2 to 3 minutes and upload the firmware."
+msgstr "재부팅합니다. 2~3분 뒤 다시 접속해 펌웨어를 올리세요."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:360
+msgid "Receive speed (Mbit/s)"
+msgstr "받기 속도 (Mbit/s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:240
+msgid "SQM (speed limiting) is on, but %s is on too, so the speed limits have no effect. Turn both off; DirectConnect needs a reboot."
+msgstr "SQM(속도 제어)이 켜져 있지만 %s가 켜져 있어 속도 제한이 듣지 않습니다. 둘 다 끄고 DirectConnect는 재부팅해야 합니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:337
+msgctxt "k3c"
+msgid "Save and apply"
+msgstr "저장하고 적용"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:325
+msgctxt "k3c"
+msgid "Scan"
+msgstr "검색"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:194
+msgctxt "k3c"
+msgid "Scanning..."
+msgstr "검색하는 중..."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:359
+msgid "Send speed (Mbit/s)"
+msgstr "보내기 속도 (Mbit/s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:356
+msgid "Sends urgent connections first when the line is full. It works with hardware acceleration on. Connections marked as urgent, such as DNS, ping and calls, go first; connections that have received much are bulk; the rest are normal. It cannot be used together with SQM."
+msgstr "회선이 꽉 찼을 때 급한 연결을 먼저 보냅니다. 하드웨어 가속을 켠 채로 동작합니다. DNS, 핑, 통화처럼 급하다고 표시된 연결은 우선, 많이 받은 연결은 대량, 나머지는 보통입니다. SQM과는 함께 쓸 수 없습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:361
+msgid "Size from which a connection is bulk (MB)"
+msgstr "대량으로 보는 크기 (MB)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:74
+msgid "SoC sensor %s"
+msgstr "SoC 센서 %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:329
+msgctxt "k3c"
+msgid "Software flow offloading"
+msgstr "소프트웨어 플로 오프로드"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:122
+msgid "Starting, or stopped (check that the K3C Wi-Fi of that band is on)"
+msgstr "시작하는 중이거나 멈춰 있음 (그 대역의 K3C Wi-Fi가 켜져 있는지 확인하세요)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:321
+msgctxt "k3c"
+msgid "Status"
+msgstr "상태"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:248
+msgid "Take the 11 files listed in /usr/lib/k3c-wifi/firmware.sha256 out of /opt/lantiq/wave/images of the vendor firmware (33.1.33.197), put them into /lib/firmware/wav500 and reboot."
+msgstr "순정 펌웨어(33.1.33.197)의 /opt/lantiq/wave/images에서 /usr/lib/k3c-wifi/firmware.sha256에 적힌 파일 11개를 꺼내 /lib/firmware/wav500에 넣고 재부팅하세요."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:196
+msgid "Temperature: %s"
+msgstr "온도: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:326
+msgid "The K3C Wi-Fi can pause for 2 to 3 seconds during a scan."
+msgstr "검색하는 동안 K3C Wi-Fi가 2~3초 멈출 수 있습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:335
+msgid "The K3C Wi-Fi drops for a moment while this is applied."
+msgstr "적용하는 동안 K3C Wi-Fi가 잠깐 끊깁니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:32
+msgid "The address ranges overlap, so K3C is not joining the main router"
+msgstr "주소 대역이 겹쳐 메인에 접속하지 않고 있습니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:280
+msgid "The addresses the devices get change. Unplug the cable of wired devices on K3C and plug it in again, and turn Wi-Fi off and on on wireless devices. Left alone, they can take a long time to get a new address."
+msgstr "기기가 받는 주소가 바뀝니다. K3C에 유선으로 연결한 기기는 랜선을 뽑았다 다시 꽂고, Wi-Fi 기기는 Wi-Fi를 껐다 켜 주세요. 그대로 두면 새 주소를 받기까지 한참 걸릴 수 있습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:34
+msgid "The driver was loaded without the wireless extension (uplink_driver in /etc/config/k3c)"
+msgstr "무선 확장 기능 없이 올라온 드라이버입니다 (/etc/config/k3c의 uplink_driver)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:313
+msgid "The hardware does the encryption of IPsec and OpenVPN (DCO). WireGuard is not affected. A change takes effect after a reboot."
+msgstr "IPsec과 OpenVPN(DCO)의 암호화를 하드웨어가 합니다. WireGuard는 해당 없습니다. 바꾼 뒤에는 재부팅해야 적용됩니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:131
+msgid "The main router and K3C use the same address range (%s). Change the LAN address of K3C. It joins again after the change"
+msgstr "메인과 K3C의 주소 대역이 같습니다(%s). K3C의 LAN 주소를 바꿔 주세요. 바꾸면 다시 접속합니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:30
+msgid "The main router did not let K3C in. Trying again in a moment"
+msgstr "메인이 접속을 받지 않았습니다. 잠시 뒤 다시 시도합니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:31
+msgid "The main router is connected by cable too, so relaying has stopped"
+msgstr "메인이 유선으로도 연결되어 있어 중계를 멈췄습니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:223
+msgid "The password must be 8 to 63 characters."
+msgstr "비밀번호는 8~63자여야 합니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:33
+msgid "The program that manages the connection kept stopping, so the wireless extension was turned off. Save and apply tries again"
+msgstr "접속 관리 프로그램이 자꾸 멈춰서 무선 확장을 껐습니다. 저장하고 적용을 누르면 다시 시도합니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:263
+msgid "The router reboots once without DirectConnect. Continue?"
+msgstr "DirectConnect 없이 한 번 재부팅합니다. 계속할까요?"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:330
+msgid "The same network as the main router"
+msgstr "메인과 같은 네트워크"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:35
+msgid "The saved settings are not valid. Choose the main Wi-Fi again"
+msgstr "저장된 설정이 올바르지 않습니다. 메인 Wi-Fi를 다시 고르세요"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:199
+msgid "The scan failed. Press the button again in a moment."
+msgstr "검색하지 못했습니다. 잠시 뒤 다시 눌러 주세요."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:102
+msgid "The status could not be read"
+msgstr "상태를 읽지 못했습니다"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:188
+msgid "The status could not be read."
+msgstr "상태를 읽지 못했습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:231
+msgid "This is still a trial boot. A reboot now goes back to the vendor firmware."
+msgstr "아직 시험 부팅입니다. 지금 재부팅하면 순정 펌웨어로 돌아갑니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:254
+msgid "Turn Wi-Fi on again"
+msgstr "Wi-Fi 다시 켜기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:121
+msgctxt "k3c"
+msgid "Turned off"
+msgstr "사용 안 함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:252
+msgid "Twice in a row a boot did not last 2 minutes, so Wi-Fi was not started."
+msgstr "두 번 연속으로 부팅이 2분을 못 버텨 Wi-Fi를 올리지 않았습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:29
+msgid "Unsupported kind of encryption"
+msgstr "지원하지 않는 암호 방식"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:322
+msgctxt "k3c"
+msgid "Use"
+msgstr "사용"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:306
+msgid "Use DirectConnect"
+msgstr "DirectConnect 켜기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:357
+msgid "Use hardware QoS"
+msgstr "하드웨어 QoS 켜기"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:312
+msgid "Use the crypto engine"
+msgstr "암호 엔진 사용"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:173
+msgid "VLAN filtering is on for br-lan"
+msgstr "br-lan에 VLAN 필터링이 켜져 있음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:310
+msgid "While the main router is off, new devices get no address. Give a device an address in %s by hand to reach this page."
+msgstr "메인이 꺼져 있으면 새 기기는 주소를 받지 못합니다. 기기에 %s를 직접 넣으면 이 화면에 들어올 수 있습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:201
+msgid "Wi-Fi hardware forwarding"
+msgstr "Wi-Fi 하드웨어 전달"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:305
+msgid "Wi-Fi hardware path (DirectConnect)"
+msgstr "Wi-Fi 하드웨어 경로 (DirectConnect)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:370
+msgid "Wi-Fi options"
+msgstr "Wi-Fi 옵션"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:246
+msgid "Wi-Fi was not turned on, because no firmware for the Wi-Fi chips was found: %s. The wired ports work as usual."
+msgstr "Wi-Fi 칩에 올릴 펌웨어를 찾지 못해 Wi-Fi를 켜지 않았습니다: %s. 유선은 그대로 쓸 수 있습니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:317
+#: package/k3c/luci-app-k3c/root/usr/share/luci/menu.d/luci-app-k3c.json:14
+msgid "Wireless Extension"
+msgstr "무선 확장"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:318
+msgid "With hardware flow offloading on, the switch handles these connections too. If the internet misbehaves, turn them off one by one; the processor handles them then."
+msgstr "하드웨어 플로 오프로드가 켜져 있을 때, 이런 연결도 스위치가 처리합니다. 인터넷이 이상하면 하나씩 꺼 보세요. 끄면 프로세서가 처리합니다."
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:28
+msgid "Wrong password"
+msgstr "비밀번호가 틀림"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:175
+msgid "a Wi-Fi network is outside br-lan (a guest SSID, for instance)"
+msgstr "br-lan이 아닌 Wi-Fi 네트워크(게스트 SSID 등)가 있음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:176
+msgid "a wired port is outside br-lan (a guest port, for instance)"
+msgstr "br-lan에 속하지 않은 유선 포트(게스트 등)가 있음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:219
+msgid "abnormal: %s (log in %s)"
+msgstr "비정상: %s (기록 %s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:111
+msgid "address %s"
+msgstr "받은 주소 %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:45
+msgid "bad address"
+msgstr "주소가 잘못됨"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:40
+msgid "bad network name"
+msgstr "네트워크 이름이 잘못됨"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:43
+msgid "bad password"
+msgstr "비밀번호에 쓸 수 없는 글자가 있음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:41
+msgid "bad radio"
+msgstr "라디오 이름이 잘못됨"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:192
+msgid "cannot be read"
+msgstr "읽을 수 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:79
+msgid "cannot be read (the radio is off)"
+msgstr "읽을 수 없음 (라디오가 꺼져 있음)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:47
+msgid "cannot lock"
+msgstr "잠금을 걸지 못함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:54
+msgid "cannot set %s"
+msgstr "%s 설정을 넣지 못함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:46
+msgid "cannot store the password"
+msgstr "비밀번호를 저장하지 못함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:55
+msgid "cannot write %s"
+msgstr "%s에 쓰지 못함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:108
+msgid "channel %s"
+msgstr "채널 %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:180
+msgid "confirmed (the next boot uses this firmware too)"
+msgstr "확정됨 (다음 부팅도 이 펌웨어)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:36
+msgid "could not write the boot loader's environment"
+msgstr "부트로더 환경 변수를 쓰지 못함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:94
+msgid "driver with DirectConnect (being checked)"
+msgstr "켜진 드라이버 (확인 중)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:93
+msgid "driver with DirectConnect (passed the 10 minute check)"
+msgstr "켜진 드라이버 (10분 확인 통과)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:133
+msgid "ended without a proper reboot (a hang and then the watchdog, for instance)"
+msgstr "정상 재부팅 없이 끝남 (멈춤 뒤 watchdog 등)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:35
+msgid "expected OpenWrt in bank A only"
+msgstr "A뱅크에만 OpenWrt가 있어야 함"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:146
+msgctxt "k3c"
+msgid "failed"
+msgstr "실패"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:119
+msgid "failed (%s)"
+msgstr "실패 (%s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:211
+msgctxt "k3c"
+msgid "hardware"
+msgstr "하드웨어"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:237
+msgid "hardware flow offloading"
+msgstr "하드웨어 플로 오프로드"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:102
+msgid "in use (speeds up IPsec and OpenVPN DCO)"
+msgstr "사용 중 (IPsec, OpenVPN DCO 가속)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:141
+msgid "it could not be copied from bank B (the storage may be full)"
+msgstr "B뱅크에서 복사하지 못함 (저장 공간 부족일 수 있음)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:130
+msgid "kernel panic"
+msgstr "커널 패닉"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:123
+msgid "no limit"
+msgstr "제한 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:48
+msgid "no network chosen"
+msgstr "고른 네트워크가 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:23
+msgid "no password"
+msgstr "암호 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:53
+msgid "no room in %s"
+msgstr "%s에 공간이 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:52
+msgid "no such radio: %s"
+msgstr "없는 라디오: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:97
+msgid "normal driver"
+msgstr "일반 드라이버"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:97
+msgid "normal driver: %s"
+msgstr "일반 드라이버: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:181
+msgid "not confirmed: the next boot is the vendor firmware (bank B)"
+msgstr "확정 전: 다음 부팅은 순정 펌웨어(B뱅크)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:104
+msgid "not in use (encryption in software)"
+msgstr "사용 안 함 (소프트웨어 암호)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:104
+msgid "not in use (encryption in software): %s"
+msgstr "사용 안 함 (소프트웨어 암호): %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:33
+msgid "not running from flash"
+msgstr "플래시에서 실행 중이 아님"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:23
+msgid "not supported"
+msgstr "지원하지 않음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:121
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:145
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:166
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:211
+msgctxt "k3c"
+msgid "off"
+msgstr "꺼짐"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:122
+msgid "off (it did not start; see k3c-qos in the system log)"
+msgstr "꺼짐 (시작하지 못함, 시스템 로그의 k3c-qos 참고)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:85
+msgid "off until the boot is confirmed: it comes up after that and a reboot (%s)"
+msgstr "부팅 확정 전이라 끔. 확정한 뒤 재부팅하면 올라갑니다 (%s)"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:202
+msgid "off, the processor does it: %s"
+msgstr "끔, 프로세서가 처리: %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:121
+msgid "off: SQM is on and the two cannot be used together"
+msgstr "꺼짐: SQM이 켜져 있어 함께 쓸 수 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:166
+msgctxt "k3c"
+msgid "on"
+msgstr "켜짐"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:226
+msgid "on (%s s). Unless it is removed, DirectConnect is turned off and the router reboots"
+msgstr "켜짐 (%s초). 지우지 않으면 DirectConnect를 끄고 재부팅"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:145
+msgctxt "k3c"
+msgid "running"
+msgstr "동작 중"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:125
+msgid "running · send %s, receive %s · accelerated connections: urgent %s / normal %s / bulk %s"
+msgstr "동작 중 · 보내기 %s, 받기 %s · 가속 중인 연결: 우선 %s / 보통 %s / 대량 %s"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:110
+msgid "signal %s dBm"
+msgstr "신호 %s dBm"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:211
+msgctxt "k3c"
+msgid "software"
+msgstr "소프트웨어"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:145
+msgctxt "k3c"
+msgid "starting"
+msgstr "올리는 중"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:146
+msgctxt "k3c"
+msgid "stopped"
+msgstr "멈춤"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:96
+msgid "the Wi-Fi driver is not loaded"
+msgstr "Wi-Fi 드라이버가 올라와 있지 않음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:139
+msgid "the firmware in bank B has no Wi-Fi files"
+msgstr "B뱅크의 펌웨어에 Wi-Fi 파일이 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:183
+msgid "the next boot tries bank B once"
+msgstr "다음 부팅에 B뱅크를 한 번 시험"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:182
+msgid "the next boot tries the new firmware once"
+msgstr "다음 부팅에 새 펌웨어를 한 번 시험"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:44
+msgid "the password is too short"
+msgstr "비밀번호가 너무 짧음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:189
+msgid "the saved password is used"
+msgstr "저장된 비밀번호를 씀"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:138
+msgid "the vendor firmware in bank B cannot be read"
+msgstr "B뱅크에서 순정 펌웨어를 읽을 수 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:140
+msgid "the vendor firmware in bank B is not the version that was tried"
+msgstr "B뱅크의 순정 펌웨어가 시험해 본 버전이 아님"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:174
+msgid "there is a VLAN interface on the LAN or the Wi-Fi"
+msgstr "LAN이나 Wi-Fi에 VLAN 인터페이스가 있음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:137
+msgid "there is no bank B, where the vendor firmware was"
+msgstr "순정 펌웨어가 있던 B뱅크가 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:172
+msgid "there is no bridge br-lan"
+msgstr "br-lan 브리지가 없음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:42
+msgid "this encryption is not supported"
+msgstr "지원하지 않는 암호 방식"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:87
+msgid "turned off in the settings"
+msgstr "설정에서 꺼 둠"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:37
+msgid "update_chk did not read back as 0"
+msgstr "update_chk가 0으로 되읽히지 않음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:44
+msgid "update_chk is '%s', not the trial state 2: not touched"
+msgstr "update_chk가 시험 상태 2가 아니라 '%s'라서 건드리지 않음"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/uplink.js:111
+msgid "waiting for an address"
+msgstr "주소를 받는 중"
+
+#: package/k3c/luci-app-k3c/htdocs/luci-static/resources/view/k3c/status.js:131
+msgid "watchdog reboot"
+msgstr "watchdog 재부팅"

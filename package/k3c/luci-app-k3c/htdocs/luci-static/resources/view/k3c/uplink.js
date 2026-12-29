@@ -13,25 +13,62 @@
  * /usr/libexec/k3c-uplink applies them.
  *
  * Network names come from the air. They only ever become text: E() takes a
- * string alone for HTML, so whatever is not fixed text goes in an array.
+ * string alone for HTML, so whatever is not fixed text goes in an array. A name
+ * is put into a translated sentence by format() only, never into the sentence
+ * that format() reads.
  */
 
 var commit = rpc.declare({ object: 'uci', method: 'commit', params: [ 'config' ], reject: true });
 
-var encText = { none: '암호 없음', psk2: 'WPA2', sae: 'WPA3', 'sae-mixed': 'WPA2/WPA3', other: '지원하지 않음' };
+var encText = { none: _('no password'), psk2: 'WPA2', sae: 'WPA3', 'sae-mixed': 'WPA2/WPA3', other: _('not supported') };
 var bandText = { '2g': '2.4GHz', '5g': '5GHz' };
 
 var whyText = {
-	not_found: '안 보임. 메인의 5GHz가 52~144번 채널이면 지원하지 않습니다',
-	wrong_key: '비밀번호가 틀림',
-	unsupported_enc: '지원하지 않는 암호 방식',
-	refused: '메인이 접속을 받지 않았습니다. 잠시 뒤 다시 시도합니다',
-	loop: '메인이 유선으로도 연결되어 있어 중계를 멈췄습니다',
-	overlap: '주소 대역이 겹쳐 메인에 접속하지 않고 있습니다',
-	crashed: '접속 관리 프로그램이 자꾸 멈춰서 무선 확장을 껐습니다. 저장하고 적용을 누르면 다시 시도합니다',
-	no_driver: '무선 확장 기능 없이 올라온 드라이버입니다 (/etc/config/k3c의 uplink_driver)',
-	bad_config: '저장된 설정이 올바르지 않습니다. 메인 Wi-Fi를 다시 고르세요'
+	not_found: _('Not seen. A main router on channels 52 to 144 of 5 GHz is not supported'),
+	wrong_key: _('Wrong password'),
+	unsupported_enc: _('Unsupported kind of encryption'),
+	refused: _('The main router did not let K3C in. Trying again in a moment'),
+	loop: _('The main router is connected by cable too, so relaying has stopped'),
+	overlap: _('The address ranges overlap, so K3C is not joining the main router'),
+	crashed: _('The program that manages the connection kept stopping, so the wireless extension was turned off. Save and apply tries again'),
+	no_driver: _('The driver was loaded without the wireless extension (uplink_driver in /etc/config/k3c)'),
+	bad_config: _('The saved settings are not valid. Choose the main Wi-Fi again')
 };
+
+/* the messages of k3c-uplink; anything else is shown as it is */
+var errorTexts = {
+	'bad network name': _('bad network name'),
+	'bad radio': _('bad radio'),
+	'this encryption is not supported': _('this encryption is not supported'),
+	'bad password': _('bad password'),
+	'the password is too short': _('the password is too short'),
+	'bad address': _('bad address'),
+	'cannot store the password': _('cannot store the password'),
+	'cannot lock': _('cannot lock'),
+	'no network chosen': _('no network chosen')
+};
+
+var errorPatterns = [
+	[ /^no such radio: (.*)$/, _('no such radio: %s') ],
+	[ /^no room in (.*)$/, _('no room in %s') ],
+	[ /^cannot set (.*)$/, _('cannot set %s') ],
+	[ /^cannot write (.*)$/, _('cannot write %s') ]
+];
+
+function errorLine(line) {
+	if (errorTexts.hasOwnProperty(line))
+		return errorTexts[line];
+	for (var i = 0; i < errorPatterns.length; i++) {
+		var m = line.match(errorPatterns[i][0]);
+		if (m)
+			return errorPatterns[i][1].format(m[1]);
+	}
+	return line;
+}
+
+function errorText(text) {
+	return String(text).trim().split('\n').map(errorLine).join(' ');
+}
 
 function helper(what) {
 	return fs.exec('/usr/libexec/k3c-uplink', [ what ]);
@@ -62,27 +99,27 @@ function lanNet(st) {
 
 function statusLine(st) {
 	if (!st)
-		return '상태를 읽지 못했습니다';
+		return _('The status could not be read');
 	var ssid = st.ssid || (st.set && st.set.ssid) || '';
 	switch (st.state) {
 	case 'connected':
 		var part = [];
 		if (st.freq)
-			part.push('채널 ' + channel(st.freq));
+			part.push(_('channel %s').format(channel(st.freq)));
 		if (st.signal != null)
-			part.push('신호 ' + st.signal + ' dBm');
-		part.push(st.ip ? '받은 주소 ' + st.ip : '주소를 받는 중');
-		return '연결됨: ' + ssid + ' (' + part.join(', ') + ')';
+			part.push(_('signal %s dBm').format(st.signal));
+		part.push(st.ip ? _('address %s').format(st.ip) : _('waiting for an address'));
+		return _('Connected: %s (%s)').format(ssid, part.join(', '));
 	case 'connecting':
-		return '연결하는 중: ' + ssid;
+		return _('Connecting: %s').format(ssid);
 	case 'searching':
-		return whyText[st.why] || '메인을 찾는 중';
+		return whyText[st.why] || _('Looking for the main router');
 	case 'held':
-		return whyText[st.why] || '접속을 멈춤';
+		return whyText[st.why] || _('Not joining');
 	}
 	if (!st.enabled)
-		return '사용 안 함';
-	return whyText[st.why] || '시작하는 중이거나 멈춰 있음 (그 대역의 K3C Wi-Fi가 켜져 있는지 확인하세요)';
+		return _('Turned off', 'k3c');
+	return whyText[st.why] || _('Starting, or stopped (check that the K3C Wi-Fi of that band is on)');
 }
 
 function renderStatus(st) {
@@ -91,7 +128,7 @@ function renderStatus(st) {
 		out.push(E('div', { 'class': 'alert-message warning' }, [ whyText.loop ]));
 	if (st && st.overlap)
 		out.push(E('div', { 'class': 'alert-message warning' },
-			[ '메인과 K3C의 주소 대역이 같습니다(' + lanNet(st) + '). K3C의 LAN 주소를 바꿔 주세요. 바꾸면 다시 접속합니다' ]));
+			[ _('The main router and K3C use the same address range (%s). Change the LAN address of K3C. It joins again after the change').format(lanNet(st)) ]));
 	return out;
 }
 
@@ -128,18 +165,18 @@ return view.extend({
 			if (usable && selected == null && n.ssid === saved.ssid && n.device === saved.device)
 				selected = entries.length;
 			options.push(E('option', { 'value': String(entries.length), 'disabled': usable ? null : '' }, [ [
-				n.ssid != null ? n.ssid : '(읽을 수 없는 이름)', bandText[n.band] || n.band,
+				n.ssid != null ? n.ssid : _('(unreadable name)'), bandText[n.band] || n.band,
 				n.signal + ' dBm', encText[n.enc] || n.enc ].join('   ') ]));
 			entries.push({ ssid: n.ssid, device: n.device, encryption: n.enc });
 		});
 		if (saved.ssid && selected == null) {
 			selected = entries.length;
 			options.unshift(E('option', { 'value': String(entries.length) },
-				[ saved.ssid + '   (저장됨' + (networks ? ', 지금 안 보임' : '') + ')' ]));
+				[ saved.ssid + '   ' + (networks ? _('(saved, not seen now)') : _('(saved)')) ]));
 			entries.push({ ssid: saved.ssid, device: saved.device, encryption: saved.encryption });
 		}
-		options.unshift(E('option', { 'value': '' }, [ !networks ? '(검색을 누르면 목록이 나옵니다)' :
-			!networks.length ? '(보이는 네트워크 없음)' : '(고르세요)' ]));
+		options.unshift(E('option', { 'value': '' }, [ !networks ? _('(press Scan for the list)') :
+			!networks.length ? _('(no networks seen)') : _('(choose)') ]));
 		this.entries = entries;
 		dom.content(this.list, options);
 		this.list.value = selected == null ? '' : String(selected);
@@ -149,19 +186,19 @@ return view.extend({
 	choiceChanged: function() {
 		var pick = this.chosen(), saved = this.saved;
 		this.password.disabled = !!pick && pick.encryption == 'none';
-		this.password.placeholder = pick && saved.has_key && pick.ssid === saved.ssid ? '저장된 비밀번호를 씀' : '';
+		this.password.placeholder = pick && saved.has_key && pick.ssid === saved.ssid ? _('the saved password is used') : '';
 	},
 
 	handleScan: function() {
 		var view = this;
-		dom.content(this.list, E('option', { 'value': '' }, [ '검색하는 중...' ]));
+		dom.content(this.list, E('option', { 'value': '' }, [ _('Scanning...', 'k3c') ]));
 		dom.content(this.scanNote, []);
 		return readJson('scan').then(function(res) {
 			view.fillList(res ? res.networks : null);
 			if (!res)
-				dom.content(view.scanNote, [ '검색하지 못했습니다. 잠시 뒤 다시 눌러 주세요.' ]);
+				dom.content(view.scanNote, [ _('The scan failed. Press the button again in a moment.') ]);
 			else if (res.off && res.off.length)
-				dom.content(view.scanNote, [ '검색하지 못한 대역이 있습니다. 그 대역의 K3C Wi-Fi가 켜져 있어야 합니다.' ]);
+				dom.content(view.scanNote, [ _('One band could not be scanned. The K3C Wi-Fi of that band has to be on.') ]);
 		});
 	},
 
@@ -176,16 +213,16 @@ return view.extend({
 	/* what is wrong with the form, or null */
 	wrong: function(enabled, pick, key) {
 		if (enabled && !pick)
-			return '메인 Wi-Fi를 고르세요.';
+			return _('Choose the main Wi-Fi.');
 		if (!pick || pick.encryption == 'none')
 			return null;
 		if (key) {
 			var bytes = new TextEncoder().encode(key).length;
 			if (pick.encryption == 'psk2' && /^[0-9a-fA-F]{64}$/.test(key))
 				return null;
-			return bytes < 8 || bytes > 63 || /[\x00-\x1f\x7f]/.test(key) ? '비밀번호는 8~63자여야 합니다.' : null;
+			return bytes < 8 || bytes > 63 || /[\x00-\x1f\x7f]/.test(key) ? _('The password must be 8 to 63 characters.') : null;
 		}
-		return enabled && !(this.saved.has_key && pick.ssid === this.saved.ssid) ? '비밀번호를 넣으세요.' : null;
+		return enabled && !(this.saved.has_key && pick.ssid === this.saved.ssid) ? _('Enter the password.') : null;
 	},
 
 	handleApply: function() {
@@ -229,7 +266,7 @@ return view.extend({
 			return helper('apply');
 		}).then(function(res) {
 			if (res.code != 0) {
-				ui.addNotification(null, E('p', {}, [ '적용하지 못했습니다: ' + (res.stderr || res.code) ]), 'danger');
+				ui.addNotification(null, E('p', {}, [ _('Not applied: %s').format(res.stderr ? errorText(res.stderr) : res.code) ]), 'danger');
 				return;
 			}
 			view.password.value = '';
@@ -238,13 +275,11 @@ return view.extend({
 					has_key: !!key || (view.saved.has_key && view.saved.ssid === pick.ssid) };
 			view.choiceChanged();
 			view.same = same;
-			ui.addNotification(null, E('p', {}, [ '적용합니다. 상태가 바뀌기까지 30초쯤 걸릴 수 있습니다.' ]));
+			ui.addNotification(null, E('p', {}, [ _('Applying. It can take about 30 seconds for the status to change.') ]));
 			if (moved)
-				ui.addNotification(null, E('p', {}, [ '기기가 받는 주소가 바뀝니다. K3C에 유선으로 연결한 기기는 ' +
-					'랜선을 뽑았다 다시 꽂고, Wi-Fi 기기는 Wi-Fi를 껐다 켜 주세요. 그대로 두면 새 주소를 받기까지 ' +
-					'한참 걸릴 수 있습니다.' ]), 'warning');
+				ui.addNotification(null, E('p', {}, [ _('The addresses the devices get change. Unplug the cable of wired devices on K3C and plug it in again, and turn Wi-Fi off and on on wireless devices. Left alone, they can take a long time to get a new address.') ]), 'warning');
 		}).catch(function(e) {
-			ui.addNotification(null, E('p', {}, [ '적용하지 못했습니다: ' + e.message ]), 'danger');
+			ui.addNotification(null, E('p', {}, [ _('Not applied: %s').format(e.message) ]), 'danger');
 		});
 	},
 
@@ -272,36 +307,34 @@ return view.extend({
 			'change': function() { view.styleChanged(); } });
 		this.keepAp = E('input', { 'type': 'checkbox', 'checked': !st || st.keep_ap !== false ? '' : null });
 		this.styleNote = E('div', { 'class': 'alert-message notice' }, [
-			'메인이 꺼져 있으면 새 기기는 주소를 받지 못합니다. 기기에 ' + lanNet(st) +
-			'를 직접 넣으면 이 화면에 들어올 수 있습니다.' ]);
+			_('While the main router is off, new devices get no address. Give a device an address in %s by hand to reach this page.').format(lanNet(st)) ]);
 		this.styleChanged();
 
 		/* no scan by itself: it stops that band's devices for a moment */
 		this.fillList(null);
 
 		return E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, '무선 확장'),
+			E('h2', {}, [ _('Wireless Extension') ]),
 			E('div', { 'class': 'cbi-map-descr' },
-				'다른 공유기(메인)의 Wi-Fi에 접속해 K3C 아래 기기들이 인터넷을 쓰게 합니다. ' +
-				'K3C Wi-Fi의 채널은 메인을 따라갑니다.'),
+				[ _('Joins the Wi-Fi of another router (the main router) so that the devices behind K3C get to the internet. The channel of the K3C Wi-Fi follows the main router.') ]),
 			E('div', { 'class': 'cbi-section' }, [
-				field('상태', [ status ]),
-				field('사용', [ this.enable ]),
-				field('메인 Wi-Fi', [ this.list, ' ',
+				field(_('Status', 'k3c'), [ status ]),
+				field(_('Use', 'k3c'), [ this.enable ]),
+				field(_('Main Wi-Fi'), [ this.list, ' ',
 					E('button', { 'class': 'btn cbi-button cbi-button-neutral',
-						'click': ui.createHandlerFn(this, 'handleScan') }, [ '검색' ]),
-					this.scanNote ], '검색하는 동안 K3C Wi-Fi가 2~3초 멈출 수 있습니다.'),
-				field('비밀번호', [ this.password ]),
-				field('K3C 아래 기기', [
-					E('label', {}, [ this.routedStyle, ' 따로 둔 네트워크 (기본, 가장 안정적)' ]), E('br'),
-					E('label', {}, [ this.sameStyle, ' 메인과 같은 네트워크' ]),
+						'click': ui.createHandlerFn(this, 'handleScan') }, [ _('Scan', 'k3c') ]),
+					this.scanNote ], _('The K3C Wi-Fi can pause for 2 to 3 seconds during a scan.')),
+				field(_('Password', 'k3c'), [ this.password ]),
+				field(_('Devices behind K3C'), [
+					E('label', {}, [ this.routedStyle, ' ', _('A network of their own (default, the most stable)') ]), E('br'),
+					E('label', {}, [ this.sameStyle, ' ', _('The same network as the main router') ]),
 					this.styleNote ]),
-				field('접속에 쓰는 대역에서 K3C Wi-Fi도 켜기', [ this.keepAp ])
+				field(_('Keep the K3C Wi-Fi on too in the band used for joining'), [ this.keepAp ])
 			]),
 			E('div', { 'class': 'cbi-page-actions' }, [
-				E('span', {}, [ '적용하는 동안 K3C Wi-Fi가 잠깐 끊깁니다. ' ]),
+				E('span', {}, [ _('The K3C Wi-Fi drops for a moment while this is applied.'), ' ' ]),
 				E('button', { 'class': 'btn cbi-button cbi-button-apply important',
-					'click': ui.createHandlerFn(this, 'handleApply') }, [ '저장하고 적용' ])
+					'click': ui.createHandlerFn(this, 'handleApply') }, [ _('Save and apply', 'k3c') ])
 			])
 		]);
 	}
