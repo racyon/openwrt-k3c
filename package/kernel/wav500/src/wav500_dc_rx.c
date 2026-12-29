@@ -1269,8 +1269,14 @@ static int dc_short_add(struct wav500_dc_rxe *x, struct gswip_priv *g, u16 max)
 	struct dc_pce_row r, got;
 	int err;
 
-	/* the keys "any" of the port's own rule, in use or not */
+	/*
+	 * The keys "any" of the port's own rule. With dc_l2 that row is off,
+	 * and whether the switch still gives its keys is not known: then the
+	 * copy dc_l2 made of it (L2_ROW_REST).
+	 */
 	err = dc_pce_read(g, x->slot->ep, &r);
+	if (!err && dc_pce_port(&r) != x->slot->ep)
+		err = dc_pce_read(g, 24 + idx, &r);
 	if (!err && dc_pce_port(&r) != x->slot->ep)
 		err = -ENODATA;
 	if (!err)
@@ -1334,10 +1340,12 @@ int wav500_dc_rxe_short(struct wav500_dc_rxe *x, u16 max)
 		return -ENODEV;
 	mutex_lock(&x->mib_lock);
 	if (max != x->short_len) {
-		if (max && (READ_ONCE(x->off) || !x->hooked))
+		if (max && (READ_ONCE(x->off) || !x->hooked)) {
 			err = -ENODEV;
-		else
+			rx_info(x, "short: refused, no upload path");
+		} else {
 			err = dc_short_set(x, max);
+		}
 	}
 	mutex_unlock(&x->mib_lock);
 	return err;
