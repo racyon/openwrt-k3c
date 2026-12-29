@@ -245,7 +245,7 @@ static void wav500_sender_dump(struct wav500_priv *priv)
  */
 static void wav500_class3_error(struct wav500_priv *priv, u32 off)
 {
-	u8 m[1 + 8 * 8];
+	u8 m[ALIGN(1 + 8 * 8, 4)];	/* read in words */
 	int i;
 
 	wav500_shram_read_bytes(priv, off, m, sizeof(m));

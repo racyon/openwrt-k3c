@@ -45,12 +45,16 @@ static inline enum wav500_watch_do wav500_watch_step(uint32_t quiet_ms,
 	return WAV500_WATCH_ASK;
 }
 
+/* no longer than this: until then silence does not count */
+#define WAV500_CSA_DELAY_MAX_MS	10000
+
 /* until an announced switch: @count beacon intervals of @bi time units */
 static inline uint32_t wav500_csa_delay_ms(uint8_t count, uint16_t bi)
 {
 	uint32_t tu = !bi || bi > 1000 ? 100 : bi;
+	uint32_t ms = (count ? count : 1) * tu * 1024 / 1000;
 
-	return (count ? count : 1) * tu * 1024 / 1000;
+	return ms < WAV500_CSA_DELAY_MAX_MS ? ms : WAV500_CSA_DELAY_MAX_MS;
 }
 
 /*

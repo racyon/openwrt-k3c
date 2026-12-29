@@ -1197,9 +1197,12 @@ static void wav500_sta_csa_rx(struct wiphy *wiphy, struct wiphy_work *work)
 			    link->bssid);
 		goto leave;
 	}
-	/* nothing changes for us */
-	if (freq == link->freq && new_cf1 == link->cf1)
+	/* nothing changes for us, or no longer */
+	if (freq == link->freq && new_cf1 == link->cf1) {
+		wiphy_delayed_work_cancel(wiphy, &link->csa_due);
+		link->csa_pending = false;
 		return;
+	}
 
 	delay = msecs_to_jiffies(wav500_csa_delay_ms(info.count, bi));
 	link->csa_at = jiffies + delay;

@@ -1228,6 +1228,9 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 		if (wav500_vif_is_client(vif)) {
 			if (auth)
 				wav500_ba_release(vif->priv);
+			else
+				wav500_dc_flow_uplink_gone(vif->priv,
+							   vif->vap_id);
 			return 0;
 		}
 		if (!auth) {
