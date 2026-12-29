@@ -28,10 +28,17 @@ const RUN = getenv('WAV500_RUN') ?? '/var/run/wav500';
 const SYS = getenv('WAV500_SYS') ?? '/sys';
 const HOSTAPD = getenv('WAV500_HOSTAPD') ?? '/usr/sbin/hostapd';
 const UPLINK = getenv('WAV500_UPLINK') ?? '/usr/lib/k3c-wifi/uplink.uc';
+const PROCSYS = getenv('WAV500_PROCSYS') ?? '/proc/sys';
 const UCODE = '/usr/bin/ucode';
-// ms to look for the main router before the access points start without it;
-// netifd gives the whole setup 30 s
-const FIND_MS = +(getenv('WAV500_FIND_MS') ?? 12000);
+// ms to look for the main router before the access points start without it
+const FIND_MS = +(getenv('WAV500_FIND_MS') ?? 8000);
+// netifd kills a handler after 30 s: nothing of the uplink waits past this,
+// counted from the start of the setup
+const START_MS = +(getenv('WAV500_START_MS') ?? 18000);
+// A supervisor that ends by itself within QUICK_DEATH s ended too soon. After
+// MAX_DEATHS of those it is not started any more, until a new apply.
+const QUICK_DEATH = 300;
+const MAX_DEATHS = 3;
 
 // the driver's interface combination: access points per radio
 const MAX_BSS = 4;
@@ -685,6 +692,39 @@ function ours(pidfile, mark) {
 	return index(fs.readfile(`/proc/${pid}/cmdline`) ?? '', mark) >= 0 ? pid : 0;
 }
 
+function ms_since(start) {
+	let t = clock(true);
+	return (t[0] - start[0]) * 1000 + int((t[1] - start[1]) / 1000000);
+}
+
+// how many supervisors in a row have ended too soon
+function deaths(ifname) {
+	return +(read(`${RUN}/${ifname}.uplink.deaths`) || 0);
+}
+
+// Before the supervisor is stopped: is it gone already? Then netifd is setting
+// the radio up again for that, at once and as often as it happens.
+function count_death(ifname) {
+	let run = `${RUN}/${ifname}`;
+	let text = fs.readfile(`${run}.uplink.cfg`);
+	if (!text)
+		return;
+	let started = null;
+	try {
+		started = json(text).started;
+	}
+	catch (e) {}
+	let soon = started != null && clock(true)[0] - started < QUICK_DEATH;
+	if (ours(`${run}.uplink.pid`, `${run}.uplink.cfg`)) {
+		if (!soon)
+			fs.unlink(`${run}.uplink.deaths`);
+		return;
+	}
+	let n = soon ? deaths(ifname) + 1 : 1;
+	write_private(`${run}.uplink.deaths`, `${n}\n`);
+	log(`wav500: ${ifname}: the uplink's supervisor had ended by itself (${n})`);
+}
+
 // the supervisor with what it started, and the netdev
 function stop_uplink(ifname) {
 	let up = uplink_name(ifname);
@@ -694,6 +734,7 @@ function stop_uplink(ifname) {
 		fs.unlink(`${RUN}/uplink.json`);
 	if (!fs.access(`${run}.uplink.cfg`) && !fs.access(`${SYS}/class/net/${up}`))
 		return;
+	count_death(ifname);
 	// the supervisor first: it ends the other two itself
 	for (let p in [ [ `${run}.uplink.pid`, `${run}.uplink.cfg` ],
 			[ `${run}.wpa.pid`, `${run}.wpa.conf` ],
@@ -721,7 +762,10 @@ function make_client(ifname, cfg, primary) {
 
 	if (!mac || sh([ 'iw', 'phy', phy, 'interface', 'add', up, 'type', 'managed' ]))
 		return false;
-	if (sh([ 'ip', 'link', 'set', up, 'address', mac ]) || sh([ 'ip', 'link', 'set', up, 'up' ])) {
+	// K3C is not to answer for its LAN address in the main router's network,
+	// where that may be somebody else's: set before it can be heard there
+	if (!fs.writefile(`${PROCSYS}/net/ipv4/conf/${up}/arp_ignore`, '1') ||
+	    sh([ 'ip', 'link', 'set', up, 'address', mac ]) || sh([ 'ip', 'link', 'set', up, 'up' ])) {
 		sh([ 'iw', 'dev', up, 'del' ]);
 		return false;
 	}
@@ -742,23 +786,24 @@ function own_addresses(uci) {
 	return uniq(filter(own, (m) => length(m)));
 }
 
-// { main, seen }: the main router if it is there within FIND_MS, and the
+// { main, seen }: the main router if it is there within @budget ms, and the
 // networks of its name that were seen last
-function find_main(up, want, own) {
+function find_main(up, want, own, budget) {
 	let start = clock(true), seen = [];
 
-	while (true) {
-		let list = parse_scan(output(`timeout 5 iw dev ${up} scan flush 2>/dev/null`));
+	while (budget > 0) {
+		let left = max(1, min(5, int((budget - ms_since(start) + 999) / 1000)));
+		let list = parse_scan(output(`timeout ${left} iw dev ${up} scan flush 2>/dev/null`));
 		seen = filter(list, (b) => b.ssid == want.ssid);
 		let main = pick_main(seen, want, own);
-		let t = clock(true);
-		if (main || (t[0] - start[0]) * 1000 + (t[1] - start[1]) / 1000000 >= FIND_MS)
+		if (main || ms_since(start) + 1000 >= budget)
 			return { main, seen };
 		sleep(1000);
 	}
+	return { main: null, seen };
 }
 
-function start_supervisor(dev, ifname, band, uplink, entries, found) {
+function start_supervisor(dev, ifname, band, uplink, entries, found, began) {
 	let cfg_path = `${RUN}/${ifname}.uplink.cfg`;
 	let pid_path = `${RUN}/${ifname}.uplink.pid`;
 	let mode = pick_mode(band, pick_channel(band, dev.channel), dev.htmode);
@@ -769,10 +814,11 @@ function start_supervisor(dev, ifname, band, uplink, entries, found) {
 		ap: length(entries) > 0, width: mode.n && digits ? +digits[1] : 20,
 		vht: band == '5g' && mode.ac,
 		want: uplink.want, own: found.own, seen: found.seen,
+		started: clock(true)[0],
 	};
 
 	// hostapd has to be done: it sets the radio's channel
-	for (let i = 0; i < 30 && length(entries); i++) {
+	for (let i = 0; i < 30 && length(entries) && ms_since(began) < START_MS; i++) {
 		if (index(output(`iw dev ${ifname} info 2>/dev/null`), '\n\tssid ') >= 0)
 			break;
 		sleep(100);
@@ -789,6 +835,8 @@ function start_supervisor(dev, ifname, band, uplink, entries, found) {
 }
 
 function setup() {
+	let began = clock(true), asked = false;
+
 	// first: the teardown is told where to go by this
 	netifd.set_data({ phy, wav500: true });
 
@@ -805,6 +853,12 @@ function setup() {
 		netifd.set_retry(false);
 		return 1;
 	}
+
+	// how long it took with the uplink, to be read on the router
+	let took = () => {
+		if (asked)
+			log(`wav500: ${ifname}: set up with the wireless uplink in ${ms_since(began)} ms`);
+	};
 
 	let dev = data.config;
 	let band = dev.band ?? (+dev.channel > 14 ? '5g' : '2g');
@@ -824,7 +878,10 @@ function setup() {
 		if (iface.config.mode != 'sta')
 			continue;
 		uci ??= cursor();
+		asked = true;
 		let res = uplink ? { error: 'only one wireless uplink' } : check_uplink(uci, key, iface);
+		if (!res.error && deaths(ifname) >= MAX_DEATHS)
+			res = { why: 'crashed', error: 'the uplink is off: its supervisor kept ending' };
 		if (res.error) {
 			log(`wav500: ${iface.name}: ${res.error}`);
 			netifd.bss_failed(key, '', res.error);
@@ -877,7 +934,8 @@ function setup() {
 			// as launch() does, which may not run for this radio
 			sh([ 'iw', 'reg', 'set', country_of(dev) ]);
 			let own = own_addresses(uci);
-			found = find_main(uplink_name(ifname), uplink.want, own);
+			found = find_main(uplink_name(ifname), uplink.want, own,
+					  min(FIND_MS, START_MS - ms_since(began)));
 			found.own = own;
 			log(`wav500: ${ifname}: the main router ${found.main ? `is on ${found.main.freq} MHz` : 'was not found yet'}`);
 			if (!flag(uci.get('k3c', 'uplink', 'keep_ap'), true)) {
@@ -916,16 +974,18 @@ function setup() {
 				fs.unlink(`${RUN}/${ifname}.want`);
 			else
 				fs.writefile(`${RUN}/${ifname}.failed`, '');
+			took();
 			return 1;
 		}
 	}
 
 	if (uplink) {
-		if (start_supervisor(dev, ifname, band, uplink, entries, found))
+		if (start_supervisor(dev, ifname, band, uplink, entries, found, began))
 			netifd.set_vif(uplink.key, uplink_name(ifname));
 		else
 			log(`wav500: ${ifname}: the uplink's supervisor did not start`);
 	}
+	took();
 	netifd.set_up();
 	return 0;
 }

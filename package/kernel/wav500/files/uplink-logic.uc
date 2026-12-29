@@ -87,7 +87,8 @@ export function parse_scan(text) {
 			else if (part == 'SSID')
 				b.ssid = unescape(substr(m[2], 1));
 			else if (part == 'capability')
-				b.privacy = index(m[2], 'Privacy') >= 0;
+				// the number: the small iw of the image has no words
+				b.privacy = !!(hex(match(m[2], /\(0x([0-9a-fA-F]+)\)/)?.[1] ?? '0') & 0x10);
 			else if (part == 'WPA')
 				b.wpa = true;
 			else if (part == 'RSN')
@@ -296,9 +297,11 @@ function give_up(s, why, hold, now) {
 }
 
 // Event: { type } of parse_event() or 'start' (with list: what was seen just
-// before), 'end', 'tick', 'scan' (with list), 'scan_failed'. Actions in order: { do: 'scan', freq (null: all) }, { do: 'channel',
-// main } for K3C's own Wi-Fi, { do: 'connect', main }, { do: 'stop' } the
-// supplicant and whatever goes out by the uplink.
+// before), 'end', 'tick', 'scan' (with list), 'scan_failed', 'overlap' (the
+// main router's network is the LAN's), 'free' (it is not any more). Actions in
+// order: { do: 'scan', freq (null: all) }, { do: 'channel', main } for K3C's
+// own Wi-Fi, { do: 'connect', main }, { do: 'stop' } the supplicant and
+// whatever goes out by the uplink.
 export function next_step(state, event, now) {
 	let s = { ...state }, actions = [], t = event?.type;
 
@@ -306,6 +309,26 @@ export function next_step(state, event, now) {
 		s.state = 'off';
 		s.why = s.scan = null;
 		return { state: s, actions: [ { do: 'stop' } ] };
+	}
+
+	// held: no link and so no address, until the LAN's address changes
+	if (t == 'overlap' && s.state != 'off') {
+		s.state = 'held';
+		s.why = 'overlap';
+		s.scan = null;
+		s.since = now;
+		return { state: s, actions: [ { do: 'stop' } ] };
+	}
+	if (s.state == 'held') {
+		if (t == 'free') {
+			s.state = 'searching';
+			s.why = null;
+			s.since = now;
+			s.hold = now;
+			s.missed = false;
+			actions = [ look(s, s.freq, now) ];
+		}
+		return { state: s, actions };
 	}
 
 	if (s.state == 'off') {

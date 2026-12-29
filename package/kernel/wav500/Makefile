@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=wav500
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -19,7 +19,7 @@ define Package/wav500-k3c
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Phicomm K3C Wi-Fi (wav500, DirectConnect, netifd handler)
-  DEPENDS:=@TARGET_intel_mips +kmod-wav500 +wpad-mbedtls +wireless-regdb +iw +wifi-scripts
+  DEPENDS:=@TARGET_intel_mips +kmod-wav500 +wpad-mbedtls +wireless-regdb +iw +wifi-scripts +ucode-mod-socket
 endef
 
 define Package/wav500-k3c/description

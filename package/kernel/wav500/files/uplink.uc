@@ -6,11 +6,14 @@
 //
 //   uplink.uc run <config.json>	started by wireless.uc (see there)
 //   uplink.uc scan			the networks for the LuCI page, as JSON
+//   uplink.uc probe <dev> <address>	is the address there? (used by "run")
 //
 // What to do is next_step() of k3c.uplink. Here it is carried out: the scans,
 // wpa_supplicant on one channel, K3C's access point to that channel, relayd for
 // the same-network style, and the status file. netifd runs DHCP on the network
-// of the uplink (wwan) as soon as the link is up.
+// of the uplink (wwan) as soon as the link is up, and ends it when the link
+// goes. That network is never taken down or up from here: netifd would set the
+// radio up again without the uplink, and with it, and so on.
 //
 // The password is in the config files only (mode 600): never on a command line,
 // in the log or in the status.
@@ -130,6 +133,52 @@ function page_scan() {
 	printf('%J\n', { networks: page_list(list, own), off });
 }
 
+/* ---- is the main router there by a cable? ---- */
+
+// An ARP probe (RFC 5227: no sender address) for @ip out of @dev. Whoever has
+// the address answers that, whatever its routes say. (A question with the
+// LAN's address as its sender, as ping would ask it, is dropped by a router
+// that has no way back there.) Ends the program: 10 it is there, 11 asked and
+// nothing came, anything else: could not ask.
+function probe(dev, ip) {
+	let socket;
+	try {
+		socket = require('socket');
+	}
+	catch (e) {
+		exit(2);
+	}
+	let mac = split(read(`${SYS}/class/net/${dev}/address`), ':');
+	let to = split(ip ?? '', '.');
+	if (length(mac) != 6 || length(to) != 4)
+		exit(2);
+	let tpa = join('', map(to, (v) => chr(+v)));
+	// ethernet, IPv4, their lengths, "request"; the sender has no address
+	let frame = '\x00\x01\x08\x00\x06\x04\x00\x01' + join('', map(mac, (v) => chr(hex(v)))) +
+		    '\x00\x00\x00\x00' + '\x00\x00\x00\x00\x00\x00' + tpa;
+	// everybody; bind() wants an address too and takes no notice of it
+	let there = { family: socket.AF_PACKET, protocol: 0x0806, interface: dev, address: 'ff:ff:ff:ff:ff:ff' };
+	let sock = socket.create(socket.AF_PACKET, socket.SOCK_DGRAM, 0);
+	if (!sock || !sock.bind(there))
+		exit(2);
+	for (let i = 0; i < 2; i++) {
+		if (!sock.send(frame, 0, there))
+			exit(2);
+		let start = clock(true);
+		for (let left = 500; left > 0; ) {
+			let ready = socket.poll(left, sock);
+			if (!(ready?.[0]?.[1] & socket.POLLIN))
+				break;
+			// anything that has the address as its sender's
+			if (substr(sock.recv(64) ?? '', 14, 4) == tpa)
+				exit(10);
+			let t = clock(true);
+			left = 500 - (t[0] - start[0]) * 1000 - int((t[1] - start[1]) / 1000000);
+		}
+	}
+	exit(11);
+}
+
 /* ---- the supervisor ---- */
 
 function supervise(path) {
@@ -143,7 +192,6 @@ function supervise(path) {
 		}
 
 	const STATUS = `${RUN}/uplink.json`;
-	const DOWNED = `${RUN}/uplink.down`;
 	const WPA_CONF = `${RUN}/${cfg.ifname}.wpa.conf`;
 	const WPA_LOG = `${RUN}/${cfg.ifname}.wpa.log`;
 	const WPA_PID = `${RUN}/${cfg.ifname}.wpa.pid`;
@@ -161,6 +209,7 @@ function supervise(path) {
 	let net = {}, signal = null;		// what netifd and the driver say
 	let overlap = null;			// the main router's network, if it is the LAN's
 	let looped = false, loop_seen = 0, relay_at = null;
+	let probing = null;			// the gateway is being asked on the LAN
 	let misses = 0, last_step = null, last_check = null, last_signal = null;
 	let was = null, since = time(), shown = null;
 	let timer;
@@ -221,14 +270,6 @@ function supervise(path) {
 
 	/* ---- the uplink's network ---- */
 
-	const bring_up = () => {
-		overlap = null;
-		if (!fs.access(DOWNED))
-			return;
-		ubus.call(`network.interface.${cfg.network}`, 'up');
-		fs.unlink(DOWNED);
-	};
-
 	const stop_relay = () => {
 		let run = relay;
 		relay = null;
@@ -280,26 +321,17 @@ function supervise(path) {
 		return uci.get('k3c', 'uplink', 'enabled') == '1' && uci.get('k3c', 'uplink', 'style') == 'same';
 	};
 
-	// the same-network style: relayd runs, unless the main router is reachable
-	// by cable as well, which would make a ring
-	const relay_step = () => {
-		let same = same_style();
-
-		if (!same)
-			looped = false;
-		if (!same || overlap || !net.ip || !net.gateway) {
-			stop_relay();
+	// The gateway has just been asked for on the LAN (@code: how probe()
+	// ended). It can only answer there by a cable, and then relaying would
+	// make a ring.
+	const relay_decide = (asked, code) => {
+		if (state.state != 'connected' || overlap || !same_style() ||
+		    net.gateway != asked.gateway || net.bridge != asked.bridge)
 			return;
-		}
 		let mac = gateway_mac();
-		if (!mac) {
-			// no relay before it can be checked
-			system([ 'sh', '-c', 'ping -c 1 -W 1 -I "$1" "$2" >/dev/null 2>&1 </dev/null &',
-				 'sh', cfg.client, net.gateway ]);
-			if (!relay)
-				return;
-		} else if (fdb_wired_has(fs.readfile(`${SYS}/class/net/${net.bridge}/brforward`),
-					 mac, wired_ports(net.bridge))) {
+		// or its frames came in there by themselves
+		if (code == 10 || (mac && fdb_wired_has(fs.readfile(`${SYS}/class/net/${net.bridge}/brforward`),
+							mac, wired_ports(net.bridge)))) {
 			if (!looped)
 				log('the main router is reachable by cable too: not relaying');
 			looped = true;
@@ -307,45 +339,93 @@ function supervise(path) {
 			stop_relay();
 			return;
 		}
+		if (relay && (relay.ip != net.ip || relay.gateway != net.gateway || relay.bridge != net.bridge))
+			stop_relay();
+		// not asked or not known: nothing is started on a guess
+		if (code != 11 || !mac)
+			return;
 		if (looped) {
 			if (now() - loop_seen < LOOP_CLEAR)
 				return;
 			looped = false;
 		}
-		if (relay && (relay.ip != net.ip || relay.gateway != net.gateway || relay.bridge != net.bridge))
-			stop_relay();
 		if (!relay && (relay_at == null || now() - relay_at >= CHECK))
 			start_relay();
+	};
+
+	// the same-network style: relayd runs, unless the main router is reachable
+	// by cable as well
+	const relay_step = () => {
+		let same = same_style();
+
+		if (!same)
+			looped = false;
+		if (!same || overlap || !net.ip || !net.gateway) {
+			probing = null;
+			stop_relay();
+			return;
+		}
+		if (probing && now() - probing.at < 2 * CHECK)
+			return;
+		let asked = probing = { gateway: net.gateway, bridge: net.bridge, at: now() };
+		// First a ping on the uplink if its address there is not known, so
+		// that it will be. Then the question on the LAN.
+		asked.proc = uloop.process('/bin/sh', [ '-c',
+			'exec >/dev/null 2>&1 </dev/null; [ -z "$4" ] || ping -c 1 -W 1 -I "$4" "$3"; ' +
+			'exec ucode "$1" probe "$2" "$3"',
+			'sh', sourcepath(), net.bridge, net.gateway, gateway_mac() ? '' : cfg.client ], null, safe((code) => {
+				if (probing !== asked)
+					return;
+				probing = null;
+				relay_decide(asked, code);
+				update();
+			}));
+		if (!asked.proc)
+			probing = null;
+	};
+
+	const address_of = (status) => {
+		let a = status?.['ipv4-address']?.[0];
+		return a ? `${a.address}/${a.mask}` : null;
+	};
+
+	let feed;
+
+	// The same addresses on both sides: K3C could not be reached any more. So
+	// it leaves that network: without the link netifd ends DHCP.
+	const give_way = (cidr) => {
+		log(`the main router uses the LAN's addresses (${cidr}): leaving its network`);
+		overlap = cidr;
+		looped = false;
+		feed({ type: 'overlap' });
+		// not to depend on netifd for this
+		system([ 'ip', '-4', 'addr', 'flush', 'dev', cfg.client ]);
 	};
 
 	const check_network = () => {
 		let wan = ubus.call(`network.interface.${cfg.network}`, 'status');
 		let lan = ubus.call('network.interface.lan', 'status');
-		let a = wan?.['ipv4-address']?.[0], l = lan?.['ipv4-address']?.[0];
-		let cidr = a ? `${a.address}/${a.mask}` : null;
-		let lan_cidr = l ? `${l.address}/${l.mask}` : null;
 
-		net = { ip: a?.address, gateway: null, bridge: lan?.l3_device ?? 'br-lan' };
+		net = { ip: wan?.['ipv4-address']?.[0]?.address, gateway: null, bridge: lan?.l3_device ?? 'br-lan' };
 		for (let r in wan?.route ?? [])
 			if (r.target == '0.0.0.0' && r.mask == 0)
 				net.gateway = r.nexthop;
 
-		// the same addresses on both sides: K3C could not be reached any more
-		if (overlaps(cidr, lan_cidr)) {
-			if (overlap != cidr)
-				log(`the main router uses the LAN's addresses (${cidr}): ${cfg.network} stays down`);
-			overlap = cidr;
-			fs.writefile(DOWNED, cfg.network);
-			ubus.call(`network.interface.${cfg.network}`, 'down');
-			net.ip = net.gateway = null;
-		} else if (overlap && lan_cidr && !overlaps(overlap, lan_cidr)) {
-			bring_up();
-		}
+		if (overlaps(address_of(wan), address_of(lan)))
+			give_way(address_of(wan));
+	};
+
+	// after that, joining again waits for another address of the LAN
+	const check_lan = () => {
+		let lan = address_of(ubus.call('network.interface.lan', 'status'));
+		if (!lan || overlaps(overlap, lan))
+			return;
+		log('the LAN has other addresses now: joining again');
+		overlap = null;
+		feed({ type: 'free' });
 	};
 
 	/* ---- wpa_supplicant ---- */
-
-	let feed;
 
 	const stop_supplicant = () => {
 		let run = wpa;
@@ -493,8 +573,8 @@ function supervise(path) {
 		} else if (a.do == 'stop') {
 			moving = joining = null;
 			stop_supplicant();
+			probing = null;
 			stop_relay();
-			bring_up();
 			net = {};
 			signal = null;
 		}
@@ -557,6 +637,10 @@ function supervise(path) {
 				relay_step();
 			}
 		}
+		if (state.state == 'held' && (last_check == null || t - last_check >= CHECK)) {
+			last_check = t;
+			check_lan();
+		}
 		if (state.state == 'connected' && (last_signal == null || t - last_signal >= SIGNAL)) {
 			last_signal = t;
 			let m = match(output(`iw dev ${cfg.client} link 2>/dev/null`), /signal: (-?[0-9]+)/);
@@ -575,18 +659,18 @@ function supervise(path) {
 		beat();
 	});
 
-	// left down by a supervisor that did not get to the end
-	bring_up();
 	safe(() => feed({ type: 'start', list: cfg.seen ?? [] }))();
 
 	uloop.run();
 }
 
-if (ARGV[0] == 'scan') {
+if (ARGV[0] == 'probe' && match(ARGV[1] ?? '', /^[A-Za-z0-9_.-]+$/)) {
+	probe(ARGV[1], ARGV[2]);
+} else if (ARGV[0] == 'scan') {
 	page_scan();
 } else if (ARGV[0] == 'run' && ARGV[1]) {
 	supervise(ARGV[1]);
 } else {
-	warn('usage: uplink.uc run <config.json> | scan\n');
+	warn('usage: uplink.uc run <config.json> | scan | probe <dev> <address>\n');
 	exit(1);
 }
