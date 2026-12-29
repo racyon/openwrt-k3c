@@ -213,7 +213,7 @@ dc_flow_uplink(struct wav500_dc_flow *f, const struct flow_cls_offload *cls,
 	       struct net_device *odev,
 	       const struct gswip_xrx500_rt_flow *flow, u16 *subif)
 {
-	bool up = false, ready = false, auth = false, snat, dnat;
+	bool up = false, ready = false, auth = false, snat, dnat, plain;
 	struct wav500_vif *client = NULL;
 	struct net_device *idev = NULL;
 	enum wav500_uplink_do what;
@@ -242,8 +242,9 @@ dc_flow_uplink(struct wav500_dc_flow *f, const struct flow_cls_offload *cls,
 	       (flow->nat_addr != flow->saddr || flow->nat_port != flow->sport);
 	dnat = !flow->ipv6 && !flow->upstream &&
 	       (flow->nat_addr != flow->daddr || flow->nat_port != flow->dport);
+	plain = !flow->ipv6 && !flow->upstream && !dnat;
 	what = wav500_uplink_verdict(in, out, READ_ONCE(dc_uplink_hw), up,
-				     ready, snat, dnat);
+				     ready, snat, dnat, plain);
 	rcu_read_unlock();
 	return what;
 }

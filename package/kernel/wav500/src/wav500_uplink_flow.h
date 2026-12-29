@@ -36,14 +36,15 @@ enum wav500_uplink_do {
  * @on: the switch dc_uplink_hw. @up: the client is connected and authorized.
  * @ready: the packet engine's frames reach the card of the radio asked.
  * @snat, @dnat: an IPv4 flow that rewrites its source or its destination.
+ * @plain: an IPv4 flow that rewrites neither, as with one network over the LAN
+ * and the access point's (relayd).
  *
- * Only translated flows are taken: what is routed without it between the LAN
- * and the access point's network (one network over both) stays with the
- * processor. Nothing goes out of the radio it came in on.
+ * Out goes what hides behind the client's address or is plain, in comes the
+ * other half of that. Nothing goes out of the radio it came in on.
  */
 static inline enum wav500_uplink_do
 wav500_uplink_verdict(enum wav500_end in, enum wav500_end out, bool on,
-		      bool up, bool ready, bool snat, bool dnat)
+		      bool up, bool ready, bool snat, bool dnat, bool plain)
 {
 	bool from = in == WAV500_END_UPLINK_SAME ||
 		    in == WAV500_END_UPLINK_OTHER;
@@ -56,7 +57,7 @@ wav500_uplink_verdict(enum wav500_end in, enum wav500_end out, bool on,
 		return WAV500_UPLINK_CPU;
 
 	if (to) {
-		if (!snat)
+		if (!snat && !plain)
 			return WAV500_UPLINK_CPU;
 		/* the radio of the client judges */
 		if (out == WAV500_END_UPLINK_OTHER)
@@ -67,7 +68,7 @@ wav500_uplink_verdict(enum wav500_end in, enum wav500_end out, bool on,
 		return WAV500_UPLINK_CPU;
 	}
 
-	if (!dnat)
+	if (!dnat && !plain)
 		return WAV500_UPLINK_CPU;
 	switch (out) {
 	case WAV500_END_WIRED:		/* the conduit installs it itself */
