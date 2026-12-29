@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=wav500
-PKG_RELEASE:=9
+PKG_RELEASE:=10
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -59,6 +59,7 @@ endef
 define Package/wav500-k3c/install
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/etc/sysctl.d $(1)/etc/uci-defaults
 	$(INSTALL_DIR) $(1)/lib/firmware/wav500 $(1)/usr/lib/k3c-wifi/dc $(1)/usr/share/wav500
+	$(INSTALL_DIR) $(1)/usr/share/ucode/k3c
 	$(INSTALL_DATA) ./files/wav500.sysctl $(1)/etc/sysctl.d/90-wav500.conf
 	$(INSTALL_BIN) ./files/k3c-wifi.init $(1)/etc/init.d/k3c-wifi
 	$(INSTALL_CONF) ./files/k3c.config $(1)/etc/config/k3c
@@ -66,6 +67,8 @@ define Package/wav500-k3c/install
 	$(INSTALL_BIN) ./files/k3c-wifi.dcwatch $(1)/usr/lib/k3c-wifi/dcwatch
 	$(INSTALL_BIN) ./files/k3c-wifi.dctimer $(1)/usr/lib/k3c-wifi/dctimer
 	$(INSTALL_BIN) ./files/wireless.uc $(1)/usr/share/wav500/wireless.uc
+	$(INSTALL_DATA) ./files/uplink-logic.uc $(1)/usr/share/ucode/k3c/uplink.uc
+	$(INSTALL_BIN) ./files/uplink.uc $(1)/usr/lib/k3c-wifi/uplink.uc
 	$(INSTALL_DATA) ./files/firmware.sha256 $(1)/usr/lib/k3c-wifi/firmware.sha256
 # all of the files in the tested versions, or none
 ifneq ($(wildcard ./firmware/*.bin),)

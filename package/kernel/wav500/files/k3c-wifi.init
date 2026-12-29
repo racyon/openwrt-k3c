@@ -268,7 +268,7 @@ load_dc() {
 	[ -e $DCPEND ] || { dc_no "the flash cannot be written"; return 1; }
 	echo "<4>wav500-dc: RUNNING" > /dev/kmsg
 	[ -d /sys/module/cfg80211 ] || modprobe cfg80211
-	if ! insmod $ko $DCPARAMS; then
+	if ! insmod $ko $DCPARAMS $(client_param); then
 		rm -f $DCPEND
 		sync
 		dc_no "its module did not load"
@@ -287,11 +287,21 @@ dc_timer() {
 	procd_close_instance
 }
 
+# "option uplink_driver '0'" in /etc/config/k3c (then reboot): the driver without
+# its client role, so without the wireless uplink (to rule it out in a fault)
+client_param() {
+	local on
+
+	config_load k3c
+	config_get_bool on global uplink_driver 1
+	[ $on = 1 ] || echo client=0
+}
+
 load_modules() {
 	[ ! -d /sys/module/wav500 ] || return 0
 	load_dc && return 0
 	[ -d /sys/module/cfg80211 ] || modprobe cfg80211 || return 1
-	insmod $(rom /lib/modules/$(uname -r)/wav500.ko)
+	insmod $(rom /lib/modules/$(uname -r)/wav500.ko) $(client_param)
 }
 
 radios_present() {

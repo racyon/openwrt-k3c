@@ -11,16 +11,27 @@
 // a radio (up to four in all) are netdevs hostapd adds and removes itself,
 // named wlan0-1 and so on.
 //
+// One wifi-iface in station mode (one for the router) is the wireless uplink:
+// this radio gets a netdev wlan0-up, the access points go to the channel of the
+// network it joins, and uplink.uc looks after the connection.
+//
 // Called as: wireless.uc setup|teardown <device> <json> <phy>
 'use strict';
 
 import * as fs from 'fs';
 import { log } from 'wifi.common';
 import * as netifd from 'wifi.netifd';
+import { cursor } from 'uci';
+import { parse_scan, pick_main, follow_config, check_want, own_macs } from 'k3c.uplink';
 
 const RUN = getenv('WAV500_RUN') ?? '/var/run/wav500';
 const SYS = getenv('WAV500_SYS') ?? '/sys';
 const HOSTAPD = getenv('WAV500_HOSTAPD') ?? '/usr/sbin/hostapd';
+const UPLINK = getenv('WAV500_UPLINK') ?? '/usr/lib/k3c-wifi/uplink.uc';
+const UCODE = '/usr/bin/ucode';
+// ms to look for the main router before the access points start without it;
+// netifd gives the whole setup 30 s
+const FIND_MS = +(getenv('WAV500_FIND_MS') ?? 15000);
 
 // the driver's interface combination: access points per radio
 const MAX_BSS = 4;
@@ -453,6 +464,10 @@ function radio_conf(dev, ifname, band) {
 	if (mode.n) {
 		let caps = capabilities(dev, mode, band, ifname);
 		push(lines, 'ieee80211n=1', `ht_capab=${caps.ht}`);
+		// on the main router's channel: hostapd must not swap the two
+		// halves after a look at the neighbors
+		if (dev.k3c_follow && mode.sec)
+			push(lines, 'noscan=1');
 		if (band == '5g' && mode.ac) {
 			push(lines, 'ieee80211ac=1', `vht_capab=${caps.vht}`);
 			if (mode.width == 80)
@@ -615,6 +630,162 @@ function start_aps(dev, ifname, band, entries) {
 	return 'up';
 }
 
+/* ---- the wireless uplink ---- */
+
+function uplink_name(ifname) {
+	return `${ifname}-up`;
+}
+
+// the one station-mode section that counts: ours, else the first enabled one
+function chosen_uplink(uci) {
+	if (uci.get('wireless', 'k3c_uplink') == 'wifi-iface' &&
+	    uci.get('wireless', 'k3c_uplink', 'mode') == 'sta' &&
+	    !flag(uci.get('wireless', 'k3c_uplink', 'disabled'), false))
+		return 'k3c_uplink';
+	let found = null;
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		if (!found && s.mode == 'sta' && !flag(s.disabled, false))
+			found = s['.name'];
+	});
+	return found;
+}
+
+// { uplink } or { why, error }: what a station-mode section asks for
+function check_uplink(uci, key, iface) {
+	let cfg = iface.config;
+
+	if (iface.name != chosen_uplink(uci))
+		return { error: 'only one wireless uplink' };
+	if (read(`${SYS}/module/wav500/parameters/client`) != 'Y')
+		return { why: 'no_driver', error: 'the driver is loaded without the uplink' };
+	if (iface.bridge)
+		return { error: 'the uplink needs a network of its own, not a bridge (wwan)' };
+	// k3c_key: the page's password. netifd does not know the option, so it
+	// is on no command line (netifd hands its handlers what it knows there)
+	let want = check_want({ ...cfg, key: cfg.key ?? uci.get('wireless', iface.name, 'k3c_key') });
+	if (want.error)
+		return want;
+	let network = type(cfg.network) == 'array' ? cfg.network[0] : split(cfg.network ?? '', ' ')[0];
+	return { uplink: { key, iface, want, network: network || 'wwan' } };
+}
+
+// for the status page, when there is no supervisor to say it
+function uplink_status(ifname, why) {
+	write_private(`${RUN}/uplink.json`, sprintf('%J\n', { state: 'off', why }));
+	fs.writefile(`${RUN}/${ifname}.uplink.refused`, '');
+}
+
+// a process of ours: its command line has @mark
+function ours(pidfile, mark) {
+	let pid = +read(pidfile);
+	if (!pid)
+		return 0;
+	return index(fs.readfile(`/proc/${pid}/cmdline`) ?? '', mark) >= 0 ? pid : 0;
+}
+
+// the supervisor with what it started, and the netdev
+function stop_uplink(ifname) {
+	let up = uplink_name(ifname);
+	let run = `${RUN}/${ifname}`;
+
+	if (fs.unlink(`${run}.uplink.refused`))
+		fs.unlink(`${RUN}/uplink.json`);
+	if (!fs.access(`${run}.uplink.cfg`) && !fs.access(`${SYS}/class/net/${up}`))
+		return;
+	// the supervisor first: it ends the other two itself
+	for (let p in [ [ `${run}.uplink.pid`, `${run}.uplink.cfg` ],
+			[ `${run}.wpa.pid`, `${run}.wpa.conf` ],
+			[ `${run}.relayd.pid`, up ] ]) {
+		let pid = ours(p[0], p[1]);
+		if (!pid)
+			continue;
+		sh([ 'kill', `${pid}` ]);
+		for (let i = 0; i < 30 && ours(p[0], p[1]); i++)
+			sleep(100);
+		if (ours(p[0], p[1]))
+			sh([ 'kill', '-9', `${pid}` ]);
+	}
+	if (fs.access(`${SYS}/class/net/${up}`))
+		sh([ 'iw', 'dev', up, 'del' ]);
+	for (let ext in [ 'uplink.cfg', 'uplink.pid', 'wpa.conf', 'wpa.pid', 'wpa.log', 'relayd.pid', 'scan' ])
+		fs.unlink(`${run}.${ext}`);
+	fs.unlink(`${RUN}/uplink.json`);
+}
+
+// the station netdev of this radio, with an address made as for a further name
+function make_client(ifname, cfg, primary) {
+	let up = uplink_name(ifname);
+	let mac = bss_mac(cfg, primary, 3);
+
+	if (!mac || sh([ 'iw', 'phy', phy, 'interface', 'add', up, 'type', 'managed' ]))
+		return false;
+	if (sh([ 'ip', 'link', 'set', up, 'address', mac ]) || sh([ 'ip', 'link', 'set', up, 'up' ])) {
+		sh([ 'iw', 'dev', up, 'del' ]);
+		return false;
+	}
+	return true;
+}
+
+// every address a network of K3C's own may be on air with
+function own_addresses(uci) {
+	let own = own_macs(read(`${SYS}/class/net/br-lan/address`));
+	for (let kind in [ 'wifi-device', 'wifi-iface' ])
+		uci.foreach('wireless', kind, (s) => {
+			if (s.macaddr && s.mode != 'sta')
+				push(own, lc(s.macaddr));
+		});
+	for (let name in fs.lsdir(`${SYS}/class/net`) ?? [])
+		if (fs.access(`${SYS}/class/net/${name}/phy80211`))
+			push(own, lc(read(`${SYS}/class/net/${name}/address`)));
+	return uniq(filter(own, (m) => length(m)));
+}
+
+// { main, seen }: the main router if it is there within FIND_MS, and the
+// networks of its name that were seen last
+function find_main(up, want, own) {
+	let start = clock(true), seen = [];
+
+	while (true) {
+		let list = parse_scan(output(`timeout 5 iw dev ${up} scan flush 2>/dev/null`));
+		seen = filter(list, (b) => b.ssid == want.ssid);
+		let main = pick_main(seen, want, own);
+		let t = clock(true);
+		if (main || (t[0] - start[0]) * 1000 + (t[1] - start[1]) / 1000000 >= FIND_MS)
+			return { main, seen };
+		sleep(1000);
+	}
+}
+
+function start_supervisor(dev, ifname, band, uplink, entries, found) {
+	let cfg_path = `${RUN}/${ifname}.uplink.cfg`;
+	let pid_path = `${RUN}/${ifname}.uplink.pid`;
+	let mode = pick_mode(band, pick_channel(band, dev.channel), dev.htmode);
+	// the configured width, not what the configured channel allows
+	let digits = match(dev.htmode ?? (band == '5g' ? 'VHT80' : 'HT20'), /([0-9]+)/);
+	let cfg = {
+		radio: global.radio, ifname, client: uplink_name(ifname), network: uplink.network,
+		ap: length(entries) > 0, width: mode.n && digits ? +digits[1] : 20,
+		vht: band == '5g' && mode.ac,
+		want: uplink.want, own: found.own, seen: found.seen,
+	};
+
+	// hostapd has to be done: it sets the radio's channel
+	for (let i = 0; i < 50 && length(entries); i++) {
+		if (index(output(`iw dev ${ifname} info 2>/dev/null`), '\n\tssid ') >= 0)
+			break;
+		sleep(100);
+	}
+	if (!write_private(cfg_path, sprintf('%J\n', cfg)))
+		return false;
+	sh([ 'sh', '-c', 'ucode "$1" run "$2" </dev/null >/dev/null 2>&1 & echo $! >"$3"',
+	     'sh', UPLINK, cfg_path, pid_path ]);
+	let pid = +read(pid_path);
+	if (!pid)
+		return false;
+	netifd.add_process(UCODE, pid, true, false);
+	return true;
+}
+
 function setup() {
 	// first: the teardown is told where to go by this
 	netifd.set_data({ phy, wav500: true });
@@ -639,9 +810,29 @@ function setup() {
 		band = '2g';
 
 	// whatever an earlier run left behind
+	stop_uplink(ifname);
 	stop_radio(ifname, false);
 	fs.unlink(`${RUN}/${ifname}.failed`);
 	fs.writefile(`${RUN}/${global.radio}.ifname`, ifname);
+
+	// the uplink first: it takes one of the radio's interfaces
+	let uci = null, uplink = null;
+	for (let key in sort(keys(data.interfaces ?? {}))) {
+		let iface = data.interfaces[key];
+		if (iface.config.mode != 'sta')
+			continue;
+		uci ??= cursor();
+		let res = uplink ? { error: 'only one wireless uplink' } : check_uplink(uci, key, iface);
+		if (res.error) {
+			log(`wav500: ${iface.name}: ${res.error}`);
+			netifd.bss_failed(key, '', res.error);
+			if (res.why)
+				uplink_status(ifname, res.why);
+			continue;
+		}
+		uplink = res.uplink;
+	}
+	let max_bss = uplink ? MAX_BSS - 1 : MAX_BSS;
 
 	let entries = [];
 	for (let key in sort(keys(data.interfaces ?? {}))) {
@@ -649,10 +840,12 @@ function setup() {
 		let mode = iface.config.mode ?? 'ap';
 		let why = null;
 
+		if (mode == 'sta')
+			continue;
 		if (mode != 'ap')
 			why = `mode "${mode}" is not supported`;
-		else if (length(entries) >= MAX_BSS)
-			why = `no more than ${MAX_BSS} access points per radio`;
+		else if (length(entries) >= max_bss)
+			why = `no more than ${max_bss} access points per radio`;
 		let res = why ? { error: why } : check_iface(iface.config);
 		if (res.error) {
 			log(`wav500: ${iface.name}: ${res.error}`);
@@ -662,7 +855,7 @@ function setup() {
 		push(entries, { key, iface, sec: res.sec });
 	}
 
-	if (!length(entries)) {
+	if (!length(entries) && !uplink) {
 		// refused here: nothing to try again, nothing for the watch
 		if (length(data.interfaces ?? {})) {
 			netifd.set_retry(false);
@@ -672,19 +865,62 @@ function setup() {
 		return 0;
 	}
 
-	let result = start_aps(dev, ifname, band, entries);
-	if (result == 'start') {
-		/*
-		 * A driver that cannot start the access point under
-		 * DirectConnect has to end in the normal one: "want" stays for
-		 * the watch. Once DirectConnect ran for this radio, a failure
-		 * is the configuration's. netifd tries a few times.
-		 */
-		if (!dc_loaded() || dc_up())
-			fs.unlink(`${RUN}/${ifname}.want`);
+	// the uplink's netdev, and where the main router is
+	let found = null;
+	if (uplink) {
+		let first = entries[0]?.iface;
+		let primary = mac_address(first?.config ?? {}, first?.bridge, band) ??
+			      read(`${SYS}/class/net/${ifname}/address`);
+		if (make_client(ifname, uplink.iface.config, primary)) {
+			let own = own_addresses(uci);
+			found = find_main(uplink_name(ifname), uplink.want, own);
+			found.own = own;
+			log(`wav500: ${ifname}: the main router ${found.main ? `is on ${found.main.freq} MHz` : 'was not found yet'}`);
+			if (!flag(uci.get('k3c', 'uplink', 'keep_ap'), true)) {
+				for (let entry in entries)
+					netifd.bss_failed(entry.key, '', 'turned off while this radio is the uplink');
+				entries = [];
+			}
+		} else {
+			log(`wav500: ${ifname}: the uplink interface could not be made`);
+			netifd.bss_failed(uplink.key, '', 'the interface could not be made');
+			uplink = null;
+		}
+	}
+
+	if (length(entries)) {
+		// on the main router's channel if it is known
+		let follow = found?.main ? { ...dev, ...follow_config(dev, found.main), k3c_follow: true } : null;
+		let result = start_aps(follow ?? dev, ifname, band, entries);
+		if (result == 'start' && follow) {
+			// K3C's Wi-Fi comes first: the channel as configured, and the
+			// supervisor is not to restart the radio for that other one
+			log(`wav500: ${ifname}: not on the main router's channel then`);
+			write_private(`${RUN}/uplink.moved`, `${found.main.freq} ${clock(true)[0]}\n`);
+			stop_radio(ifname, true);
+			result = start_aps(dev, ifname, band, entries);
+		}
+		if (result == 'start') {
+			stop_uplink(ifname);
+			/*
+			 * A driver that cannot start the access point under
+			 * DirectConnect has to end in the normal one: "want" stays for
+			 * the watch. Once DirectConnect ran for this radio, a failure
+			 * is the configuration's. netifd tries a few times.
+			 */
+			if (!dc_loaded() || dc_up())
+				fs.unlink(`${RUN}/${ifname}.want`);
+			else
+				fs.writefile(`${RUN}/${ifname}.failed`, '');
+			return 1;
+		}
+	}
+
+	if (uplink) {
+		if (start_supervisor(dev, ifname, band, uplink, entries, found))
+			netifd.set_vif(uplink.key, uplink_name(ifname));
 		else
-			fs.writefile(`${RUN}/${ifname}.failed`, '');
-		return 1;
+			log(`wav500: ${ifname}: the uplink's supervisor did not start`);
 	}
 	netifd.set_up();
 	return 0;
@@ -696,6 +932,7 @@ function teardown() {
 		ifname = primary_netdev();
 	if (!ifname)
 		return 0;
+	stop_uplink(ifname);
 	stop_radio(ifname, !!fs.access(`${RUN}/${ifname}.failed`));
 	return 0;
 }
