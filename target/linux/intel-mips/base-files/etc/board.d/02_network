@@ -260,6 +260,13 @@ avm,fritz7580|avm,fritz7583-vdsl|avm,fritz7590)
 	;;
 esac
 
+# only for a first start: a name that was chosen stays
+case "$(board_name)" in
+phicomm,k3c-a1)
+	ucidef_set_hostname "OpenWrt-K3C"
+	;;
+esac
+
 board_config_flush
 
 exit 0
