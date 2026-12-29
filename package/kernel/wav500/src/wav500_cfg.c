@@ -1203,32 +1203,20 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct wireless_dev *w
 		bool auth = !!(params->sta_flags_set &
 			       BIT(NL80211_STA_FLAG_AUTHORIZED));
 
-		u16 sid;
-		int ret;
-
 		/*
 		 * hostapd also says this of the SSID a station has left, some
 		 * seconds after it came to another: what follows goes by the
 		 * address and would hit the station there.
 		 */
-		if (wav500_sta_find_sid(vif->priv, vif->vap_id, mac, &sid))
-			return 0;
-		/* the firmware's filter opens before ours and closes after it */
-		if (auth) {
-			ret = wav500_umi_8021x_filter(vif->priv, vif->vap_id,
-						      sid, true);
-			if (ret)
-				return ret;
-		}
 		if (wav500_sta_set_authorized(vif->priv, vif->vap_id, mac,
 					      auth))
 			return 0;
-		if (!auth && vif->priv->fw_ready)
-			wav500_umi_8021x_filter(vif->priv, vif->vap_id, sid,
-						false);
 		/* the client's peer has no entry in the L2 table */
-		if (wav500_vif_is_client(vif))
+		if (wav500_vif_is_client(vif)) {
+			if (auth)
+				wav500_ba_release(vif->priv);
 			return 0;
+		}
 		if (!auth) {
 			wav500_dc_l2_sta_del(vif->priv, mac);
 			wav500_dc_flow_sta_gone(vif->priv, mac);
@@ -1346,7 +1334,6 @@ void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 	/* 6-4: nothing queued for it is announced once the firmware is told */
 	wav500_dc_flow_sta_leaving(priv);
 	if (priv->fw_ready) {
-		wav500_umi_8021x_filter(priv, vap_id, sid, false);
 		stopped = wav500_umi_stop_sid(priv, vap_id, sid);
 		if (keep)
 			wav500_dc_leave_drain(priv);

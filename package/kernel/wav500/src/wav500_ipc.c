@@ -238,6 +238,34 @@ static void wav500_sender_dump(struct wav500_priv *priv)
 			wav500_r32(priv, 0x2100f8 + i * 0x200));
 }
 
+/*
+ * Devices talk to an access point that does not have them on its list (any
+ * more): one put out while it slept does not know. hostapd tells them, and they
+ * come back. u8 number, then up to 8 of { u8 vap, u8 reserved, u8 mac[6] }.
+ */
+static void wav500_class3_error(struct wav500_priv *priv, u32 off)
+{
+	u8 m[1 + 8 * 8];
+	int i;
+
+	wav500_shram_read_bytes(priv, off, m, sizeof(m));
+	for (i = 0; i < min_t(int, m[0], 8); i++) {
+		const u8 *e = &m[1 + i * 8];
+		struct wav500_vif *vif;
+
+		vif = e[0] < WAV500_MAX_VAPS ? READ_ONCE(priv->vifs[e[0]]) :
+					       NULL;
+		if (!vif || !vif->ndev || !vif->ap_started ||
+		    wav500_vif_is_client(vif) || !is_valid_ether_addr(&e[2]))
+			continue;
+		priv->class3_count++;
+		dev_info_ratelimited(&priv->pdev->dev,
+				     "%s: %pM is not on the list and is told so\n",
+				     vif->ndev->name, &e[2]);
+		cfg80211_rx_spurious_frame(vif->ndev, &e[2], -1, GFP_ATOMIC);
+	}
+}
+
 void wav500_ipc_poll_rx(struct wav500_priv *priv)
 {
 	struct wav500_chi *chi = &priv->chi;
@@ -368,6 +396,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				}
 				/* nothing more is given to this firmware */
 				break;
+			} else if (ind_id == WAV500_UMI_IND_CLASS3_ERROR) {
+				wav500_class3_error(priv, bdr_off + 0x10);
 			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
 				u8 chan = p0 & 0xff;
 				u8 rtype = (p0 >> 8) & 0xff;
@@ -2552,33 +2582,56 @@ u8 wav500_sta_rates(struct wav500_priv *priv, u8 vap_id,
 }
 
 /*
- * For a station added without "authorized"; nothing for the others, and nothing
- * for what is set already, as the vendor (_mtlk_core_ap_authorizing_sta()).
+ * Whether the firmware starts block ack with a new station by itself: one switch
+ * for the whole card. The stations of @vap_id lose what they have agreed on, and
+ * start again if @on.
  */
-int wav500_umi_8021x_filter(struct wav500_priv *priv, u8 vap_id, u16 sid,
-			    bool open)
+static int wav500_umi_auto_ba(struct wav500_priv *priv, u8 vap_id, bool on)
 {
-	struct device *dev = &priv->pdev->dev;
-	u8 req[5] = { };
-	u8 rsp[5] = { };
+	/* vap, block ack, A-MSDU: what the vendor sends is 1, 1 */
+	u8 req[3] = { vap_id, on, 1 };
+	u8 rsp[3] = { };
 	int ret;
 
-	if (sid >= WAV500_MAX_SID || !test_bit(sid, priv->fw_filter) ||
-	    test_bit(sid, priv->fw_open) == open)
-		return 0;
-	/* le16 status, le16 sid, u8 open */
-	put_unaligned_le16(sid, &req[2]);
-	req[4] = open;
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_8021X_FILTER_REQ,
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_TS_VAP_CONFIG_REQ,
 				      vap_id, req, sizeof(req), rsp,
 				      sizeof(rsp), 5000);
-	dev_info(dev, "UMI 8021X_FILTER(vap=%u sid=%u open=%u): %d, st=%u\n",
-		 vap_id, sid, open, ret, get_unaligned_le16(&rsp[0]));
-	if (!ret && get_unaligned_le16(&rsp[0]))
-		ret = -EIO;
-	if (!ret)
-		__assign_bit(sid, priv->fw_open, open);
+	dev_info(&priv->pdev->dev, "UMI TS_VAP_CONFIG(vap=%u ba=%u): %d\n",
+		 vap_id, on, ret);
 	return ret;
+}
+
+/*
+ * A peer with MFP is given no block ack request before there is a key, see
+ * wav500_umi_add_sta(). For the client's VAP, which has no station yet.
+ */
+int wav500_ba_hold(struct wav500_priv *priv, u8 vap_id)
+{
+	int ret;
+
+	if (priv->ba_held)
+		return 0;
+	ret = wav500_umi_auto_ba(priv, vap_id, false);
+	/* on again whatever became of it: wav500_ba_release() */
+	priv->ba_held = true;
+	priv->ba_held_vap = vap_id;
+	priv->ba_missed = 0;
+	return ret;
+}
+
+void wav500_ba_release(struct wav500_priv *priv)
+{
+	int v;
+
+	if (!priv->ba_held)
+		return;
+	priv->ba_held = false;
+	if (!priv->fw_ready)
+		return;		/* it starts with the switch on */
+	wav500_umi_auto_ba(priv, priv->ba_held_vap, true);
+	for_each_set_bit(v, &priv->ba_missed, WAV500_MAX_VAPS)
+		if (priv->vifs[v])
+			wav500_umi_auto_ba(priv, v, true);
 }
 
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
@@ -2588,13 +2641,18 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	u8 req[0x54] = { };
 	u8 rsp[0x54] = { };
 	/* bit 1 = WME, bit 2 = Authorized (bit 0 is WDS, must be 0!).
+	 * Vendor mtlk.ko only sends UMI_STA_ADD once on add_station (WAV500 FW
+	 * has no UMI_STA_CHANGE command); pre-auth TX/RX port control is
+	 * strictly enforced fail-closed in host wav500_dma.c via hardware
+	 * (hw_vap_id, hw_sid) lookup and sta->authorized. Without Authorized
+	 * (opened later with 0x0446) no EAPOL came through from the access point
+	 * a client joins.
 	 * With Authorized and HT the firmware asks for block ack on all TIDs at
 	 * once, and 0.5 to 0.8 s later, unanswered, it sends a DELBA. To a peer
 	 * with MFP that is to be encrypted, and without a key yet the card stops
-	 * for good (MAC_FATAL 31/4/166). The vendor leaves the bit out on every
-	 * network with a cipher and sends 0x0446 later. Here that is done for the
-	 * access point a client joins and for stations with MFP; for the others
-	 * port control is in the host alone (wav500_dma.c: sta->authorized).
+	 * for good (MAC_FATAL 31/4/166): wav500_ba_hold() for the client. An
+	 * access point's station with MFP whose handshake takes that long can
+	 * still stop it.
 	 */
 	u8 flags = 0x06;
 	int ret, rssi;
@@ -2604,14 +2662,8 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	if (wav500_vap_is_client(priv, vap_id) &&
 	    !(params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_WME))))
 		flags &= ~0x02;
-	if (wav500_vap_is_client(priv, vap_id) ||
-	    ((flags & 0x08) &&
-	     !(params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED))))
-		flags &= ~0x04;
-	if (sid < WAV500_MAX_SID) {
-		__assign_bit(sid, priv->fw_filter, !(flags & 0x04));
-		__clear_bit(sid, priv->fw_open);
-	}
+	if (priv->ba_held && vap_id != priv->ba_held_vap)
+		__set_bit(vap_id, &priv->ba_missed);
 
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
 		flags |= 0x08; /* bit 3 = MFP */

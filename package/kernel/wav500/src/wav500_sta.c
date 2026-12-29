@@ -328,6 +328,7 @@ static void wav500_sta_drop_peer(struct wav500_link *link)
 		}
 		WRITE_ONCE(link->have_peer, false);
 	}
+	wav500_ba_release(priv);
 	link->mfp = false;
 	link->ptk = false;
 	link->ht = false;
@@ -1139,10 +1140,15 @@ static int wav500_sta_add_peer(struct wav500_link *link,
 	if (!wav500_sta_rates(priv, vif->vap_id, &params, tmp))
 		return -EOPNOTSUPP;
 
+	if (link->mfp) {
+		ret = wav500_ba_hold(priv, vif->vap_id);
+		if (ret)
+			return ret;
+	}
 	ret = wav500_umi_add_sta(priv, vif->vap_id, link->sid, link->bssid,
 				 &params);
 	if (ret)
-		return ret;
+		return ret;	/* wav500_sta_drop_peer() follows */
 	WRITE_ONCE(link->added, true);
 	return 0;
 }

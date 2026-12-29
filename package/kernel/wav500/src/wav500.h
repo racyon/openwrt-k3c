@@ -240,11 +240,6 @@ struct wav500_priv {
 	struct wav500_vif *vifs[WAV500_MAX_VAPS];
 	u8 open_vifs;
 	void __iomem *bar0;
-	/* stations added as not authorized, and those let through since;
-	 * wiphy mutex
-	 */
-	DECLARE_BITMAP(fw_filter, WAV500_MAX_SID);
-	DECLARE_BITMAP(fw_open, WAV500_MAX_SID);
 	resource_size_t bar0_len;
 	u8 radio_idx;		/* PCI domain; selects cal_wlan<idx>.bin */
 	u8 ant_mask;		/* populated RF chains */
@@ -429,6 +424,11 @@ struct wav500_priv {
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;
 	u32 man_ind_count;
+	u32 class3_count;	/* frames of devices that are not on the list */
+	/* wav500_ba_hold(); wiphy mutex */
+	bool ba_held;
+	u8 ba_held_vap;
+	unsigned long ba_missed;	/* VAPs a station came to meanwhile */
 };
 
 static inline u32 wav500_r32(struct wav500_priv *priv, u32 reg)
@@ -537,8 +537,8 @@ int wav500_umi_request_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			   u16 *sid_out);
 int wav500_umi_remove_sid(struct wav500_priv *priv, u8 vap_id, u16 sid);
 int wav500_umi_stop_sid(struct wav500_priv *priv, u8 vap_id, u16 sid);
-int wav500_umi_8021x_filter(struct wav500_priv *priv, u8 vap_id, u16 sid,
-			    bool open);
+int wav500_ba_hold(struct wav500_priv *priv, u8 vap_id);
+void wav500_ba_release(struct wav500_priv *priv);
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params);
 int wav500_umi_set_held_max(struct wav500_priv *priv, u16 held, u16 slack);
