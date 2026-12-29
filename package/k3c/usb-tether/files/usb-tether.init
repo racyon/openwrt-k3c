@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# a phone that was plugged in before the network was up
+
+START=95
+
+boot() {
+	local d
+	for d in /sys/class/net/*; do
+		ACTION=add DEVICENAME=${d##*/} sh /etc/hotplug.d/net/30-usb-tether
+	done
+}
+
+start() {
+	boot
+}

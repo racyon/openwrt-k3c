@@ -1,0 +1,36 @@
+#!/bin/sh
+# A phone that shares its connection by USB: the interface "tether", made when
+# the network device appears and gone with it. Nothing is written to
+# /etc/config/network. A device or an interface "tether" that has settings
+# there is left alone.
+
+NET=${TETHER_SYS:-/sys/class/net}
+name=${DEVICENAME:-$INTERFACE}
+[ -n "$name" ] || exit 0
+
+tether_device() {
+	ubus call network.interface.tether status 2>/dev/null | jsonfilter -q -e '@.device'
+}
+
+case "$ACTION" in
+add)
+	driver=$(readlink "$NET/$name/device/driver")
+	case "${driver##*/}" in
+	ipheth|rndis_host|cdc_ncm|cdc_ether) ;;
+	*) exit 0 ;;
+	esac
+	[ -z "$(uci -q get network.tether)" ] || exit 0
+	uci -q show network | grep -q "'$name'" && exit 0
+	# one phone at a time
+	device=$(tether_device)
+	[ -n "$device" ] && [ "$device" != "$name" ] && [ -e "$NET/$device" ] && exit 0
+	[ -n "$device" ] && ubus call network.interface.tether remove
+	ubus call network add_dynamic "{ \"name\": \"tether\", \"proto\": \"dhcp\",
+		\"device\": \"$name\", \"metric\": 30, \"zone\": \"wan\", \"delegate\": false }" &&
+		logger -t usb-tether "$name (${driver##*/}): a spare way to the internet"
+	;;
+remove)
+	[ "$(tether_device)" = "$name" ] || exit 0
+	ubus call network.interface.tether remove && logger -t usb-tether "$name is gone"
+	;;
+esac

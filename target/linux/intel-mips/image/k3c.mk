@@ -26,6 +26,8 @@ define Device/phicomm_k3c-a1
 	wav500-k3c \
 	kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat \
 	kmod-fs-exfat kmod-fs-ntfs3 ksmbd-server luci-app-ksmbd \
+	e2fsprogs dosfstools exfat-mkfs exfat-fsck ntfs-3g-utils fdisk lsblk \
+	hd-idle luci-app-hd-idle usb-tether \
 	block-mount iw pciutils usbutils uboot-envtools \
 	tcpdump igmpproxy miniupnpd-nftables luci-app-upnp \
 	sqm-scripts luci-app-sqm \
