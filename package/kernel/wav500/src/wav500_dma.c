@@ -2217,6 +2217,26 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	return rx_work;
 }
 
+/*
+ * The card announces frames for a sleeping station in the beacon under SID + 1.
+ * The vendor's hostapd asks the driver for that number and gives it to the
+ * station as its AID; this one counts for itself, per network. With another
+ * network or the client's peer on the radio the two differ, and the station
+ * sleeps on. So the (re)association response is given the card's number.
+ */
+static void wav500_sta_own_aid(u8 *f, size_t len, u16 sid)
+{
+	const struct ieee80211_mgmt *m = (const void *)f;
+
+	if (len < offsetofend(struct ieee80211_mgmt, u.assoc_resp.aid) ||
+	    !(ieee80211_is_assoc_resp(m->frame_control) ||
+	      ieee80211_is_reassoc_resp(m->frame_control)) ||
+	    m->u.assoc_resp.status_code)
+		return;
+	put_unaligned_le16((sid + 1) | BIT(14) | BIT(15),
+			   f + offsetof(struct ieee80211_mgmt, u.assoc_resp.aid));
+}
+
 static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 				const u8 *buf, size_t len,
 				bool is_eapol, u64 cookie)
@@ -2264,6 +2284,9 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 		wav500_sta_tx_queued(vif, slot, buf, is_eapol);
 
 	memcpy((u8 *)ring->buf_pool + slot * ring->buf_stride, buf, len);
+	if (!is_eapol && !client && sid != 0xfb)
+		wav500_sta_own_aid((u8 *)ring->buf_pool +
+				   slot * ring->buf_stride, len, sid);
 	dma = ring->buf_pool_dma + slot * ring->buf_stride;
 
 	if (is_eapol) {

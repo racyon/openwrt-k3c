@@ -2687,8 +2687,8 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	req[6] = 0; /* UAPSD_Queues (U-APSD disabled) */
 	req[7] = 0; /* Max_SP */
 	/* the access point a client has joined has no AID: 0, as the vendor */
-	aid = params && params->aid ? params->aid :
-	      wav500_vap_is_client(priv, vap_id) ? 0 : sid + 1;
+	/* a station is told the same, wav500_sta_own_aid() */
+	aid = wav500_vap_is_client(priv, vap_id) ? 0 : sid + 1;
 	put_unaligned_le16(aid, &req[8]);
 
 	memcpy(&req[10], mac, ETH_ALEN);
