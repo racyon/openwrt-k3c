@@ -12,6 +12,11 @@
 # partition) and the files of the Wi-Fi cards (package/kernel/wav500/README.md).
 # k3c/build.sh puts both into an image for one's own router.
 
+# Files on a USB drive for the network: ksmbd (SMB in the kernel, small), users
+# and passwords on its LuCI page. It listens on "lan" only and shares nothing
+# until a folder is chosen. ksmbd-hotplug is left out on purpose: it shares every
+# drive that is plugged in, without a password.
+
 define Device/phicomm_k3c-a1
   DEVICE_VENDOR := Phicomm
   DEVICE_MODEL := K3C A1
@@ -20,6 +25,7 @@ define Device/phicomm_k3c-a1
 	kmod-wav500 kmod-leds-gpio \
 	wav500-k3c \
 	kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat \
+	kmod-fs-exfat kmod-fs-ntfs3 ksmbd-server luci-app-ksmbd \
 	block-mount iw pciutils usbutils uboot-envtools \
 	tcpdump igmpproxy miniupnpd-nftables luci-app-upnp \
 	sqm-scripts luci-app-sqm \
