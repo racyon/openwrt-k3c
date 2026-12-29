@@ -644,6 +644,7 @@ struct wav500_dc {
 	/* probe79, dc_auto: the bring-up and the watch over it */
 	struct delayed_work auto_work;
 	u16 auto_short;		/* dc_short as last asked for */
+	u8 short_tries;		/* left for that value */
 	u8 auto_state;		/* DC_AUTO_*; the dc_auto file reads it */
 	bool auto_entering;	/* "learned" is not asked for while it enters */
 	bool by_auto;		/* mixed mode was entered by it */
@@ -5258,21 +5259,33 @@ static const char *dc_auto_lost(struct wav500_dc *dc)
 /*
  * Of short frames the card fills the rest with parts of others, and only the
  * processor cuts that off. 0: the switch has no rule for them.
+ *
+ * The switch counts the IP packet alone, and the card fills it up to 50 bytes.
+ * TCP acknowledgements with timestamps have 52 and stay in hardware, those
+ * without (40) do not.
  */
-static ushort dc_short;
+#define DC_SHORT_MAX		49
+#define DC_SHORT_TRIES		3
+
+static ushort dc_short = DC_SHORT_MAX;
 module_param(dc_short, ushort, 0644);
 MODULE_PARM_DESC(dc_short,
 		 "received frames of up to so many bytes, as the switch counts them, go to the processor (0: none, taken over within a second)");
 
-/* tried once for every value: a refusal is no failure of DirectConnect */
+/* a few tries for every value: a refusal is no failure of DirectConnect */
 static void dc_auto_short(struct wav500_dc *dc)
 {
 	u16 max = READ_ONCE(dc_short);
 
-	if (max == dc->auto_short)
+	if (max != dc->auto_short) {
+		dc->auto_short = max;
+		dc->short_tries = DC_SHORT_TRIES;
+	}
+	if (!dc->short_tries)
 		return;
-	dc->auto_short = max;
-	wav500_dc_rxe_short(dc->rxe, max);
+	dc->short_tries--;
+	if (!wav500_dc_rxe_short(dc->rxe, max))
+		dc->short_tries = 0;
 }
 
 /* the uploads' rules: refused while port 2's are not there yet */
