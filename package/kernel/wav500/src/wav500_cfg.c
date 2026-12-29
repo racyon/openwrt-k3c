@@ -2361,6 +2361,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	center_freq = chandef->center_freq1 ?: freq;
 	width = wav500_nl_width_to_umi(chandef->width);
 	ch = (u8)ieee80211_frequency_to_channel(freq);
+	wav500_sta_ap_starting(priv, freq, width, center_freq);
 
 	/* Bring the radio up in listen-only mode (no beacon template set) so
 	 * the firmware can tune the DFS channel and emit radar indications

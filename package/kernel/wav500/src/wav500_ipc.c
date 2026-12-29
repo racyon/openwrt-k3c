@@ -1809,6 +1809,10 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 	static const u8 ac_cwmax[4] = { 6, 10, 4, 3 };
 	static const u8 ac_aifs[4]  = { 3, 7, 1, 1 };
 	static const u16 ac_txop[4] = { 0, 0, 94, 47 };
+	/* a client waits longer than an access point (802.11 table 9-155) */
+	static const u8 sta_cwmax[4] = { 10, 10, 4, 3 };
+	static const u8 sta_aifs[4] = { 3, 7, 2, 2 };
+	bool client = wav500_vap_is_client(priv, vap_id);
 	u8 req[0x22] = { };
 	u8 rsp[0x22] = { };
 	int i, ret;
@@ -1818,9 +1822,10 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 		u8 *p = &req[2 + i * 8];
 
 		put_unaligned_le16((1U << ac_cwmin[i]) - 1, &p[0]);
-		put_unaligned_le16((1U << ac_cwmax[i]) - 1, &p[2]);
+		put_unaligned_le16((1U << (client ? sta_cwmax[i] :
+						    ac_cwmax[i])) - 1, &p[2]);
 		put_unaligned_le16(ac_txop[i], &p[4]);
-		p[6] = ac_aifs[i];
+		p[6] = client ? sta_aifs[i] : ac_aifs[i];
 		p[7] = 0;
 	}
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_WMM_REQ, vap_id,
@@ -2535,6 +2540,11 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	u8 flags = 0x06;
 	int ret, rssi;
 	u16 aid;
+
+	/* the access point a client joins may be without WMM (vendor 0x5be0) */
+	if (wav500_vap_is_client(priv, vap_id) &&
+	    !(params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_WME))))
+		flags &= ~0x02;
 
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
 		flags |= 0x08; /* bit 3 = MFP */

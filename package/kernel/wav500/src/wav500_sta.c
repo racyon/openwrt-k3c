@@ -464,7 +464,9 @@ static void wav500_sta_check_width(struct wav500_priv *priv,
 					  NL80211_CHAN_WIDTH_40;
 		def.center_freq1 = ieee80211_channel_to_frequency(*cf1,
 								  ch->band);
-		if (cfg80211_chandef_usable(priv->wiphy, &def,
+		/* what a beacon says may be nonsense, and _usable() warns */
+		if (cfg80211_chandef_valid(&def) &&
+		    cfg80211_chandef_usable(priv->wiphy, &def,
 					    IEEE80211_CHAN_DISABLED))
 			return;
 		if (*width == 2)
@@ -503,7 +505,7 @@ static int wav500_sta_prepare(struct wav500_link *link,
 	struct ieee80211_channel *ch = bss->channel;
 	struct wav500_bss_info info;
 	bool turned_on = false;
-	u8 primary, width, cf1;
+	u8 primary, width, cf1, i;
 	u16 sid = 0;
 	int ret;
 
@@ -550,6 +552,20 @@ static int wav500_sta_prepare(struct wav500_link *link,
 	if (ret)
 		return ret;
 
+	/*
+	 * A station of our own access points with this address, by accident or
+	 * not, goes first: a second entry for an address is an assert in the
+	 * firmware, which stops both radios. See wav500_cfg_add_station().
+	 */
+	for (i = 0; i < WAV500_MAX_VAPS; i++) {
+		if (wav500_sta_find_sid(priv, i, bss->bssid, &sid))
+			continue;
+		if (wav500_vap_is_client(priv, i))
+			return -EBUSY;
+		netdev_warn(vif->ndev, "%pM was a station here: removed\n",
+			    bss->bssid);
+		wav500_del_one_sta(priv, i, bss->bssid, sid);
+	}
 	ret = wav500_umi_request_sid(priv, vif->vap_id, bss->bssid, &sid);
 	if (ret)
 		return ret;
@@ -1115,7 +1131,10 @@ static int wav500_sta_add_peer(struct wav500_link *link,
 		}
 	}
 	if (link->mfp)
-		params.sta_flags_set = BIT(NL80211_STA_FLAG_MFP);
+		params.sta_flags_set |= BIT(NL80211_STA_FLAG_MFP);
+	/* QoS frames only to who knows them, wav500_umi_add_sta() */
+	if (info->wmm || info->ht || info->vht)
+		params.sta_flags_set |= BIT(NL80211_STA_FLAG_WME);
 	/* a card given no rate at all has crashed before, see rates_11b */
 	if (!wav500_sta_rates(priv, vif->vap_id, &params, tmp))
 		return -EOPNOTSUPP;

@@ -65,6 +65,8 @@ log "watching: $RADIOS radio(s), $GRACE s before a reboot, prove $PROVE s"
 while sleep 5; do
 	cur=$(for d in $SYS/class/net/wlan*; do
 		[ -e "$d/ifindex" ] || continue
+		# the wireless uplink comes and goes with the main router
+		case $d in *-up) continue ;; esac
 		m=$(readlink "$d/master")
 		# not in use yet
 		[ -n "$m" ] || [ "$(cat "$d/carrier")" = 1 ] || continue
