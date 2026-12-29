@@ -1,0 +1,110 @@
+From: racy <racyon@gmail.com>
+Date: Tue, 29 Dec 2026 13:20:00 +0900
+Subject: [PATCH] netfilter: flowtable: notice a host that came to the bridge
+
+With relayd one network lies over the LAN bridge and the Wi-Fi interface
+that has joined the main router. A host that walks from the main router to
+an access point of ours is behind the bridge from then on, and relayd
+changes the route. A direct xmit flow does not look at routes: connections
+of our own devices to that host went on to the main router, in software and
+in hardware, until nothing was sent for 30 s.
+
+Every second the gc looks whether the host a flow sends to by way of a
+device that is no bridge port is known on the bridge the other direction
+goes to, and ends the flow then. Only flows without address translation are
+looked at: with it the next hop is a router.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -70,6 +70,8 @@
+ struct nf_br_utils {
+ 	bool (*fdb_valid_dst)(const struct net_device *dev,
+ 			      const unsigned char *addr, u16 vid);
++	bool (*fdb_has)(const struct net_device *dev,
++			const unsigned char *addr);
+ };
+ 
+ extern const struct nf_br_utils __rcu *nf_br_utils_hook;
+--- a/net/bridge/br_nf_utils.c
++++ b/net/bridge/br_nf_utils.c
+@@ -23,8 +23,29 @@
+ 	return !f || READ_ONCE(f->dst) == p;
+ }
+ 
++/* Is @addr behind any port of the bridge that @dev is a port of? */
++static bool nf_br_fdb_has(const struct net_device *dev,
++			  const unsigned char *addr)
++{
++	const struct net_bridge_fdb_entry *f;
++	const struct net_bridge_port *p;
++	u16 vid = 0;
++
++	p = br_port_get_check_rcu(dev);
++	if (!p)
++		return false;
++
++	if (br_opt_get(p->br, BROPT_VLAN_ENABLED))
++		vid = br_get_pvid(nbp_vlan_group_rcu(p));
++
++	f = br_fdb_find_rcu(p->br, addr, vid);
++
++	return f && READ_ONCE(f->dst);
++}
++
+ static const struct nf_br_utils nf_br_utils = {
+ 	.fdb_valid_dst	= nf_br_fdb_valid_dst,
++	.fdb_has	= nf_br_fdb_has,
+ };
+ 
+ void br_nf_utils_init(void)
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -568,6 +568,37 @@
+ 	nf_ct_put(ct);
+ }
+ 
++/*
++ * One network over a bridge and a device that is no port of it (relayd): a host
++ * from beyond that device has come to the bridge. The route to it changes, but
++ * a direct xmit flow does not look at routes and would go on to the old place.
++ */
++static bool nf_flow_host_came_over(struct nf_flowtable *flow_table,
++				   struct flow_offload *flow, int dir)
++{
++	struct flow_offload_tuple *other = &flow->tuplehash[!dir].tuple;
++	struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++	const struct nf_br_utils *br_utils;
++	struct net_device *port;
++	bool ret = false;
++
++	if (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||
++	    !other->bridge_path ||
++	    test_bit(NF_FLOW_SNAT, &flow->flags) ||
++	    test_bit(NF_FLOW_DNAT, &flow->flags))
++		return false;
++
++	rcu_read_lock();
++	br_utils = rcu_dereference(nf_br_utils_hook);
++	port = dev_get_by_index_rcu(read_pnet(&flow_table->net),
++				    other->out.hw_ifidx);
++	if (br_utils && port)
++		ret = br_utils->fdb_has(port, tuple->out.h_dest);
++	rcu_read_unlock();
++
++	return ret;
++}
++
+ static bool nf_flow_dst_valid(struct nf_flowtable *flow_table,
+ 			      struct flow_offload *flow, int dir)
+ {
+@@ -581,7 +612,7 @@
+ 	int i;
+ 
+ 	if (!tuple->bridge_path)
+-		return true;
++		return !nf_flow_host_came_over(flow_table, flow, dir);
+ 
+ 	rcu_read_lock();
+ 	br_utils = rcu_dereference(nf_br_utils_hook);
