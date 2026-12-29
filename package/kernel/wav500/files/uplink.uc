@@ -283,7 +283,7 @@ function supervise(path) {
 
 		relay_at = now();
 		run.proc = uloop.process('/bin/sh', [ '-c',
-			'exec relayd -I "$1" -I "$2" -B -D -L "$3" -G "$4" >/dev/null 2>&1 </dev/null',
+			'exec relayd -I "$1" -U "$2" -B -D -L "$3" -G "$4" >/dev/null 2>&1 </dev/null',
 			'sh', run.bridge, cfg.client, run.ip, run.gateway ], null, safe(() => {
 				if (relay !== run)
 					return;

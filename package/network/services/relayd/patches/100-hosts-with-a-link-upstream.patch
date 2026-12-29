@@ -1,0 +1,304 @@
+From: racy <racyon@gmail.com>
+Date: Tue, 29 Dec 2026 15:00:00 +0900
+Subject: [PATCH] do not speak for hosts that have a link upstream themselves
+
+A host with a cable to the LAN and another one to the network that is extended
+may answer on the LAN for the address it has over there; Linux does. relayd took
+it for a host of the LAN, and said so in the other network with a gratuitous ARP
+at every sight of it. Everybody's traffic to that host went through this router
+from then on, and nowhere for minutes once relayd had ended.
+
+-U names the interface to the network that is extended. An address of that
+network that turns up behind another interface is asked for there first, three
+times within a second, and not spoken for until nobody has answered. If a device
+with another hardware address answers, now or later, that one counts. A host
+that has moved keeps its hardware address and is treated as before. Answers of
+the gateway for others (proxy ARP) are not taken for theirs.
+
+Without -U nothing changes.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/main.c
++++ b/main.c
+@@ -45,6 +45,21 @@
+ uint8_t local_addr[4];
+ int local_route_table;
+ 
++/*
++ * The interface to the network that is extended (-U). A host may have a link to
++ * that network as well as to one of the other interfaces, and answer here for
++ * the address it has there. Speaking for it would take its traffic away. So
++ * before an address that turns up behind another interface is spoken for, it is
++ * asked for on this one. If a different device has it there, that one counts.
++ */
++#define CHECK_TRIES	3
++#define CHECK_INTERVAL	350	/* ms */
++#define RECHECK		10	/* s */
++
++static struct relayd_interface *upstream;
++static uint32_t upstream_net, upstream_mask;
++static uint8_t gateway_addr[4];
++
+ struct relayd_pending_route {
+ 	struct relayd_route rt;
+ 	struct uloop_timeout timeout;
+@@ -250,11 +265,35 @@
+ 
+ }
+ 
++static void send_gratuitous_arp(struct relayd_interface *rif, const uint8_t *spa)
++{
++	struct relayd_interface *to_rif;
++
++	list_for_each_entry(to_rif, &interfaces, list) {
++		if (rif == to_rif)
++			continue;
++
++		send_arp_reply(to_rif, spa, NULL, spa);
++	}
++}
++
+ static void host_entry_timeout(struct uloop_timeout *timeout)
+ {
+ 	struct relayd_host *host = container_of(timeout, struct relayd_host, timeout);
+ 	struct relayd_interface *rif;
+ 
++	if (host->checking) {
++		if (--host->checking) {
++			send_arp_request(upstream, host->ipaddr);
++			uloop_timeout_set(&host->timeout, CHECK_INTERVAL);
++			return;
++		}
++		/* nobody else has the address */
++		uloop_timeout_set(&host->timeout, host_timeout * 1000);
++		send_gratuitous_arp(host->rif, host->ipaddr);
++		return;
++	}
++
+ 	/*
+ 	 * When a host is behind a managed interface, we must not expire its host
+ 	 * entry prematurely, as this will cause routes to the node to expire,
+@@ -273,6 +312,15 @@
+ 	del_host(host);
+ }
+ 
++/* other addresses are nothing to ask for there: the LAN has some of its own */
++static bool is_upstream_addr(const uint8_t *ipaddr)
++{
++	uint32_t addr;
++
++	memcpy(&addr, ipaddr, sizeof(addr));
++	return upstream && (addr & upstream_mask) == upstream_net;
++}
++
+ static struct relayd_host *add_host(struct relayd_interface *rif, const uint8_t *lladdr, const uint8_t *ipaddr)
+ {
+ 	struct relayd_host *host;
+@@ -307,27 +355,97 @@
+ 		free(route);
+ 	}
+ 
++	if (!rif->upstream && is_upstream_addr(ipaddr)) {
++		host->checking = CHECK_TRIES;
++		send_arp_request(upstream, host->ipaddr);
++		uloop_timeout_set(&host->timeout, CHECK_INTERVAL);
++	}
++
+ 	return host;
+ }
+ 
+-static void send_gratuitous_arp(struct relayd_interface *rif, const uint8_t *spa)
++static bool same_lladdr(const uint8_t *a, const uint8_t *b)
+ {
+-	struct relayd_interface *to_rif;
++	return !memcmp(a, b, ETH_ALEN);
++}
+ 
+-	list_for_each_entry(to_rif, &interfaces, list) {
+-		if (rif == to_rif)
++/* a different device than @lladdr that has @ipaddr upstream */
++static struct relayd_host *find_other_upstream(const uint8_t *lladdr, const uint8_t *ipaddr)
++{
++	struct relayd_host *host;
++
++	if (!is_upstream_addr(ipaddr))
++		return NULL;
++
++	host = find_host_by_ipaddr(upstream, ipaddr);
++	return host && !same_lladdr(host->lladdr, lladdr) ? host : NULL;
++}
++
++/* @lladdr answers upstream for @ipaddr: end what it is not to be spoken for */
++static void drop_other_hosts(const uint8_t *lladdr, const uint8_t *ipaddr)
++{
++	struct relayd_interface *rif;
++	struct relayd_host *host;
++
++	if (!is_upstream_addr(ipaddr))
++		return;
++
++	/* the router may answer for everybody (proxy ARP) */
++	host = find_host_by_ipaddr(upstream, gateway_addr);
++	if (host && same_lladdr(host->lladdr, lladdr) &&
++	    memcmp(ipaddr, gateway_addr, sizeof(gateway_addr)) != 0)
++		return;
++
++	list_for_each_entry(rif, &interfaces, list) {
++		if (rif->upstream)
+ 			continue;
+ 
+-		send_arp_reply(to_rif, spa, NULL, spa);
++		host = find_host_by_ipaddr(rif, ipaddr);
++		if (!host || same_lladdr(host->lladdr, lladdr))
++			continue;
++
++		DPRINTF(1, "%s: "IP_FMT" is upstream too ("MAC_FMT")\n", rif->ifname,
++			IP_BUF(ipaddr), MAC_BUF(lladdr));
++		del_host(host);
+ 	}
+ }
+ 
++/* may others be told that @ipaddr, @lladdr behind @rif, is reached by us? */
++static bool may_speak_for(struct relayd_interface *rif, const uint8_t *lladdr, const uint8_t *ipaddr)
++{
++	struct relayd_host *host;
++
++	if (!upstream || rif->upstream)
++		return true;
++
++	if (find_other_upstream(lladdr, ipaddr))
++		return false;
++
++	host = find_host_by_ipaddr(rif, ipaddr);
++	return !host || !host->checking;
++}
+ 
+ struct relayd_host *relayd_refresh_host(struct relayd_interface *rif, const uint8_t *lladdr, const uint8_t *ipaddr)
+ {
+ 	struct relayd_host *host;
+ 
++	if (rif->upstream) {
++		drop_other_hosts(lladdr, ipaddr);
++	} else {
++		host = find_other_upstream(lladdr, ipaddr);
++		if (host) {
++			/* ask if it is still there, but not every time */
++			if (!host->cleanup_pending &&
++			    uloop_timeout_remaining64(&host->timeout) < (host_timeout - RECHECK) * 1000)
++				uloop_timeout_set(&host->timeout, 1);
++			return NULL;
++		}
++	}
++
+ 	host = find_host_by_ipaddr(rif, ipaddr);
++	if (host && host->checking)
++		return host;
++
+ 	if (!host) {
+ 		host = find_host_by_ipaddr(NULL, ipaddr);
+ 
+@@ -390,6 +508,10 @@
+ 	if (!memcmp(pkt->arp.arp_spa, "\x00\x00\x00\x00", 4))
+ 		return;
+ 
++	/* our own, sent back by the access point */
++	if (rif->upstream && same_lladdr(pkt->arp.arp_sha, rif->sll.sll_addr))
++		return;
++
+ 	host = find_host_by_ipaddr(NULL, pkt->arp.arp_spa);
+ 	if (!host || host->rif != rif)
+ 		relayd_refresh_host(rif, pkt->eth.ether_shost, pkt->arp.arp_spa);
+@@ -410,6 +532,10 @@
+ 	if (host && host->cleanup_pending)
+ 		return;
+ 
++	/* the question names its sender, too */
++	if (!may_speak_for(rif, pkt->eth.ether_shost, pkt->arp.arp_spa))
++		return;
++
+ 	relay_arp_request(rif, pkt);
+ }
+ 
+@@ -433,6 +559,9 @@
+ 	if (host->rif == rif)
+ 		return;
+ 
++	if (!may_speak_for(rif, pkt->arp.arp_sha, pkt->arp.arp_spa))
++		return;
++
+ 	send_arp_reply(host->rif, pkt->arp.arp_spa, host->lladdr, host->ipaddr);
+ }
+ 
+@@ -560,6 +689,11 @@
+ 	} else {
+ 		sin = (struct sockaddr_in *) &ifr.ifr_addr;
+ 		memcpy(rif->src_ip, &sin->sin_addr.s_addr, sizeof(rif->src_ip));
++		if (rif->upstream && ioctl(fd, SIOCGIFNETMASK, &ifr) == 0) {
++			upstream_mask = sin->sin_addr.s_addr;
++			memcpy(&upstream_net, rif->src_ip, sizeof(upstream_net));
++			upstream_net &= upstream_mask;
++		}
+ 	}
+ 
+ 	if (bind(fd, (struct sockaddr *)sll, sizeof(struct sockaddr_ll)) < 0) {
+@@ -688,6 +822,8 @@
+ 			"	-i <ifname>	Add an interface for relaying\n"
+ 			"	-I <ifname>	Same as -i, except with ARP cache and host route management\n"
+ 			"			You need to specify at least two interfaces\n"
++			"	-U <ifname>	Same as -I, for the network that is extended: a host that\n"
++			"			has a link of its own to it is not spoken for there\n"
+ 			"	-G <ip>		Set a gateway IP for clients\n"
+ 			"	-R <gateway>:<net>/<mask>\n"
+ 			"			Add a static route for <net>/<mask> via <gateway>\n"
+@@ -728,8 +864,12 @@
+ 	parse_dhcp = 1;
+ 	uloop_init();
+ 
+-	while ((ch = getopt(argc, argv, "I:i:t:p:BDPdT:G:R:L:")) != -1) {
++	while ((ch = getopt(argc, argv, "I:i:U:t:p:BDPdT:G:R:L:")) != -1) {
+ 		switch(ch) {
++		case 'U':
++			if (upstream)
++				return usage(argv[0]);
++			/* fall through */
+ 		case 'I':
+ 			managed = true;
+ 			/* fall through */
+@@ -739,6 +879,10 @@
+ 			if (!rif)
+ 				return 1;
+ 
++			if (ch == 'U') {
++				rif->upstream = true;
++				upstream = rif;
++			}
+ 			managed = false;
+ 			break;
+ 		case 't':
+@@ -773,6 +917,7 @@
+ 				fprintf(stderr, "Address '%s' not found\n", optarg);
+ 				return 1;
+ 			}
++			memcpy(gateway_addr, &addr.s_addr, sizeof(gateway_addr));
+ 			relayd_add_pending_route((uint8_t *) &addr.s_addr, (const uint8_t *) "\x00\x00\x00\x00", 0, 0);
+ 			break;
+ 		case 'L':
+--- a/relayd.h
++++ b/relayd.h
+@@ -67,6 +67,7 @@
+ 	struct list_head hosts;
+ 	uint8_t src_ip[4];
+ 	bool managed;
++	bool upstream;
+ 	int rt_table;
+ };
+ 
+@@ -78,6 +79,7 @@
+ 	uint8_t ipaddr[4];
+ 	struct uloop_timeout timeout;
+ 	int cleanup_pending;
++	int checking;
+ };
+ 
+ struct relayd_route {
