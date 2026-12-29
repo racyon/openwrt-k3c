@@ -298,7 +298,7 @@ return view.extend({
 		this.same = !!(same && st.enabled);
 
 		this.enable = E('input', { 'type': 'checkbox', 'checked': st && st.enabled ? '' : null });
-		this.list = E('select', { 'class': 'cbi-input-select', 'change': function() { view.choiceChanged(); } });
+		this.list = E('select', { 'class': 'cbi-input-select', 'style': 'width:auto; max-width:100%', 'change': function() { view.choiceChanged(); } });
 		this.scanNote = E('div', { 'class': 'cbi-value-description' });
 		this.password = E('input', { 'type': 'password', 'class': 'cbi-input-password', 'autocomplete': 'new-password' });
 		this.routedStyle = E('input', { 'type': 'radio', 'name': 'k3c-style', 'checked': same ? null : '',
