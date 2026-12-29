@@ -13,7 +13,9 @@ network that turns up behind another interface is asked for there first, three
 times within a second, and not spoken for until nobody has answered. If a device
 with another hardware address answers, now or later, that one counts. A host
 that has moved keeps its hardware address and is treated as before. Answers of
-the gateway for others (proxy ARP) are not taken for theirs.
+the gateway for others (proxy ARP) are not taken for theirs. A host with two
+links that asks for something upstream by way of this router gets its answer,
+only nobody over there hears of it.
 
 Without -U nothing changes.
 
@@ -33,7 +35,7 @@ Signed-off-by: racy <racyon@gmail.com>
 + * asked for on this one. If a different device has it there, that one counts.
 + */
 +#define CHECK_TRIES	3
-+#define CHECK_INTERVAL	350	/* ms */
++#define CHECK_INTERVAL	300	/* ms, all of it less than the second after which hosts ask again */
 +#define RECHECK		10	/* s */
 +
 +static struct relayd_interface *upstream;
@@ -95,7 +97,7 @@ Signed-off-by: racy <racyon@gmail.com>
  static struct relayd_host *add_host(struct relayd_interface *rif, const uint8_t *lladdr, const uint8_t *ipaddr)
  {
  	struct relayd_host *host;
-@@ -307,27 +355,97 @@
+@@ -307,27 +355,132 @@
  		free(route);
  	}
  
@@ -117,6 +119,33 @@ Signed-off-by: racy <racyon@gmail.com>
  
 -	list_for_each_entry(to_rif, &interfaces, list) {
 -		if (rif == to_rif)
++/* the entry of a host behind one of the other interfaces */
++static struct relayd_host *find_host_behind(const uint8_t *ipaddr)
++{
++	struct relayd_interface *rif;
++	struct relayd_host *host;
++
++	list_for_each_entry(rif, &interfaces, list) {
++		if (rif->upstream)
+ 			continue;
+ 
+-		send_arp_reply(to_rif, spa, NULL, spa);
++		host = find_host_by_ipaddr(rif, ipaddr);
++		if (host)
++			return host;
+ 	}
++	return NULL;
++}
++
++/* the gateway answers for somebody else (proxy ARP), or a repeater does for all */
++static bool by_gateway(const uint8_t *lladdr, const uint8_t *ipaddr)
++{
++	struct relayd_host *host = find_host_by_ipaddr(upstream, gateway_addr);
++
++	return host && same_lladdr(host->lladdr, lladdr) &&
++	       memcmp(ipaddr, gateway_addr, sizeof(gateway_addr)) != 0;
+ }
+ 
 +/* a different device than @lladdr that has @ipaddr upstream */
 +static struct relayd_host *find_other_upstream(const uint8_t *lladdr, const uint8_t *ipaddr)
 +{
@@ -138,17 +167,13 @@ Signed-off-by: racy <racyon@gmail.com>
 +	if (!is_upstream_addr(ipaddr))
 +		return;
 +
-+	/* the router may answer for everybody (proxy ARP) */
-+	host = find_host_by_ipaddr(upstream, gateway_addr);
-+	if (host && same_lladdr(host->lladdr, lladdr) &&
-+	    memcmp(ipaddr, gateway_addr, sizeof(gateway_addr)) != 0)
++	if (by_gateway(lladdr, ipaddr))
 +		return;
 +
 +	list_for_each_entry(rif, &interfaces, list) {
 +		if (rif->upstream)
- 			continue;
- 
--		send_arp_reply(to_rif, spa, NULL, spa);
++			continue;
++
 +		host = find_host_by_ipaddr(rif, ipaddr);
 +		if (!host || same_lladdr(host->lladdr, lladdr))
 +			continue;
@@ -156,9 +181,9 @@ Signed-off-by: racy <racyon@gmail.com>
 +		DPRINTF(1, "%s: "IP_FMT" is upstream too ("MAC_FMT")\n", rif->ifname,
 +			IP_BUF(ipaddr), MAC_BUF(lladdr));
 +		del_host(host);
- 	}
- }
- 
++	}
++}
++
 +/* may others be told that @ipaddr, @lladdr behind @rif, is reached by us? */
 +static bool may_speak_for(struct relayd_interface *rif, const uint8_t *lladdr, const uint8_t *ipaddr)
 +{
@@ -180,7 +205,19 @@ Signed-off-by: racy <racyon@gmail.com>
  
 +	if (rif->upstream) {
 +		drop_other_hosts(lladdr, ipaddr);
++		host = by_gateway(lladdr, ipaddr) ? find_host_behind(ipaddr) : NULL;
++		if (host) {
++			/* known behind us: ask that one, the answer for it does not count */
++			if (!host->checking && !host->cleanup_pending &&
++			    uloop_timeout_remaining64(&host->timeout) < (host_timeout - RECHECK) * 1000)
++				uloop_timeout_set(&host->timeout, 1);
++			return NULL;
++		}
 +	} else {
++		host = is_upstream_addr(ipaddr) ? find_host_by_ipaddr(upstream, ipaddr) : NULL;
++		if (host && by_gateway(host->lladdr, ipaddr))
++			del_host(host);
++
 +		host = find_other_upstream(lladdr, ipaddr);
 +		if (host) {
 +			/* ask if it is still there, but not every time */
@@ -198,7 +235,7 @@ Signed-off-by: racy <racyon@gmail.com>
  	if (!host) {
  		host = find_host_by_ipaddr(NULL, ipaddr);
  
-@@ -390,6 +508,10 @@
+@@ -390,6 +543,10 @@
  	if (!memcmp(pkt->arp.arp_spa, "\x00\x00\x00\x00", 4))
  		return;
  
@@ -209,18 +246,23 @@ Signed-off-by: racy <racyon@gmail.com>
  	host = find_host_by_ipaddr(NULL, pkt->arp.arp_spa);
  	if (!host || host->rif != rif)
  		relayd_refresh_host(rif, pkt->eth.ether_shost, pkt->arp.arp_spa);
-@@ -410,6 +532,10 @@
+@@ -410,6 +567,15 @@
  	if (host && host->cleanup_pending)
  		return;
  
 +	/* the question names its sender, too */
-+	if (!may_speak_for(rif, pkt->eth.ether_shost, pkt->arp.arp_spa))
++	if (!may_speak_for(rif, pkt->eth.ether_shost, pkt->arp.arp_spa)) {
++		/* it gets its answer, but nobody over there hears of it */
++		if (host && host->rif == upstream &&
++		    memcmp(pkt->arp.arp_tpa, pkt->arp.arp_spa, sizeof(pkt->arp.arp_spa)) != 0)
++			send_arp_reply(rif, pkt->arp.arp_tpa, pkt->arp.arp_sha, pkt->arp.arp_spa);
 +		return;
++	}
 +
  	relay_arp_request(rif, pkt);
  }
  
-@@ -433,6 +559,9 @@
+@@ -433,6 +599,9 @@
  	if (host->rif == rif)
  		return;
  
@@ -230,7 +272,7 @@ Signed-off-by: racy <racyon@gmail.com>
  	send_arp_reply(host->rif, pkt->arp.arp_spa, host->lladdr, host->ipaddr);
  }
  
-@@ -560,6 +689,11 @@
+@@ -560,6 +729,11 @@
  	} else {
  		sin = (struct sockaddr_in *) &ifr.ifr_addr;
  		memcpy(rif->src_ip, &sin->sin_addr.s_addr, sizeof(rif->src_ip));
@@ -242,7 +284,7 @@ Signed-off-by: racy <racyon@gmail.com>
  	}
  
  	if (bind(fd, (struct sockaddr *)sll, sizeof(struct sockaddr_ll)) < 0) {
-@@ -688,6 +822,8 @@
+@@ -688,6 +862,8 @@
  			"	-i <ifname>	Add an interface for relaying\n"
  			"	-I <ifname>	Same as -i, except with ARP cache and host route management\n"
  			"			You need to specify at least two interfaces\n"
@@ -251,7 +293,7 @@ Signed-off-by: racy <racyon@gmail.com>
  			"	-G <ip>		Set a gateway IP for clients\n"
  			"	-R <gateway>:<net>/<mask>\n"
  			"			Add a static route for <net>/<mask> via <gateway>\n"
-@@ -728,8 +864,12 @@
+@@ -728,8 +904,12 @@
  	parse_dhcp = 1;
  	uloop_init();
  
@@ -265,7 +307,7 @@ Signed-off-by: racy <racyon@gmail.com>
  		case 'I':
  			managed = true;
  			/* fall through */
-@@ -739,6 +879,10 @@
+@@ -739,6 +919,10 @@
  			if (!rif)
  				return 1;
  
@@ -276,7 +318,7 @@ Signed-off-by: racy <racyon@gmail.com>
  			managed = false;
  			break;
  		case 't':
-@@ -773,6 +917,7 @@
+@@ -773,6 +957,7 @@
  				fprintf(stderr, "Address '%s' not found\n", optarg);
  				return 1;
  			}
