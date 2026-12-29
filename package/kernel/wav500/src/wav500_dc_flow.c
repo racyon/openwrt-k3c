@@ -61,7 +61,7 @@ module_param(dc_test_subif, uint, 0644);
 MODULE_PARM_DESC(dc_test_subif,
 		 "DC test: subif (16 bits) of the next session instead of the station's (0: the station's); \"ann\" is refused for the rest of the boot");
 
-static bool dc_uplink_hw;
+static bool dc_uplink_hw = true;
 
 bool wav500_dc_uplink_hw(void)
 {
@@ -107,7 +107,7 @@ static const struct kernel_param_ops dc_uplink_hw_ops = {
 module_param_cb(dc_uplink_hw, &dc_uplink_hw_ops, &dc_uplink_hw, 0644);
 __MODULE_PARM_TYPE(dc_uplink_hw, "bool");
 MODULE_PARM_DESC(dc_uplink_hw,
-		 "DC: the packet engine routes flows to and from the access point the client interface has joined (default 0: the processor does)");
+		 "DC: the packet engine routes flows to and from the access point the client interface has joined (default 1; 0: the processor does)");
 
 struct wav500_dc_flow {
 	struct wav500_priv *priv;
