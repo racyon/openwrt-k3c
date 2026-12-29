@@ -49,6 +49,7 @@
 
 #include "dc5_hw.h"
 #include "wav500.h"
+#include "wav500_short.h"
 #include "wav500_dc_hw.h"
 #include "wav500_dc_pae.h"	/* wav500_pmac_lock */
 #include "wav500_dc_rx.h"
@@ -153,6 +154,7 @@ struct dc_rx_stats {
 	u32 hook, hook_port, hook_short, hook_nosta, hook_unauth, hook_novif;
 	u32 hook_sid_diff, hook_vap_diff, hook_eapol, hook_mcast, delivered;
 	u32 hook_to_sta;	/* of nosta: the destination is a station */
+	u32 hook_fill, hook_cut;	/* as long as the card fills up to; cut */
 };
 
 /* one row of the switch's classification (flow) table, see "hardware routing" */
@@ -186,6 +188,8 @@ struct wav500_dc_rxe {
 	u8 route_fid;		/* dc_l2: their domain instead of 0; mib_lock */
 	struct dc_pce_row rt_saved[DC_RT_ROWS];	/* what those rows held */
 	u8 rt_rows;		/* how many are in; mib_lock */
+	struct dc_pce_row short_saved;	/* what dc_short_row() held */
+	u16 short_len;		/* 0: that rule is out; mib_lock */
 
 	spinlock_t chan_lock;	/* chan_on and off */
 	bool chan_on;
@@ -723,6 +727,15 @@ static bool dc_rx_hook(void *ctx, struct sk_buff *skb, struct napi_struct *napi,
 		x->st.hook_novif++;
 		goto drop;
 	}
+	if (len <= WAV500_SHORT_FILL && pskb_may_pull(skb, len)) {
+		unsigned int real = wav500_short_len(skb->data, len);
+
+		x->st.hook_fill++;
+		if (real < len && !pskb_trim_rcsum(skb, real)) {
+			x->st.hook_cut++;
+			len = real;
+		}
+	}
 	skb->protocol = eth_type_trans(skb, ndev);
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += len;
@@ -1159,6 +1172,177 @@ static int dc_rt_add(struct wav500_dc_rxe *x, struct gswip_priv *g, u8 mode)
 	return 0;
 }
 
+/* ---- short frames of a radio go to the processor ---- */
+
+/*
+ * The card fills a short frame with parts of other frames. The processor cuts
+ * them off (wav500_short_len()), the switch would send them on. So a rule in
+ * front of all others of the radio's port sends what is no longer than
+ * dc_short to the processor's port, routed or bridged. The length is a row of
+ * a table of its own, and the rule's key 7 names that row.
+ *
+ * The rule is what the vendor's code makes of "alternative port map: port 0"
+ * and "do not learn" with every other action off, and with the routing action
+ * on but not its acceleration, so that no later rule's counts. It names no
+ * domain. The lowest row that matches gives a frame its domain, so without "do
+ * not learn" a sender's address could end up in one that is not its SSID's.
+ *
+ * Row 6 for port 8 and row 7 for port 9: the slots of two ports without a
+ * cable, in front of the rows 16 to 25 of dc_l2. dc_route 2 wants them too.
+ */
+#define DC_PCE_TBL_LEN		0x08
+#define DC_PCE_KEY7_LEN		GENMASK(4, 0)	/* 0x1f: any */
+
+static const u16 dc_short_val[DC_PCE_VALS] = {
+	0x0201, BIT(0), 0x0000, 0x7f1f, 0x000e,
+	0x0000, 0x0006, 0x0000, 0x0000, 0xff79,
+};
+
+static unsigned int dc_short_row(const struct wav500_dc_rxe *x)
+{
+	return x->slot->ep - 2;
+}
+
+/* g->pce_table_lock held. Row @idx: 0 to @max bytes; @max 0: nothing */
+static int dc_len_write(struct gswip_priv *g, unsigned int idx, u16 max)
+{
+	u32 key = 0, mask = 0, ctrl = 0;
+	unsigned int i;
+	int err;
+
+	err = dc_pce_idle(g);
+	if (!err)
+		err = regmap_write(g->gswip, GSWIP_PCE_TBL_ADDR, idx);
+	for (i = 0; !err && i < 4; i++)
+		err = regmap_write(g->gswip, GSWIP_PCE_TBL_KEY(i), 0);
+	if (!err)
+		err = regmap_write(g->gswip, GSWIP_PCE_TBL_MASK, max);
+	if (!err)
+		err = regmap_write(g->gswip, GSWIP_PCE_TBL_CTRL,
+				   GSWIP_PCE_TBL_CTRL_BAS |
+				   (max ? GSWIP_PCE_TBL_CTRL_VLD : 0) |
+				   GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+				   DC_PCE_TBL_LEN);
+	if (!err)
+		err = dc_pce_idle(g);
+	if (err || !max)
+		return err;
+	/* is it there */
+	err = regmap_write(g->gswip, GSWIP_PCE_TBL_MASK, 0);
+	if (!err)
+		err = regmap_write(g->gswip, GSWIP_PCE_TBL_ADDR, idx);
+	if (!err)
+		err = regmap_write(g->gswip, GSWIP_PCE_TBL_CTRL,
+				   GSWIP_PCE_TBL_CTRL_BAS |
+				   GSWIP_PCE_TBL_CTRL_OPMOD_ADRD |
+				   DC_PCE_TBL_LEN);
+	if (!err)
+		err = dc_pce_idle(g);
+	if (!err)
+		err = regmap_read(g->gswip, GSWIP_PCE_TBL_KEY(0), &key);
+	if (!err)
+		err = regmap_read(g->gswip, GSWIP_PCE_TBL_MASK, &mask);
+	if (!err)
+		err = regmap_read(g->gswip, GSWIP_PCE_TBL_CTRL, &ctrl);
+	if (!err && (key || mask != max || !(ctrl & GSWIP_PCE_TBL_CTRL_VLD)))
+		err = -EIO;
+	return err;
+}
+
+/* both: g->pce_table_lock and x->mib_lock held */
+static int dc_short_clear(struct wav500_dc_rxe *x, struct gswip_priv *g)
+{
+	int err;
+
+	/* the rule first: without its length it would match every frame */
+	err = dc_pce_write(g, dc_short_row(x), &x->short_saved);
+	if (!err)
+		err = dc_len_write(g, x->slot->slot - 1, 0);
+	if (!err)
+		x->short_len = 0;
+	return err;
+}
+
+static int dc_short_add(struct wav500_dc_rxe *x, struct gswip_priv *g, u16 max)
+{
+	unsigned int row = dc_short_row(x), idx = x->slot->slot - 1;
+	struct dc_pce_row r, got;
+	int err;
+
+	/* the keys "any" of the port's own rule, in use or not */
+	err = dc_pce_read(g, x->slot->ep, &r);
+	if (!err && dc_pce_port(&r) != x->slot->ep)
+		err = -ENODATA;
+	if (!err)
+		err = dc_pce_read(g, row, &x->short_saved);
+	/* free, or the plain rule of the port of that number */
+	if (!err && x->short_saved.valid &&
+	    (dc_pce_port(&x->short_saved) != row ||
+	     (x->short_saved.val[9] & DC_PCE_VAL9_RT)))
+		err = -EBUSY;
+	if (err)
+		return err;
+
+	r.key[7] &= ~DC_PCE_KEY7_LEN;
+	r.key[7] |= FIELD_PREP(DC_PCE_KEY7_LEN, idx);
+	r.key[14] |= DC_PCE_KEY14_VAP;
+	memcpy(r.val, dc_short_val, sizeof(r.val));
+	r.valid = true;
+
+	err = dc_len_write(g, idx, max);
+	if (err) {
+		dc_len_write(g, idx, 0);
+		return err;
+	}
+	x->short_len = max;	/* from here on there is something to undo */
+	err = dc_pce_write(g, row, &r);
+	if (!err)
+		err = dc_pce_read(g, row, &got);
+	if (!err && (!got.valid || memcmp(got.key, r.key, sizeof(r.key)) ||
+		     memcmp(got.val, r.val, sizeof(r.val))))
+		err = -EIO;
+	if (err && dc_short_clear(x, g))
+		rx_err(x, "short: row %u NOT put back, reboot", row);
+	return err;
+}
+
+/* x->mib_lock held */
+static int dc_short_set(struct wav500_dc_rxe *x, u16 max)
+{
+	struct gswip_priv *g = dc_rt_switch();
+	int err = 0;
+
+	if (!g)
+		return -ENODEV;
+	mutex_lock(&g->pce_table_lock);
+	if (x->short_len)
+		err = dc_short_clear(x, g);
+	if (!err && max)
+		err = dc_short_add(x, g, max);
+	mutex_unlock(&g->pce_table_lock);
+	rx_info(x, "short: up to %u bytes asked, rc=%d, now %u", max, err,
+		x->short_len);
+	return err;
+}
+
+/* frames of up to @max bytes, as the switch counts them; 0: no such rule */
+int wav500_dc_rxe_short(struct wav500_dc_rxe *x, u16 max)
+{
+	int err = 0;
+
+	if (!x)
+		return -ENODEV;
+	mutex_lock(&x->mib_lock);
+	if (max != x->short_len) {
+		if (max && (READ_ONCE(x->off) || !x->hooked))
+			err = -ENODEV;
+		else
+			err = dc_short_set(x, max);
+	}
+	mutex_unlock(&x->mib_lock);
+	return err;
+}
+
 /* x->mib_lock held */
 static int dc_rt_set(struct wav500_dc_rxe *x, u8 mode)
 {
@@ -1546,6 +1730,8 @@ static bool dc_rx_teardown(struct wav500_dc_rxe *x)
 	if (x->requested)
 		dc_rx_chan_release(x);
 	mutex_lock(&x->mib_lock);
+	if (x->short_len && dc_short_set(x, 0))
+		rx_err(x, "short: row NOT put back, reboot");
 	if (x->route && dc_rt_set(x, 0))
 		rx_err(x, "route: rows NOT put back, reboot");
 	if (x->gsw) {
@@ -1764,6 +1950,7 @@ int wav500_dc_rxe_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 		"rxe off=%d verified=%d chk=%u ret=%u held=%u max_held=%u done=%u returned=%u doorbells=%u bad_addr=%u nosopeop=%u excp=%u\n"
 		"rxe msg0=%s pos_bad=%u pos_lead=%u reused=%u odd=%u\n"
 		"rxe hook=%u delivered=%u short=%u nosta=%u unauth=%u novif=%u port=%u sid_diff=%u vap_diff=%u eapol=%u mcast=%u to_sta=%u\n"
+		"rxe short_rule=%u fill=%u cut=%u\n"
 		"rxe ch%u cctrl=%08x cdptnr=%08x\n"
 		"rxe relay=%d allowed=%d ch0_cctrl=%08x\n",
 		x->off, x->verified, x->chk, x->ret, x->chk - x->ret,
@@ -1774,7 +1961,8 @@ int wav500_dc_rxe_format(struct wav500_dc_rxe *x, char *buf, size_t size)
 		s->hook, s->delivered, s->hook_short, s->hook_nosta,
 		s->hook_unauth, s->hook_novif, s->hook_port, s->hook_sid_diff,
 		s->hook_vap_diff,
-		s->hook_eapol, s->hook_mcast, s->hook_to_sta, x->slot->chan,
+		s->hook_eapol, s->hook_mcast, s->hook_to_sta,
+		x->short_len, s->hook_fill, s->hook_cut, x->slot->chan,
 		cctrl, cdptnr,
 		relay, dc_allow_relay, cctrl0);
 

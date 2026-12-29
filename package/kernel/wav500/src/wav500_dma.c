@@ -25,6 +25,7 @@
 #include <net/cfg80211.h>
 
 #include "wav500.h"
+#include "wav500_short.h"
 
 #define WAV500_HD_OWN_BIT	BIT(31)
 #define WAV500_HD_SINGLE_FRAG	0x30000000U
@@ -1419,6 +1420,7 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 		ndev->stats.rx_dropped++;
 		return -ENOMEM;
 	}
+	len = wav500_short_len(data, len);
 	/* Prevent GRO / TCP coalescing from stealing this CBM segment into
 	 * shinfo->frags[] (which would bypass skb_free_head() and underflow
 	 * the reserved CBM page refcount).
@@ -1542,6 +1544,7 @@ void wav500_deliver_eth_frame(struct wav500_priv *priv,
 	if (!wav500_sta_rx_ok(vif, data))
 		return;
 	ndev = vif->ndev;
+	len = wav500_short_len(data, len);
 
 	skb = use_gro ? napi_alloc_skb(&priv->napi, len) :
 			netdev_alloc_skb_ip_align(ndev, len);

@@ -643,6 +643,7 @@ struct wav500_dc {
 
 	/* probe79, dc_auto: the bring-up and the watch over it */
 	struct delayed_work auto_work;
+	u16 auto_short;		/* dc_short as last asked for */
 	u8 auto_state;		/* DC_AUTO_*; the dc_auto file reads it */
 	bool auto_entering;	/* "learned" is not asked for while it enters */
 	bool by_auto;		/* mixed mode was entered by it */
@@ -5254,6 +5255,26 @@ static const char *dc_auto_lost(struct wav500_dc *dc)
 	return NULL;
 }
 
+/*
+ * Of short frames the card fills the rest with parts of others, and only the
+ * processor cuts that off. 0: the switch has no rule for them.
+ */
+static ushort dc_short;
+module_param(dc_short, ushort, 0644);
+MODULE_PARM_DESC(dc_short,
+		 "received frames of up to so many bytes, as the switch counts them, go to the processor (0: none, taken over within a second)");
+
+/* tried once for every value: a refusal is no failure of DirectConnect */
+static void dc_auto_short(struct wav500_dc *dc)
+{
+	u16 max = READ_ONCE(dc_short);
+
+	if (max == dc->auto_short)
+		return;
+	dc->auto_short = max;
+	wav500_dc_rxe_short(dc->rxe, max);
+}
+
 /* the uploads' rules: refused while port 2's are not there yet */
 static void dc_auto_try_route(struct wav500_dc *dc)
 {
@@ -5337,6 +5358,7 @@ static void dc_auto_work(struct work_struct *w)
 		dc->auto_flow = !wav500_dc_flow_all(dc->priv);
 		dc_auto_net(dc);
 		dc_auto_try_route(dc);
+		dc_auto_short(dc);
 		wav500_dc_l2_auto(dc->priv);
 		dc->auto_why = NULL;
 		dc->auto_tries = 0;
@@ -5360,6 +5382,7 @@ static void dc_auto_work(struct work_struct *w)
 			dc->auto_tries++;
 			dc_auto_try_route(dc);
 		}
+		dc_auto_short(dc);
 		break;
 	default:
 		return;

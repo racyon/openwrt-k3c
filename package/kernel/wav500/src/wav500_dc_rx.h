@@ -42,6 +42,8 @@ int wav500_dc_rxe_format(struct wav500_dc_rxe *x, char *buf, size_t size);
  * 2, where they go), or none (0). And what the switch holds, for reading.
  */
 int wav500_dc_rxe_route(struct wav500_dc_rxe *x, unsigned int mode);
+/* frames of up to @max bytes go to the processor, not on by hardware; 0: off */
+int wav500_dc_rxe_short(struct wav500_dc_rxe *x, u16 max);
 int wav500_dc_rxe_route_format(struct wav500_dc_rxe *x, char *buf, size_t size);
 /* probe77, for dc_l2; process context */
 int wav500_dc_rxe_route_fid(struct wav500_dc_rxe *x, u8 fid);
