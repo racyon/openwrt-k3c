@@ -9,5 +9,16 @@
 		"depends": {
 			"acl": [ "luci-app-k3c" ]
 		}
+	},
+	"admin/network/k3c-uplink": {
+		"title": "무선 확장",
+		"order": 16,
+		"action": {
+			"type": "view",
+			"path": "k3c/uplink"
+		},
+		"depends": {
+			"acl": [ "luci-app-k3c" ]
+		}
 	}
 }

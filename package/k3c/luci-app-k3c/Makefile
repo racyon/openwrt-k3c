@@ -11,7 +11,7 @@ define Package/luci-app-k3c
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=Phicomm K3C: acceleration switches, temperatures
+  TITLE:=Phicomm K3C: acceleration switches, temperatures, wireless extension
   DEPENDS:=@TARGET_intel_mips +luci-base +wav500-k3c +k3c-qos +jshn +relayd
   PKGARCH:=all
 endef
@@ -23,6 +23,7 @@ define Package/luci-app-k3c/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/k3c \
 		$(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d $(1)/usr/libexec
 	$(INSTALL_DATA) ./files/status.js $(1)/www/luci-static/resources/view/k3c/status.js
+	$(INSTALL_DATA) ./files/uplink.js $(1)/www/luci-static/resources/view/k3c/uplink.js
 	$(INSTALL_DATA) ./files/menu.json $(1)/usr/share/luci/menu.d/luci-app-k3c.json
 	$(INSTALL_DATA) ./files/acl.json $(1)/usr/share/rpcd/acl.d/luci-app-k3c.json
 	$(INSTALL_BIN) ./files/k3c-status $(1)/usr/libexec/k3c-status

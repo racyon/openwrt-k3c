@@ -491,7 +491,8 @@ export function page_list(list, own) {
 		let readable = utf8_ok(b.ssid) && text_ok(b.ssid, 1, 32);
 		best[key] = {
 			ssid: readable ? b.ssid : null, band, freq: b.freq, signal: b.signal,
-			enc: b.enc, ok: readable && usable(b.freq) && b.enc != 'other'
+			enc: b.enc, ok: readable && usable(b.freq) && b.enc != 'other',
+			device: b.device ?? null
 		};
 	}
 	return sort(values(best), (a, b) => b.signal - a.signal);

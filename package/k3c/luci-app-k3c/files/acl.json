@@ -1,9 +1,10 @@
 {
 	"luci-app-k3c": {
-		"description": "Phicomm K3C: acceleration switches and temperatures",
+		"description": "Phicomm K3C: acceleration switches, temperatures, wireless extension",
 		"read": {
 			"file": {
-				"/usr/libexec/k3c-status": [ "exec" ]
+				"/usr/libexec/k3c-status": [ "exec" ],
+				"/usr/libexec/k3c-uplink status": [ "exec" ]
 			},
 			"ubus": {
 				"file": [ "exec" ]
@@ -17,10 +18,13 @@
 				"/usr/libexec/k3c-action dcskip": [ "exec" ],
 				"/usr/libexec/k3c-action dcretry": [ "exec" ],
 				"/usr/libexec/k3c-action cryptoretry": [ "exec" ],
-				"/usr/libexec/k3c-action wifiguard": [ "exec" ]
+				"/usr/libexec/k3c-action wifiguard": [ "exec" ],
+				"/usr/libexec/k3c-uplink scan": [ "exec" ],
+				"/usr/libexec/k3c-uplink apply": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "exec" ]
+				"file": [ "exec" ],
+				"uci": [ "commit" ]
 			},
 			"uci": [ "k3c", "k3c-qos", "firewall", "wireless" ]
 		}

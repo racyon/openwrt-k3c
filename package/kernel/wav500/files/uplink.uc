@@ -85,29 +85,48 @@ function is_up(name) {
 
 function page_scan() {
 	let own = own_addresses(own_macs(read(`${SYS}/class/net/br-lan/address`)));
-	let list = [], off = [];
+	let list = [], off = [], todo = [], radios = {};
 
+	// netifd's name of each radio, as wireless.uc noted it
+	for (let f in fs.lsdir(RUN) ?? []) {
+		let m = match(f, /^([A-Za-z0-9_]+)\.ifname$/);
+		if (m)
+			radios[read(`${RUN}/${f}`)] = m[1];
+	}
 	for (let name in sort(fs.lsdir(`${SYS}/class/net`) ?? [])) {
 		if (!match(name, /^wlan[0-9]+$/))
 			continue;
 		let dev = is_up(`${name}-up`) ? `${name}-up` : is_up(name) ? name : null;
-		if (!dev) {
+		if (dev)
+			// an access point scans only when told to
+			push(todo, { name, dev, flags: dev == name ? 'ap-force flush' : 'flush' });
+		else
 			push(off, name);
-			continue;
-		}
-		// an access point scans only when told to
-		let flags = dev == name ? 'ap-force flush' : 'flush';
-		let text = '';
-		for (let i = 0; i < 2 && !length(text); i++) {
-			// busy: the uplink or hostapd is at it
-			if (i)
-				sleep(2000);
-			text = output(`timeout 10 iw dev ${dev} scan ${flags} 2>/dev/null`);
-		}
-		if (!length(text))
-			push(off, name);
-		push(list, ...parse_scan(text));
 	}
+
+	// both radios at once, and again for one that was busy (the uplink or
+	// hostapd at it): the page does not wait for long
+	let dir = trim(output('mktemp -d /tmp/k3c-scan.XXXXXX'));
+	for (let i = 0; i < 2 && length(todo) && length(dir); i++) {
+		if (i)
+			sleep(2000);
+		let cmd = join(' ', map(todo, (d) =>
+			`(timeout 6 iw dev ${d.dev} scan ${d.flags} >${dir}/${d.name} 2>/dev/null && : >${dir}/${d.name}.ok) &`));
+		system([ 'sh', '-c', `${cmd} wait` ]);
+		// nothing found is an answer too: the exit status says if it scanned
+		todo = filter(todo, (d) => {
+			let file = `${dir}/${d.name}`;
+			let done = !!fs.access(`${file}.ok`);
+			if (done)
+				push(list, ...map(parse_scan(fs.readfile(file)), (b) => ({ ...b, device: radios[d.name] ?? null })));
+			fs.unlink(file);
+			fs.unlink(`${file}.ok`);
+			return !done;
+		});
+	}
+	if (length(dir))
+		fs.rmdir(dir);
+	push(off, ...map(todo, (d) => d.name));
 	printf('%J\n', { networks: page_list(list, own), off });
 }
 

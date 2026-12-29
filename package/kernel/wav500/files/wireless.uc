@@ -31,7 +31,7 @@ const UPLINK = getenv('WAV500_UPLINK') ?? '/usr/lib/k3c-wifi/uplink.uc';
 const UCODE = '/usr/bin/ucode';
 // ms to look for the main router before the access points start without it;
 // netifd gives the whole setup 30 s
-const FIND_MS = +(getenv('WAV500_FIND_MS') ?? 15000);
+const FIND_MS = +(getenv('WAV500_FIND_MS') ?? 12000);
 
 // the driver's interface combination: access points per radio
 const MAX_BSS = 4;
@@ -441,14 +441,16 @@ function capabilities(dev, mode, band, ifname) {
 	return { ht, vht };
 }
 
+function country_of(dev) {
+	let country = dev.country ?? '';
+	return match(country, /^[A-Z][A-Z]$/) ? country : 'KR';
+}
+
 // the lines of the radio; they start the file
 function radio_conf(dev, ifname, band) {
 	let channel = pick_channel(band, dev.channel);
 	let mode = pick_mode(band, channel, dev.htmode);
-	let country = dev.country ?? '';
-
-	if (!match(country, /^[A-Z][A-Z]$/))
-		country = 'KR';
+	let country = country_of(dev);
 
 	let lines = [
 		`interface=${ifname}`,
@@ -770,7 +772,7 @@ function start_supervisor(dev, ifname, band, uplink, entries, found) {
 	};
 
 	// hostapd has to be done: it sets the radio's channel
-	for (let i = 0; i < 50 && length(entries); i++) {
+	for (let i = 0; i < 30 && length(entries); i++) {
 		if (index(output(`iw dev ${ifname} info 2>/dev/null`), '\n\tssid ') >= 0)
 			break;
 		sleep(100);
@@ -872,6 +874,8 @@ function setup() {
 		let primary = mac_address(first?.config ?? {}, first?.bridge, band) ??
 			      read(`${SYS}/class/net/${ifname}/address`);
 		if (make_client(ifname, uplink.iface.config, primary)) {
+			// as launch() does, which may not run for this radio
+			sh([ 'iw', 'reg', 'set', country_of(dev) ]);
 			let own = own_addresses(uci);
 			found = find_main(uplink_name(ifname), uplink.want, own);
 			found.own = own;
