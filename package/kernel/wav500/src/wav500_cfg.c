@@ -2093,6 +2093,40 @@ static void wav500_csa_cancel_vif(struct wav500_vif *vif)
 		wav500_csa_cancel(priv);
 }
 
+/*
+ * The running radio to another channel: for the access points' announced switch
+ * and for a client that follows its own access point. Wiphy mutex held.
+ */
+int wav500_cfg_move_radio(struct wav500_priv *priv,
+			  struct ieee80211_channel *chan, u8 width, u32 cf1)
+{
+	u32 freq = chan->center_freq;
+	int ret;
+
+	wav500_umi_set_tpc_config(priv, wav500_txpower_limit(priv, chan));
+	wav500_umi_set_tpc_gen5(priv, (u8)ieee80211_frequency_to_channel(freq));
+
+	ret = wav500_umi_set_chan(priv, freq, width, cf1);
+	if (ret) {
+		dev_err(&priv->pdev->dev,
+			"csa: SET_CHAN(%uMHz w=%u cf1=%uMHz) failed: %d\n",
+			freq, width, cf1, ret);
+		return ret;
+	}
+
+	priv->op_freq = freq;
+	priv->op_width = width;
+	priv->op_cf1 = cf1;
+
+	if (chan->flags & IEEE80211_CHAN_RADAR) {
+		if (!priv->radar_enabled)
+			wav500_umi_enable_radar(priv, true);
+	} else if (priv->radar_enabled) {
+		wav500_umi_enable_radar(priv, false);
+	}
+	return 0;
+}
+
 static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct wiphy_delayed_work *dwork =
@@ -2101,7 +2135,7 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 		container_of(dwork, struct wav500_priv, csa_work);
 	struct cfg80211_chan_def chandef = priv->csa_chandef;
 	u32 freq, cf1;
-	u8 width, ch;
+	u8 width;
 	int pwr_dbm, ret, v;
 
 	if (!priv->csa_active || !priv->fw_ready || !priv->radio_on ||
@@ -2115,32 +2149,14 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	freq = chandef.chan->center_freq;
 	cf1 = chandef.center_freq1 ?: freq;
 	width = wav500_nl_width_to_umi(chandef.width);
-	ch = (u8)ieee80211_frequency_to_channel(freq);
 
 	pwr_dbm = wav500_txpower_limit(priv, chandef.chan);
-	wav500_umi_set_tpc_config(priv, pwr_dbm);
-	wav500_umi_set_tpc_gen5(priv, ch);
-
-	ret = wav500_umi_set_chan(priv, freq, width, cf1);
+	ret = wav500_cfg_move_radio(priv, chandef.chan, width, cf1);
 	if (ret) {
-		dev_err(&priv->pdev->dev,
-			"csa: SET_CHAN(%uMHz w=%u cf1=%uMHz) failed: %d\n",
-			freq, width, cf1, ret);
 		priv->csa_active = false;
 		priv->csa_ndev = NULL;
 		wav500_csa_free_beacon(priv);
 		return;
-	}
-
-	priv->op_freq = freq;
-	priv->op_width = width;
-	priv->op_cf1 = cf1;
-
-	if (chandef.chan->flags & IEEE80211_CHAN_RADAR) {
-		if (!priv->radar_enabled)
-			wav500_umi_enable_radar(priv, true);
-	} else if (priv->radar_enabled) {
-		wav500_umi_enable_radar(priv, false);
 	}
 
 	priv->csa_active = false;
@@ -2208,7 +2224,7 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 			wav500_scan_finish(priv, true);
 		}
 		wav500_cac_abort(priv, true);
-		/* a client cannot come along */
+		/* a client comes along only where its access point goes too */
 		wav500_sta_ap_starting(priv,
 				       params->chandef.chan->center_freq,
 				       wav500_nl_width_to_umi(params->chandef.width),

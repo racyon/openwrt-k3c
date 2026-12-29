@@ -568,6 +568,10 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		       struct sk_buff *skb, bool xmit_more);
 void wav500_dma_tx_flush_db(struct wav500_priv *priv);
 int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac, u16 *sid_out);
+int wav500_sta_last_rx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+		       unsigned long *last_rx);
+int wav500_cfg_move_radio(struct wav500_priv *priv,
+			  struct ieee80211_channel *chan, u8 width, u32 cf1);
 int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 		       u16 *sid_out, bool *auth_out);
 int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,

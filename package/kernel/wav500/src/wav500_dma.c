@@ -1123,6 +1123,26 @@ int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 	return -ENOENT;
 }
 
+/* when a station was heard last on the data path */
+int wav500_sta_last_rx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+		       unsigned long *last_rx)
+{
+	unsigned long flags;
+	int i, ret = -ENOENT;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
+			*last_rx = READ_ONCE(priv->stas[i].last_rx);
+			ret = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+	return ret;
+}
+
 int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 		       u16 *sid_out, bool *auth_out)
 {

@@ -16,12 +16,14 @@
 
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <net/cfg80211.h>
 
 #include "wav500.h"
 #include "wav500_sta_ie.h"
+#include "wav500_sta_watch.h"
 
 /* for the answer to a request, three times: what mac80211 waits */
 #define WAV500_STA_TRIES	3
@@ -34,6 +36,21 @@
 #define WAV500_STA_GOODBYE_LEN	26	/* deauthentication, disassociation */
 /* an association request without the elements of wpa_supplicant */
 #define WAV500_STA_ASSOC_ROOM	200
+/* a probe request: header, SSID, the two elements of rates */
+#define WAV500_STA_PROBE_MAX	(24 + 2 + IEEE80211_MAX_SSID_LEN + 2 * (2 + 8))
+/* for an announced switch that does not come about */
+#define WAV500_STA_CSA_LATE	(10 * HZ)
+
+/* For tests: the access point joined is not ours to switch off or to move. */
+static unsigned int sta_test_silence;
+module_param(sta_test_silence, uint, 0644);
+MODULE_PARM_DESC(sta_test_silence,
+		 "Test: do not take as a sign of life of the access point joined, 1: its beacons and data, 2: its answers to questions too (default 0)");
+
+static unsigned int sta_test_csa;
+module_param(sta_test_csa, uint, 0644);
+MODULE_PARM_DESC(sta_test_csa,
+		 "Test: act once as if the access point joined had announced a switch to this channel (default 0)");
 
 struct wav500_link {
 	struct wav500_vif *vif;
@@ -59,7 +76,21 @@ struct wav500_link {
 	struct wiphy_work rx_work, reset_work;
 	struct sk_buff_head rxq;
 	int tx_slot;		/* BSS TX slot waited for, or -1; dp_lock */
+	/* is the access point still there? looked at while LINK_UP */
+	struct wiphy_delayed_work watch;
+	unsigned long last_heard;	/* NAPI writes it */
+	u8 asked;
+	/* its announced switch to another channel */
+	struct wiphy_work csa_rx_work;
+	struct wiphy_delayed_work csa_due;
+	struct wav500_csa_info csa_rx;	/* the last one heard; dp_lock */
+	u16 csa_rx_bi;			/* its beacon interval */
+	bool csa_pending;
+	u8 csa_cf1;
+	u32 csa_freq;
+	unsigned long csa_at;
 	/* for the status file */
+	u32 asks, losses;
 	u32 beacons, rx_lost, rx_nosid;
 	u8 last_nosid;
 	unsigned long last_beacon;
@@ -315,6 +346,10 @@ static void wav500_sta_drop_peer(struct wav500_link *link)
 	wav500_sta_answered(link);
 	WRITE_ONCE(link->state, WAV500_LINK_IDLE);
 	netif_carrier_off(vif->ndev);
+	wiphy_delayed_work_cancel(priv->wiphy, &link->watch);
+	wiphy_delayed_work_cancel(priv->wiphy, &link->csa_due);
+	wiphy_work_cancel(priv->wiphy, &link->csa_rx_work);
+	link->csa_pending = false;
 	if (link->have_peer) {
 		if (link->added) {
 			WRITE_ONCE(link->added, false);
@@ -983,6 +1018,274 @@ static void wav500_sta_timeout(struct wiphy *wiphy, struct wiphy_work *work)
 	}
 }
 
+/* ---- is it still there, and on which channel? ---- */
+
+/* NAPI: a sign of life of the access point joined */
+static void wav500_sta_heard(struct wav500_link *link, bool answer)
+{
+	unsigned int deaf = READ_ONCE(sta_test_silence);
+
+	if (!deaf || (deaf == 1 && answer))
+		WRITE_ONCE(link->last_heard, jiffies);
+}
+
+/*
+ * Asks the access point whether it is still there: a probe request with the
+ * SSID and the rates of the association request, sent like every other
+ * management frame of the client. The answer is heard like a beacon.
+ * (POLL_CLIENT says whether the firmware has heard something since the question
+ * before, and is not known to work for the access point a client has joined.)
+ */
+static void wav500_sta_probe(struct wav500_link *link)
+{
+	u8 f[WAV500_STA_PROBE_MAX], *p = f + 24;
+	const u8 *ies, *d;
+	size_t pos = 0, len;
+	u8 id, n;
+
+	if (!link->frame)
+		return;
+	wav500_sta_hdr(f, IEEE80211_STYPE_PROBE_REQ, link->bssid,
+		       link->vif->ndev->dev_addr);
+	ies = link->frame + link->req_ies_off;
+	len = link->frame_len - link->req_ies_off;
+	while (wav500_ie_next(ies, len, &pos, &id, &n, &d) > 0) {
+		if ((id != WLAN_EID_SSID && id != WLAN_EID_SUPP_RATES &&
+		     id != WLAN_EID_EXT_SUPP_RATES) ||
+		    p + 2 + n > f + sizeof(f))
+			break;
+		p = wav500_sta_put_ie(p, id, d, n);
+	}
+	link->asks++;
+	wav500_sta_xmit(link, f, p - f);
+}
+
+/* the radio has left for the announced channel, or is about to */
+static bool wav500_sta_csa_moving(const struct wav500_link *link)
+{
+	return link->csa_pending &&
+	       (link->vif->priv->op_freq != link->freq ||
+		time_after(jiffies + HZ, link->csa_at));
+}
+
+/* every WAV500_WATCH_TICK_MS while connected */
+static void wav500_sta_watch(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wiphy_delayed_work *dwork =
+		container_of(work, struct wiphy_delayed_work, work);
+	struct wav500_link *link =
+		container_of(dwork, struct wav500_link, watch);
+	struct wav500_vif *vif = link->vif;
+	struct wav500_priv *priv = vif->priv;
+	unsigned long heard, data, now = jiffies;
+	u32 quiet = 0;
+
+	if (link->state != WAV500_LINK_UP)
+		return;
+	heard = READ_ONCE(link->last_heard);
+	/* what it sends to us counts as much as its beacons */
+	if (!READ_ONCE(sta_test_silence) &&
+	    !wav500_sta_last_rx(priv, vif->vap_id, link->bssid, &data) &&
+	    time_after(data, heard))
+		heard = data;
+	if (priv->scanning || priv->csa_active || priv->cac_active ||
+	    wav500_sta_csa_moving(link))
+		/* the radio is elsewhere: silence says nothing */
+		WRITE_ONCE(link->last_heard, now);
+	else if (time_after(now, heard))
+		quiet = jiffies_to_msecs(now - heard);
+
+	switch (wav500_watch_step(quiet, &link->asked)) {
+	case WAV500_WATCH_ASK:
+		wav500_sta_probe(link);
+		break;
+	case WAV500_WATCH_LOST:
+		netdev_info(vif->ndev, "%pM is gone: not heard for %u ms\n",
+			    link->bssid, quiet);
+		link->losses++;
+		wav500_sta_leave(link, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY);
+		return;
+	case WAV500_WATCH_WAIT:
+		break;
+	}
+	wiphy_delayed_work_queue(wiphy, &link->watch,
+				 msecs_to_jiffies(WAV500_WATCH_TICK_MS));
+}
+
+/*
+ * NAPI, dp_lock held: a beacon or probe answer of the access point. An
+ * announced switch is put aside for the wiphy work.
+ */
+static void wav500_sta_rx_csa(struct wav500_link *link, const u8 *f,
+			      size_t len)
+{
+	const size_t ies = offsetof(struct ieee80211_mgmt, u.beacon.variable);
+	struct wav500_csa_info info;
+	unsigned int test;
+
+	if (len < ies || READ_ONCE(link->state) != WAV500_LINK_UP)
+		return;
+	if (wav500_csa_parse(f + ies, len - ies, &info) != 1) {
+		test = READ_ONCE(sta_test_csa);
+		if (!test)
+			return;
+		WRITE_ONCE(sta_test_csa, 0);
+		memset(&info, 0, sizeof(info));
+		info.chan = test;
+		info.count = 10;
+		info.width = link->width;
+		info.cf1 = wav500_block_center(info.chan, info.width);
+	}
+	link->csa_rx = info;
+	link->csa_rx_bi = get_unaligned_le16(f + 32);
+	wiphy_work_queue(link->vif->priv->wiphy, &link->csa_rx_work);
+}
+
+/* what cfg80211 is told of the channel the client goes to */
+static void wav500_sta_chandef(struct cfg80211_chan_def *def,
+			       struct ieee80211_channel *ch,
+			       const struct wav500_link *link, u8 cf1)
+{
+	cfg80211_chandef_create(def, ch, link->ht || link->width ?
+				NL80211_CHAN_HT20 : NL80211_CHAN_NO_HT);
+	if (link->width) {
+		def->width = link->width == 2 ? NL80211_CHAN_WIDTH_80 :
+						NL80211_CHAN_WIDTH_40;
+		def->center_freq1 = ieee80211_channel_to_frequency(cf1,
+								   ch->band);
+	}
+}
+
+static void wav500_sta_csa_rx(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wav500_link *link =
+		container_of(work, struct wav500_link, csa_rx_work);
+	struct wav500_vif *vif = link->vif;
+	struct wav500_priv *priv = vif->priv;
+	struct cfg80211_chan_def def;
+	struct wav500_csa_info info;
+	struct ieee80211_channel *ch;
+	unsigned long delay;
+	u8 width, cf1, new_cf1;
+	u32 freq;
+	u16 bi;
+
+	spin_lock_bh(&priv->dp_lock);
+	info = link->csa_rx;
+	bi = link->csa_rx_bi;
+	spin_unlock_bh(&priv->dp_lock);
+	if (link->state != WAV500_LINK_UP || !vif->wdev.connected)
+		return;
+
+	freq = ieee80211_channel_to_frequency(info.chan, priv->is_5ghz ?
+					      NL80211_BAND_5GHZ :
+					      NL80211_BAND_2GHZ);
+	ch = ieee80211_get_channel(wiphy, freq);
+	/* 52-144 among them: no radar detection here */
+	if (!ch || !wav500_sta_channel_ok(ch)) {
+		netdev_info(vif->ndev,
+			    "%pM goes to channel %u, where we cannot follow\n",
+			    link->bssid, info.chan);
+		goto leave;
+	}
+	width = info.width;
+	cf1 = width ? info.cf1 : info.chan;
+	wav500_sta_check_width(priv, ch, info.chan, &width, &cf1);
+	if (!wav500_csa_follow(info.chan, link->width, link->vht, width, cf1,
+			       &new_cf1)) {
+		netdev_info(vif->ndev, "%pM changes its width: joining anew\n",
+			    link->bssid);
+		goto leave;
+	}
+	/* nothing changes for us */
+	if (freq == link->freq && new_cf1 == link->cf1)
+		return;
+
+	delay = msecs_to_jiffies(wav500_csa_delay_ms(info.count, bi));
+	link->csa_at = jiffies + delay;
+	if (!link->csa_pending || link->csa_freq != freq ||
+	    link->csa_cf1 != new_cf1) {
+		link->csa_pending = true;
+		link->csa_freq = freq;
+		link->csa_cf1 = new_cf1;
+		netdev_info(vif->ndev, "%pM goes to %u MHz in %u ms\n",
+			    link->bssid, freq, jiffies_to_msecs(delay));
+		/*
+		 * wpa_supplicant passes this on to hostapd, which takes our
+		 * own access points of the radio along.
+		 */
+		wav500_sta_chandef(&def, ch, link, new_cf1);
+		cfg80211_ch_switch_started_notify(vif->ndev, &def, 0,
+						  info.count, info.mode == 1);
+	}
+	wiphy_delayed_work_queue(wiphy, &link->csa_due, delay);
+	return;
+leave:
+	wav500_sta_leave(link, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY);
+}
+
+/* the announced time: move, or see that our access points have moved */
+static void wav500_sta_csa_due(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wiphy_delayed_work *dwork =
+		container_of(work, struct wiphy_delayed_work, work);
+	struct wav500_link *link =
+		container_of(dwork, struct wav500_link, csa_due);
+	struct wav500_vif *vif = link->vif;
+	struct wav500_priv *priv = vif->priv;
+	struct cfg80211_chan_def def;
+	struct ieee80211_channel *ch;
+	bool there;
+
+	if (!link->csa_pending || link->state != WAV500_LINK_UP)
+		return;
+	ch = ieee80211_get_channel(wiphy, link->csa_freq);
+	if (!ch)
+		goto leave;
+
+	there = priv->radio_on && !priv->csa_active &&
+		wav500_sta_fits(ieee80211_frequency_to_channel(link->csa_freq),
+				link->width, link->csa_cf1, link->vht,
+				ieee80211_frequency_to_channel(priv->op_freq),
+				priv->op_width,
+				ieee80211_frequency_to_channel(priv->op_cf1 ?:
+							       priv->op_freq));
+	/* no access point of ours on the radio: it is for us to move it */
+	if (!there && priv->radio_on && !wav500_any_ap_started(priv) &&
+	    !priv->scanning && !priv->csa_active && !priv->cac_active) {
+		u32 cf1 = ieee80211_channel_to_frequency(link->csa_cf1,
+							 ch->band);
+
+		if (wav500_cfg_move_radio(priv, ch, link->width, cf1))
+			goto leave;
+		there = true;
+	}
+	if (!there) {
+		if (time_after(jiffies, link->csa_at + WAV500_STA_CSA_LATE)) {
+			netdev_info(vif->ndev,
+				    "the radio did not follow %pM to %u MHz\n",
+				    link->bssid, link->csa_freq);
+			goto leave;
+		}
+		wiphy_delayed_work_queue(wiphy, &link->csa_due,
+					 msecs_to_jiffies(100));
+		return;
+	}
+
+	link->csa_pending = false;
+	WRITE_ONCE(link->freq, link->csa_freq);
+	link->cf1 = link->csa_cf1;
+	link->asked = 0;
+	WRITE_ONCE(link->last_heard, jiffies);
+	if (vif->wdev.connected) {
+		wav500_sta_chandef(&def, ch, link, link->cf1);
+		cfg80211_ch_switch_notify(vif->ndev, &def, 0);
+	}
+	return;
+leave:
+	wav500_sta_leave(link, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY);
+}
+
 /* ---- frames from the access point ---- */
 
 /*
@@ -1184,6 +1487,10 @@ static void wav500_sta_rx_assoc(struct wav500_link *link, const u8 *f,
 		WRITE_ONCE(link->state, WAV500_LINK_UP);
 		netif_carrier_on(vif->ndev);
 		netif_wake_queue(vif->ndev);
+		link->asked = 0;
+		WRITE_ONCE(link->last_heard, jiffies);
+		wiphy_delayed_work_queue(vif->priv->wiphy, &link->watch,
+					 msecs_to_jiffies(WAV500_WATCH_TICK_MS));
 	}
 	cfg80211_rx_assoc_resp(vif->ndev, &resp);
 	if (info.status)
@@ -1301,6 +1608,8 @@ bool wav500_sta_rx_mgmt(struct wav500_priv *priv, const u8 *f, size_t len,
 	/* pairs with wav500_sta_prepare() */
 	from_peer = smp_load_acquire(&link->have_peer) &&
 		    ether_addr_equal_unaligned(f + 10, link->bssid);
+	if (from_peer)
+		wav500_sta_heard(link, ieee80211_is_probe_resp(fc));
 
 	if (ieee80211_is_beacon(fc) || ieee80211_is_probe_resp(fc)) {
 		if (from_peer) {
@@ -1310,6 +1619,7 @@ bool wav500_sta_rx_mgmt(struct wav500_priv *priv, const u8 *f, size_t len,
 			}
 			if (!priv->scanning)
 				wav500_sta_inform(link, f, len, rssi_dbm);
+			wav500_sta_rx_csa(link, f, len);
 		}
 		return to_us && !priv->scanning;
 	}
@@ -1363,24 +1673,30 @@ void wav500_sta_fw_dead(struct wav500_priv *priv)
 /*
  * An access point is about to set the radio to this. The client stays if what
  * it agreed on with its own access point still fits: the same primary channel,
- * no narrower where it matters, and no wider with VHT. Otherwise it leaves: the
- * access points go first.
+ * no narrower where it matters, and no wider with VHT; or if that is where its
+ * access point has announced to go. Otherwise it leaves: the access points go
+ * first.
  */
 void wav500_sta_ap_starting(struct wav500_priv *priv, u32 freq, u8 width,
 			    u32 center_freq)
 {
 	struct wav500_vif *vif = wav500_sta_vif(priv);
 	struct wav500_link *link;
-	u8 primary, cf1;
+	u8 chan, cf1;
 
 	if (!vif || !vif->link->have_peer)
 		return;
 	link = vif->link;
-	primary = ieee80211_frequency_to_channel(freq);
+	chan = ieee80211_frequency_to_channel(freq);
 	cf1 = ieee80211_frequency_to_channel(center_freq);
-	if (freq == link->freq &&
-	    wav500_common_width(primary, link->width, link->cf1, width, cf1) ==
-	    link->width && !(link->vht && width > link->width))
+	if (wav500_sta_fits(ieee80211_frequency_to_channel(link->freq),
+			    link->width, link->cf1, link->vht,
+			    chan, width, cf1))
+		return;
+	if (link->csa_pending &&
+	    wav500_sta_fits(ieee80211_frequency_to_channel(link->csa_freq),
+			    link->width, link->csa_cf1, link->vht,
+			    chan, width, cf1))
 		return;
 	netdev_info(vif->ndev,
 		    "an access point goes to %u MHz, width %u: leaving %pM\n",
@@ -1411,6 +1727,9 @@ int wav500_sta_open(struct wav500_vif *vif)
 	wiphy_delayed_work_init(&link->timeout, wav500_sta_timeout);
 	wiphy_work_init(&link->rx_work, wav500_sta_rx_work);
 	wiphy_work_init(&link->reset_work, wav500_sta_reset_work);
+	wiphy_delayed_work_init(&link->watch, wav500_sta_watch);
+	wiphy_work_init(&link->csa_rx_work, wav500_sta_csa_rx);
+	wiphy_delayed_work_init(&link->csa_due, wav500_sta_csa_due);
 
 	/* not into a sweep or a channel change: then with the first request */
 	if (!priv->scanning && !priv->csa_active) {
@@ -1446,6 +1765,10 @@ void wav500_sta_stop(struct wav500_vif *vif)
 	wiphy_delayed_work_cancel(priv->wiphy, &link->timeout);
 	wiphy_work_cancel(priv->wiphy, &link->rx_work);
 	wiphy_work_cancel(priv->wiphy, &link->reset_work);
+	/* NAPI may have queued it again after the peer was gone */
+	wiphy_work_cancel(priv->wiphy, &link->csa_rx_work);
+	wiphy_delayed_work_cancel(priv->wiphy, &link->watch);
+	wiphy_delayed_work_cancel(priv->wiphy, &link->csa_due);
 	skb_queue_purge(&link->rxq);
 	kfree(link->frame);
 	kfree(link);
@@ -1486,6 +1809,12 @@ static ssize_t uplink_show(struct device *dev, struct device_attribute *attr,
 			   -1);
 	n += sysfs_emit_at(buf, n, "rx_unknown_sid=%u last_sid=%u rx_mgmt_lost=%u\n",
 			   link->rx_nosid, link->last_nosid, link->rx_lost);
+	n += sysfs_emit_at(buf, n, "heard_age_ms=%d asks=%u losses=%u csa_to=%u\n",
+			   link->state == WAV500_LINK_UP ?
+			   (int)jiffies_to_msecs(jiffies -
+						 READ_ONCE(link->last_heard)) :
+			   -1, link->asks, link->losses,
+			   link->csa_pending ? link->csa_freq : 0);
 out:
 	wiphy_unlock(priv->wiphy);
 	return n;
