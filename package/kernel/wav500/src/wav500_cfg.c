@@ -444,13 +444,20 @@ static int wav500_ndo_fill_forward_path(struct net_device_path_ctx *ctx,
 	bool authorized;
 	u16 sid;
 
-	if (!vif->ap_started)
+	if (wav500_vif_is_client(vif)) {
+		/*
+		 * Everything goes to the access point joined. Without
+		 * dc_uplink_hw the flow table does not take such flows at all.
+		 */
+		if (!wav500_dc_uplink_hw() || !wav500_sta_is_up(vif) ||
+		    wav500_sta_tx_sid(vif, &sid, &authorized) || !authorized)
+			return -ENOENT;
+	} else if (!vif->ap_started ||
+		   /* not before the handshake: xmit would drop the frames */
+		   wav500_sta_find_tx(vif->priv, vif->vap_id, ctx->daddr, &sid,
+				      &authorized) || !authorized) {
 		return -ENOENT;
-
-	/* not before the handshake is done: xmit would drop the flow's frames */
-	if (wav500_sta_find_tx(vif->priv, vif->vap_id, ctx->daddr, &sid,
-			       &authorized) || !authorized)
-		return -ENOENT;
+	}
 
 	path->type = DEV_PATH_IEEE80211;
 	path->dev = ctx->dev;
@@ -476,6 +483,12 @@ int wav500_netdev_vap(struct wav500_priv *priv, const struct net_device *dev)
 		return -ENODEV;
 	vif = netdev_priv(dev);
 	return vif->priv == priv ? vif->vap_id : -ENODEV;
+}
+
+/* the interface of either radio that @dev is, or NULL */
+struct wav500_vif *wav500_netdev_vif(const struct net_device *dev)
+{
+	return dev->netdev_ops == &wav500_netdev_ops ? netdev_priv(dev) : NULL;
 }
 #endif
 
@@ -1326,6 +1339,9 @@ void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 		synchronize_net();
 		wav500_dc_l2_sta_del(priv, mac);
 	}
+	/* sessions by way of the client interface name no station's address */
+	if (wav500_vap_is_client(priv, vap_id))
+		wav500_dc_flow_uplink_gone(priv, vap_id);
 	if (keep) {
 		/* not by a session either; what is queued goes out first */
 		wav500_dc_flow_sta_gone(priv, mac);

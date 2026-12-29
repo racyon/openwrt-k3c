@@ -674,6 +674,10 @@ void wav500_dc_flow_register_sysfs(struct wav500_priv *priv);
 void wav500_dc_flow_unregister_sysfs(struct wav500_priv *priv);
 void wav500_dc_flow_stop(struct wav500_priv *priv);
 void wav500_dc_flow_sta_gone(struct wav500_priv *priv, const u8 *mac);
+/* dc_uplink_hw: flows of the client interface go to the packet engine */
+bool wav500_dc_uplink_hw(void);
+void wav500_dc_flow_uplink_gone(struct wav500_priv *priv, u8 vap_id);
+struct wav500_vif *wav500_netdev_vif(const struct net_device *dev);
 int wav500_dc_flow_format(struct wav500_priv *priv, char *buf, size_t size);
 /* station departures since the radio started, with or without a flow */
 u32 wav500_dc_flow_sta_left(struct wav500_priv *priv);

@@ -79,6 +79,16 @@ static inline bool wav500_dc_tx_room(struct wav500_priv *priv)
 	return true;
 }
 
+static inline bool wav500_dc_uplink_hw(void)
+{
+	return false;
+}
+
+static inline void wav500_dc_flow_uplink_gone(struct wav500_priv *priv,
+					      u8 vap_id)
+{
+}
+
 static inline u32 wav500_dc_tx_done(struct wav500_priv *priv)
 {
 	return 0;
