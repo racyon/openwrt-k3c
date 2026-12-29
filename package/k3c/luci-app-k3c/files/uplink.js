@@ -27,6 +27,8 @@ var whyText = {
 	unsupported_enc: '지원하지 않는 암호 방식',
 	refused: '메인이 접속을 받지 않았습니다. 잠시 뒤 다시 시도합니다',
 	loop: '메인이 유선으로도 연결되어 있어 중계를 멈췄습니다',
+	overlap: '주소 대역이 겹쳐 메인에 접속하지 않고 있습니다',
+	crashed: '접속 관리 프로그램이 자꾸 멈춰서 무선 확장을 껐습니다. 저장하고 적용을 누르면 다시 시도합니다',
 	no_driver: '무선 확장 기능 없이 올라온 드라이버입니다 (/etc/config/k3c의 uplink_driver)',
 	bad_config: '저장된 설정이 올바르지 않습니다. 메인 Wi-Fi를 다시 고르세요'
 };
@@ -75,6 +77,8 @@ function statusLine(st) {
 		return '연결하는 중: ' + ssid;
 	case 'searching':
 		return whyText[st.why] || '메인을 찾는 중';
+	case 'held':
+		return whyText[st.why] || '접속을 멈춤';
 	}
 	if (!st.enabled)
 		return '사용 안 함';
@@ -87,7 +91,7 @@ function renderStatus(st) {
 		out.push(E('div', { 'class': 'alert-message warning' }, [ whyText.loop ]));
 	if (st && st.overlap)
 		out.push(E('div', { 'class': 'alert-message warning' },
-			[ '메인과 K3C의 주소 대역이 같습니다(' + lanNet(st) + '). K3C의 LAN 주소를 바꿔 주세요' ]));
+			[ '메인과 K3C의 주소 대역이 같습니다(' + lanNet(st) + '). K3C의 LAN 주소를 바꿔 주세요. 바꾸면 다시 접속합니다' ]));
 	return out;
 }
 
@@ -134,7 +138,8 @@ return view.extend({
 				[ saved.ssid + '   (저장됨' + (networks ? ', 지금 안 보임' : '') + ')' ]));
 			entries.push({ ssid: saved.ssid, device: saved.device, encryption: saved.encryption });
 		}
-		options.unshift(E('option', { 'value': '' }, [ networks && !networks.length ? '(보이는 네트워크 없음)' : '(고르세요)' ]));
+		options.unshift(E('option', { 'value': '' }, [ !networks ? '(검색을 누르면 목록이 나옵니다)' :
+			!networks.length ? '(보이는 네트워크 없음)' : '(고르세요)' ]));
 		this.entries = entries;
 		dom.content(this.list, options);
 		this.list.value = selected == null ? '' : String(selected);
@@ -194,6 +199,8 @@ return view.extend({
 			return Promise.resolve();
 		}
 		var style = this.checkedStyle(), keep = this.keepAp.checked;
+		/* other addresses for what is connected to K3C from now on */
+		var same = enabled && style == 'same', moved = same != this.same;
 
 		/* apply changes the file behind the page: read it anew */
 		uci.unload('k3c');
@@ -230,7 +237,12 @@ return view.extend({
 				view.saved = { ssid: pick.ssid, device: pick.device, encryption: pick.encryption,
 					has_key: !!key || (view.saved.has_key && view.saved.ssid === pick.ssid) };
 			view.choiceChanged();
+			view.same = same;
 			ui.addNotification(null, E('p', {}, [ '적용합니다. 상태가 바뀌기까지 30초쯤 걸릴 수 있습니다.' ]));
+			if (moved)
+				ui.addNotification(null, E('p', {}, [ '기기가 받는 주소가 바뀝니다. K3C에 유선으로 연결한 기기는 ' +
+					'랜선을 뽑았다 다시 꽂고, Wi-Fi 기기는 Wi-Fi를 껐다 켜 주세요. 그대로 두면 새 주소를 받기까지 ' +
+					'한참 걸릴 수 있습니다.' ]), 'warning');
 		}).catch(function(e) {
 			ui.addNotification(null, E('p', {}, [ '적용하지 못했습니다: ' + e.message ]), 'danger');
 		});
@@ -248,6 +260,7 @@ return view.extend({
 
 		this.saved = (st && st.set) || {};
 		var same = st && st.style == 'same';
+		this.same = !!(same && st.enabled);
 
 		this.enable = E('input', { 'type': 'checkbox', 'checked': st && st.enabled ? '' : null });
 		this.list = E('select', { 'class': 'cbi-input-select', 'change': function() { view.choiceChanged(); } });
@@ -263,10 +276,8 @@ return view.extend({
 			'를 직접 넣으면 이 화면에 들어올 수 있습니다.' ]);
 		this.styleChanged();
 
+		/* no scan by itself: it stops that band's devices for a moment */
 		this.fillList(null);
-		/* nothing chosen yet: look at once */
-		if (!this.saved.ssid)
-			this.handleScan();
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, '무선 확장'),
@@ -278,7 +289,7 @@ return view.extend({
 				field('사용', [ this.enable ]),
 				field('메인 Wi-Fi', [ this.list, ' ',
 					E('button', { 'class': 'btn cbi-button cbi-button-neutral',
-						'click': ui.createHandlerFn(this, 'handleScan') }, [ '다시 검색' ]),
+						'click': ui.createHandlerFn(this, 'handleScan') }, [ '검색' ]),
 					this.scanNote ], '검색하는 동안 K3C Wi-Fi가 2~3초 멈출 수 있습니다.'),
 				field('비밀번호', [ this.password ]),
 				field('K3C 아래 기기', [

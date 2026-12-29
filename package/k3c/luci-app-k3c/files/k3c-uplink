@@ -13,7 +13,8 @@
 # no command line and in no status of netifd.
 #
 # What apply changes in network, firewall and dhcp it notes in "list undo":
-# turning it off puts a value back only if it is still the one put there.
+# turning it off puts a value back only if it is still the one put there. The
+# notes are on the flash before the files they speak of are written.
 #
 # uci is only ever used on copies under other names: every uci command sees the
 # changes others have pending in /tmp/.uci, and a commit would write them.
@@ -135,9 +136,10 @@ zone_del() {
 	note "zdel|$1|$2"
 }
 
-# take back what the notes say, the newest first
+# take back what the notes say, the newest first; one that does not fit what
+# is there is passed over
 undo() {
-	local rec all= kind a b c had old was z cur
+	local rec all= kind a b c had old was z cur secs=
 
 	for rec in $(get k3c.uplink.undo); do
 		all="$rec $all"
@@ -156,8 +158,7 @@ undo() {
 				u delete "k3cup_$a.$b.$c"
 			fi ;;
 		sec)
-			# ours, unless somebody added to it
-			[ -n "$(u show "k3cup_$a.$b" | sed 1d)" ] || u delete "k3cup_$a.$b" ;;
+			secs="$secs $a.$b" ;;
 		zadd)
 			z=$(zone "$a") || continue
 			! in_zone "$b" "$z" || net_del "$z" "$b" ;;
@@ -166,6 +167,11 @@ undo() {
 			z=$(zone "$a") || continue
 			[ -n "$(zones_of "$b")" ] || net_add "$z" "$b" ;;
 		esac
+	done
+	# sections made for the uplink go last, when what was put into them is
+	# gone; ours, unless somebody added to them
+	for rec in $secs; do
+		[ -n "$(u show "k3cup_$rec" | sed 1d)" ] || u delete "k3cup_$rec"
 	done
 	u delete k3cup_k3c.uplink.undo
 }
@@ -260,23 +266,22 @@ take_over() {
 	drop_choice
 }
 
-# what netifd and the daemons have to read again; <changed configs> <radios>
+# what netifd and the daemons have to read again;
+# <changed configs> <radios> <set the radios up from here: 1>
 reload() {
 	local changed=" $1 " r
 
+	# netifd sets up a radio whose settings it sees changed
 	case $changed in
 	*" network "*|*" wireless "*)
 		$UBUS call network reload ;;
 	esac
-	# again also when only the password changed, which netifd does not see,
-	# and for the supervisor to take up its network
-	case $changed in
-	*" wireless "*|*" network "*)
+	if [ "$3" = 1 ]; then
 		for r in $2; do
 			$UBUS call network.wireless down "{\"device\":\"$r\"}"
 			$UBUS call network.wireless up "{\"device\":\"$r\"}"
-		done ;;
-	esac
+		done
+	fi
 	case $changed in
 	*" network "*|*" firewall "*)
 		/etc/init.d/firewall reload ;;
@@ -291,8 +296,31 @@ reload() {
 # a sorted list of everything in a copy: order says nothing here
 contents() { u show "k3cup_$1" | sort; }
 
+# the same without the options netifd does not know (k3c_key, k3c_keep_ap)
+netifd_sees() { grep -v '^k3cup_wireless\.[^.=]*\.k3c_' "$1"; }
+
+# <config> <copy>: the copy takes the place of the file, whole or not at all
+install_conf() {
+	local new="$CONF/.$1.k3cup"
+
+	rm -f "$new"
+	# the mode it has
+	[ ! -f "$CONF/$1" ] || cp -p "$CONF/$1" "$new" || die "cannot write $CONF"
+	# the password is in the one, undo notes in the other: closed before
+	# anything goes in
+	case $1 in
+	wireless|k3c)
+		: >> "$new"
+		chmod 600 "$new" ;;
+	esac
+	sed '/^[[:space:]]*package[[:space:]]/d' "$W/c/k3cup_$2" > "$new" || die "cannot write $CONF"
+	# on the flash before it takes the place of the old one
+	sync
+	mv -f "$new" "$CONF/$1" || die "cannot write $CONF/$1"
+}
+
 apply() {	# [off]
-	local c enabled style changed= before radios old_radio
+	local c n enabled style changed= radios old_radio old_notes new_notes again= notes_first=
 
 	exec 9>"$LOCK" || die "cannot lock"
 	flock 9 || die "cannot lock"
@@ -301,6 +329,8 @@ apply() {	# [off]
 	trap 'rm -rf "$W"' EXIT
 	mkdir "$W/c" "$W/save" "$W/before"
 	for c in $CFGS; do
+		# from a run that did not get to the end
+		rm -f "$CONF/.$c.k3cup"
 		if [ -f "$CONF/$c" ]; then
 			sed '/^[[:space:]]*package[[:space:]]/d' "$CONF/$c" > "$W/c/k3cup_$c"
 		else
@@ -308,8 +338,11 @@ apply() {	# [off]
 		fi
 		contents $c > "$W/before/$c"
 	done
+	# k3c as it is now, for the notes that go first
+	cp "$W/c/k3cup_k3c" "$W/c/k3cup_mid"
 
 	old_radio=$(get wireless.k3c_uplink.device)
+	old_notes=$(get k3c.uplink.undo)
 	u get k3cup_k3c.uplink >/dev/null || u set k3cup_k3c.uplink=uplink
 	[ "$1" != off ] || u set k3cup_k3c.uplink.enabled=0
 	enabled=$(get k3c.uplink.enabled)
@@ -336,32 +369,65 @@ apply() {	# [off]
 
 	for c in $CFGS; do
 		u commit "k3cup_$c"
-		contents $c > "$W/after"
-		cmp -s "$W/before/$c" "$W/after" && continue
-		changed="$changed $c"
-		# whole or not at all, with the mode it had
-		[ ! -f "$CONF/$c" ] || cp -p "$CONF/$c" "$CONF/.$c.k3cup"
-		sed '/^[[:space:]]*package[[:space:]]/d' "$W/c/k3cup_$c" > "$CONF/.$c.k3cup" || die "cannot write $CONF"
-		# the password is in the one, undo notes in the other
-		case $c in
-		wireless|k3c) chmod 600 "$CONF/.$c.k3cup" ;;
-		esac
-		mv -f "$CONF/.$c.k3cup" "$CONF/$c" || die "cannot write $CONF/$c"
+		contents $c > "$W/after.$c"
+		cmp -s "$W/before/$c" "$W/after.$c" || changed="$changed $c"
 	done
+	new_notes=$(get k3c.uplink.undo)
+
+	# "off" goes by the notes. So before any file they speak of is written,
+	# k3c gets the old and the new ones together: whatever a power cut leaves,
+	# the notes for it are there, and those that do not fit are passed over.
+	case " $changed " in
+	*" network "*|*" firewall "*|*" dhcp "*)
+		notes_first=1
+		u get k3cup_mid.uplink >/dev/null || u set k3cup_mid.uplink=uplink
+		u delete k3cup_mid.uplink.undo
+		for n in $old_notes $new_notes; do
+			u add_list "k3cup_mid.uplink.undo=$n"
+		done
+		u commit k3cup_mid
+		install_conf k3c mid ;;
+	esac
+	for c in network firewall dhcp wireless; do
+		case " $changed " in
+		*" $c "*) install_conf $c $c ;;
+		esac
+	done
+	# k3c again at the end, with the notes as they are now
+	case "$notes_first $changed " in
+	1*|*" k3c "*) install_conf k3c k3c ;;
+	esac
 	sync
+
+	if [ "$enabled" = 1 ]; then
+		# another try was asked for: after an overlap of the addresses, or
+		# when the supervisor had ended too often
+		! grep -Eq '"state": *"held"|"why": *"crashed"' "$RUN/uplink.json" 2>/dev/null || again=1
+		# netifd does not see a change of the password or of keep_ap
+		case " $changed " in
+		*" wireless "*)
+			netifd_sees "$W/before/wireless" > "$W/old"
+			netifd_sees "$W/after.wireless" > "$W/new"
+			! cmp -s "$W/old" "$W/new" || again=1 ;;
+		esac
+	fi
+	# a new apply: the count of supervisors that ended starts again
+	set +f
+	rm -f "$RUN"/*.uplink.deaths
+	set -f
 
 	# the radios of the uplink, the one before and the one now
 	radios=$(get wireless.k3c_uplink.device)
 	[ -z "$old_radio" ] || [ "$old_radio" = "$radios" ] || radios="$radios $old_radio"
 	case " $changed " in
 	*" network "*|*" firewall "*|*" dhcp "*|*" wireless "*) ;;
-	*) return 0 ;;
+	*) [ -n "$again" ] || return 0 ;;
 	esac
 	if [ -n "$K3C_RELOAD" ]; then
-		$K3C_RELOAD "$changed" "$radios"
+		$K3C_RELOAD "$changed" "$radios" "$again"
 	else
 		# after the answer to the page: it may come over one of these
-		( sleep 1; reload "$changed" "$radios" ) </dev/null >/dev/null 2>&1 9>&- &
+		( sleep 1; reload "$changed" "$radios" "$again" ) </dev/null >/dev/null 2>&1 9>&- &
 	fi
 }
 
