@@ -214,6 +214,30 @@ static void wav500_ipc_ring_push(struct wav500_priv *priv, u32 entry)
 	spin_unlock_irqrestore(&priv->ring_lock, flags);
 }
 
+/*
+ * 31/4/166 says only that the transmit sequencer has stopped itself. Where and
+ * why it left in its own memory: state, file, line, reserved, r0 to r15; the
+ * line is one of its microcode's. The last registers have not been read before.
+ */
+static void wav500_sender_dump(struct wav500_priv *priv)
+{
+	struct device *dev = &priv->pdev->dev;
+	u32 v[20];
+	int i;
+
+	if (priv->bar0_len < 0x2e4050)
+		return;
+	for (i = 0; i < ARRAY_SIZE(v); i++)
+		v[i] = wav500_r32(priv, 0x2e4000 + i * 4);
+	dev_err(dev, "sender: state=%u file=%u line=%u\n", v[0], v[1], v[2]);
+	dev_err(dev, "sender: r0-r7 %*ph\n", 32, &v[4]);
+	dev_err(dev, "sender: r8-r15 %*ph\n", 32, &v[12]);
+	dev_err(dev, "sender: 2e0160=%08x\n", wav500_r32(priv, 0x2e0160));
+	for (i = 0; i < 4; i++)
+		dev_err(dev, "sender: cipher %d: %08x\n", i,
+			wav500_r32(priv, 0x2100f8 + i * 0x200));
+}
+
 void wav500_ipc_poll_rx(struct wav500_priv *priv)
 {
 	struct wav500_chi *chi = &priv->chi;
@@ -303,6 +327,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					"MAC_FATAL (%s): GroupID=%u FileID=%u Line=%u TS=0x%08x (p0=0x%08x p1=0x%08x) - marking radio offline\n",
 					origin ? "upper" : "lower",
 					gid, fid, line, ts, p0, p1);
+				if (gid == 31 && fid == 4)
+					wav500_sender_dump(priv);
 				priv->fw_ready = false;
 				priv->radio_on = false;
 				WRITE_ONCE(priv->test_ap_active, false);
@@ -2525,6 +2551,36 @@ u8 wav500_sta_rates(struct wav500_priv *priv, u8 vap_id,
 	return k;
 }
 
+/*
+ * For a station added without "authorized"; nothing for the others, and nothing
+ * for what is set already, as the vendor (_mtlk_core_ap_authorizing_sta()).
+ */
+int wav500_umi_8021x_filter(struct wav500_priv *priv, u8 vap_id, u16 sid,
+			    bool open)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[5] = { };
+	u8 rsp[5] = { };
+	int ret;
+
+	if (sid >= WAV500_MAX_SID || !test_bit(sid, priv->fw_filter) ||
+	    test_bit(sid, priv->fw_open) == open)
+		return 0;
+	/* le16 status, le16 sid, u8 open */
+	put_unaligned_le16(sid, &req[2]);
+	req[4] = open;
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_8021X_FILTER_REQ,
+				      vap_id, req, sizeof(req), rsp,
+				      sizeof(rsp), 5000);
+	dev_info(dev, "UMI 8021X_FILTER(vap=%u sid=%u open=%u): %d, st=%u\n",
+		 vap_id, sid, open, ret, get_unaligned_le16(&rsp[0]));
+	if (!ret && get_unaligned_le16(&rsp[0]))
+		ret = -EIO;
+	if (!ret)
+		__assign_bit(sid, priv->fw_open, open);
+	return ret;
+}
+
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params)
 {
@@ -2532,10 +2588,13 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	u8 req[0x54] = { };
 	u8 rsp[0x54] = { };
 	/* bit 1 = WME, bit 2 = Authorized (bit 0 is WDS, must be 0!).
-	 * Vendor mtlk.ko only sends UMI_STA_ADD once on add_station (WAV500 FW
-	 * has no UMI_STA_CHANGE command); pre-auth TX/RX port control is
-	 * strictly enforced fail-closed in host wav500_dma.c via hardware
-	 * (hw_vap_id, hw_sid) lookup and sta->authorized.
+	 * With Authorized and HT the firmware asks for block ack on all TIDs at
+	 * once, and 0.5 to 0.8 s later, unanswered, it sends a DELBA. To a peer
+	 * with MFP that is to be encrypted, and without a key yet the card stops
+	 * for good (MAC_FATAL 31/4/166). The vendor leaves the bit out on every
+	 * network with a cipher and sends 0x0446 later. Here that is done for the
+	 * access point a client joins and for stations with MFP; for the others
+	 * port control is in the host alone (wav500_dma.c: sta->authorized).
 	 */
 	u8 flags = 0x06;
 	int ret, rssi;
@@ -2545,6 +2604,14 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	if (wav500_vap_is_client(priv, vap_id) &&
 	    !(params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_WME))))
 		flags &= ~0x02;
+	if (wav500_vap_is_client(priv, vap_id) ||
+	    ((flags & 0x08) &&
+	     !(params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED))))
+		flags &= ~0x04;
+	if (sid < WAV500_MAX_SID) {
+		__assign_bit(sid, priv->fw_filter, !(flags & 0x04));
+		__clear_bit(sid, priv->fw_open);
+	}
 
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
 		flags |= 0x08; /* bit 3 = MFP */
