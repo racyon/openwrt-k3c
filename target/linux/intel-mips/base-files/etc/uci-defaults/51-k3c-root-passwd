@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Phicomm K3C: the root password of a first start or after a reset is "root".
+# Not ucidef_set_root_password_plain: that one sets it again after every
+# upgrade, over the password the owner has chosen. Here only an empty one is
+# filled in. K3C_ROOT is for the test with a fake root.
+
+. /lib/functions.sh
+
+case "$(board_name)" in phicomm,k3c-*) ;; *) exit 0 ;; esac
+
+grep -q '^root::' "${K3C_ROOT:-}/etc/shadow" || exit 0
+(echo root; sleep 1; echo root) | passwd root >/dev/null 2>&1
+exit 0

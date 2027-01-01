@@ -28,7 +28,7 @@ on any OpenWrt device; netifd runs /usr/share/wav500/wireless.uc, which starts
 hostapd. Up to four access points per radio (the first on wlan0/wlan1, the
 others on wlan0-1 and so on). Settings of an older install in /etc/config/wav500
 are taken over at the first boot; without any, both radios come up as k3c-2.4g
-and k3c-5g with no key (board.d/02_network), country KR.
+and k3c-5g with the key 1234567890 (board.d/02_network), country KR.
 
 Encryption: none, psk2, sae, sae-mixed, and WPA-Enterprise with a RADIUS server
 (wpa2, wpa3, wpa3-mixed; auth_server, auth_secret). No client or mesh mode.

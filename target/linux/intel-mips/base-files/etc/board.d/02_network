@@ -205,10 +205,10 @@ phicomm,k3c-*)
 	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
 
 	# The Wi-Fi settings of a first boot or after a reset: both radios on,
-	# open (no key; set one after the first login). An existing
-	# /etc/config/wireless, or the old /etc/config/wav500, is kept.
-	ucidef_set_wireless 2g k3c-2.4g none
-	ucidef_set_wireless 5g k3c-5g none
+	# with a key that everybody knows (change it after the first login). An
+	# existing /etc/config/wireless, or the old /etc/config/wav500, is kept.
+	ucidef_set_wireless 2g k3c-2.4g psk2 1234567890
+	ucidef_set_wireless 5g k3c-5g psk2 1234567890
 	ucidef_set_country KR
 
 	# MAC addresses live in the U-Boot environment (ubootconfigA, ethaddr).
