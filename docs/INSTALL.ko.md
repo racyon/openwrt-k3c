@@ -56,6 +56,30 @@ bootm 0x84000000
 
 OpenWrt가 `192.168.1.1`에 뜹니다. PC 유선 포트를 DHCP(또는 `192.168.1.x`)로 바꾸고 `ssh root@192.168.1.1`(비밀번호 `root`). 접속이 안 되면 케이블을 다른 LAN 잭으로 옮깁니다(WAN 아님).
 
+## 3b. 먼저 순정 펌웨어 백업
+
+RAM 셸에서, 아무것도 쓰기 전에 합니다. 설치는 A 뱅크만 다시 쓰고 순정은 B 뱅크에 그대로 두지만, 뱅크가 손상됐을 때 돌아갈 길이 전체 백업이고, 이 기기의 Wi-Fi 보정값(calibration)은 여기에만 있습니다. RAM 셸이 순정 파티션을 읽는 것은 확인했지만, 이 경로로 전체 NAND를 끝까지 떠본 것은 아닙니다.
+
+> 백업에는 이 기기의 MAC 주소와 RF 보정값이 들어 있습니다. **비공개로 보관하고 공유하지 마세요.**
+
+PC에서 실행합니다(OpenWrt는 `192.168.1.1`):
+
+```
+# 파티션과 번호 확인
+ssh root@192.168.1.1 cat /proc/mtd
+
+# 각 파티션을 여분(OOB) 영역까지 PC로 스트리밍
+ssh root@192.168.1.1 nanddump -o /dev/mtd0 > mtd0.oob.bin   # 부트로더
+ssh root@192.168.1.1 nanddump -o /dev/mtd1 > mtd1.oob.bin   # ubootconfigA (환경변수)
+ssh root@192.168.1.1 nanddump -o /dev/mtd2 > mtd2.oob.bin   # ubootconfigB
+ssh root@192.168.1.1 nanddump -o /dev/mtd8 > mtd8.oob.bin   # system_sw: 두 뱅크 모두
+# .../proc/mtd 의 모든 줄에 대해 반복
+```
+
+- 위 파티션 번호는 예시입니다. `cat /proc/mtd`에 나온 번호를 쓰세요.
+- `nanddump -o`는 여분 영역까지 떠서 정확한 복원에 유리합니다. `ssh root@192.168.1.1 cat /dev/mtd8 > mtd8.bin`으로도 되지만 여분 영역은 빠집니다.
+- 나중에 복원할 때: `uboot` 파티션은 raw(`nandwrite`), 나머지는 UBI(`ubiformat`/`ubiupdatevol`)입니다. 뱅크가 손상됐을 때만 복원하세요.
+
 ## 4. 비활성 뱅크에 설치
 
 순정은 B 뱅크에 있습니다. OpenWrt는 비어 있는 A 뱅크에 넣고, B 뱅크는 되돌림용으로 남깁니다. RAM 셸에서 먼저 확인합니다:

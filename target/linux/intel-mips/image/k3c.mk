@@ -29,6 +29,7 @@ define Device/phicomm_k3c-a1
 	e2fsprogs dosfstools exfat-mkfs exfat-fsck ntfs-3g-utils fdisk lsblk \
 	hd-idle luci-app-hd-idle usb-tether \
 	block-mount iw pciutils usbutils uboot-envtools \
+	mtd-utils ubi-utils \
 	tcpdump igmpproxy miniupnpd-nftables luci-app-upnp \
 	sqm-scripts luci-app-sqm \
 	luci luci-app-k3c k3c-qos kmod-k3c-tsensor ds-lite \

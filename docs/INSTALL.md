@@ -65,6 +65,37 @@ bootm 0x84000000
 
 OpenWrt comes up on `192.168.1.1`. Set the PC's wired port to DHCP (or a `192.168.1.x` address) and `ssh root@192.168.1.1` (password `root`). If SSH does not answer, move the cable to another LAN jack (not WAN).
 
+## 3b. Back up the stock firmware first
+
+Do this from the RAM shell, before you write anything. The install only
+rewrites bank A and leaves the vendor firmware in bank B, but a full backup is
+your way back if a bank gets damaged, and it holds the only copy of this
+unit's Wi-Fi calibration. We verified that the RAM shell can read the stock
+partitions; dumping the whole NAND over this path was not walked end to end.
+
+> The backup contains this unit's MAC addresses and RF calibration. **Keep it
+> private, do not share it.**
+
+From the PC (OpenWrt is at `192.168.1.1`):
+
+```
+# list the partitions and their numbers
+ssh root@192.168.1.1 cat /proc/mtd
+
+# each partition, with its spare (OOB) area, streamed to the PC
+ssh root@192.168.1.1 nanddump -o /dev/mtd0 > mtd0.oob.bin   # the boot loader
+ssh root@192.168.1.1 nanddump -o /dev/mtd1 > mtd1.oob.bin   # ubootconfigA (environment)
+ssh root@192.168.1.1 nanddump -o /dev/mtd2 > mtd2.oob.bin   # ubootconfigB
+ssh root@192.168.1.1 nanddump -o /dev/mtd8 > mtd8.oob.bin   # system_sw: both banks
+# ...repeat for every line of /proc/mtd
+```
+
+- The partition numbers above are examples; use the numbers from `cat /proc/mtd`.
+- `nanddump -o` keeps the spare area, which matters for a faithful restore. A
+  plain `ssh root@192.168.1.1 cat /dev/mtd8 > mtd8.bin` works too but drops it.
+- To restore later: the `uboot` partition is raw (`nandwrite`), the others are
+  UBI (`ubiformat` / `ubiupdatevol`). Restore only if a bank is damaged.
+
 ## 4. Install into the inactive bank
 
 The vendor firmware lives in bank B; OpenWrt goes into the empty bank A, and bank B stays as the fallback. In the RAM shell, first look:
