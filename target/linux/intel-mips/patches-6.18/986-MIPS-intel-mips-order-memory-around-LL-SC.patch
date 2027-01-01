@@ -1,0 +1,21 @@
+From: racy <racyon@gmail.com>
+Subject: MIPS: intel-mips: order memory accesses around LL/SC
+
+Without WEAK_REORDERING_BEYOND_LLSC smp_llsc_mb(), smp_mb__before_llsc() and
+smp_mb__before/after_atomic() are empty, so cmpxchg(), xchg(), bit locks and
+taking a spin lock hold no sync instruction. The xRX500 has two interAptiv
+cores. Whether they really reorder across LL/SC is not proven, but it would
+explain rare corruption such as the broken slab freelist seen once here.
+
+Idea: Blue Cave OpenWrt, commit b972f871c8 (GPL-2.0).
+
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -506,6 +506,7 @@
+ 	select SYS_SUPPORTS_ZBOOT
+ 	select TIMER_OF
+ 	select USE_OF
++	select WEAK_REORDERING_BEYOND_LLSC
+ 
+ config MACH_LOONGSON32
+ 	bool "Loongson 32-bit family of machines"
