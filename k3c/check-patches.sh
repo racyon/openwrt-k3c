@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Do all kernel patches still apply? A merge without conflicts does not say so.
-# Unpacks the kernel, adds files and patches in the order of include/quilt.mk
-# and removes it all again. Needs about 2 GB in $TMPDIR (default /tmp), and a
-# few minutes instead of a whole build. It does not compile anything.
+# Unpacks the files of the kernel that the patches name, adds our files and the
+# patches in the order of include/quilt.mk and removes it all again. It does not
+# compile anything.
 #   k3c/check-patches.sh [linux-x.y.z.tar.xz]   without a file: dl/, or download
 set -e
 cd "$(dirname "$0")/.."
@@ -22,12 +22,21 @@ if [ ! -f "$tar" ]; then
 fi
 echo "$sum  $tar" | sha256sum -c - || exit 1
 mkdir "$work/linux"
-tar -xJf "$tar" -C "$work/linux" --strip-components=1
+dirs="$t/generic/backport-$ver $t/generic/pending-$ver $t/generic/hack-$ver $t/intel-mips/patches-$ver"
+# files that only a patch creates are not in the archive: tar complains, fine
+cat $(for d in $dirs; do echo "$d/*.patch"; done) |
+	sed -n 's/^\(---\|+++\) [^/ 	]*\/\([^ 	]*\).*/\2/p; s/^rename from //p; s/^copy from //p' |
+	sort -u | sed "s,^,linux-$ver$sub/," > "$work/list"
+xz -T0 -dc "$tar" > "$work/linux.tar"
+tar -xf "$work/linux.tar" -C "$work/linux" --strip-components=1 \
+	--no-wildcards -T "$work/list" 2>/dev/null || true
+rm "$work/linux.tar"
+[ -f "$work/linux/Makefile" ] || { echo "the kernel was not unpacked"; exit 1; }
 for d in $t/generic/files $t/generic/files-$ver $t/intel-mips/files $t/intel-mips/files-$ver; do
 	[ ! -d "$d" ] || cp -a "$d/." "$work/linux/"
 done
 n=0
-for d in $t/generic/backport-$ver $t/generic/pending-$ver $t/generic/hack-$ver $t/intel-mips/patches-$ver; do
+for d in $dirs; do
 	for p in "$d"/*.patch; do
 		[ -f "$p" ] || continue
 		if ! patch -f -p1 -d "$work/linux" < "$p" > "$work/log" 2>&1; then
