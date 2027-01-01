@@ -1,0 +1,123 @@
+From: racy <racyon@gmail.com>
+Subject: net: dsa: lantiq_gswip: no shared VLAN slot for port 15
+
+A single port uses slot port + 1, and the bridges began at slot max_ports. On
+the WAN switch of the xRX500 with its 16 ports both were slot 16: putting the WAN
+port into a bridge and taking it out again left its entry wrong.
+
+Idea: Blue Cave OpenWrt, commit a2dee86ee6 (GPL-2.0).
+
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -440,6 +440,15 @@
+ 	return err;
+ }
+ 
++/* The slots 1 to max_ports are those of the single ports, see
++ * gswip_add_single_port_br(). The bridges take what is above, or the last
++ * port (15, the WAN port of the xRX500) would share one with a bridge.
++ */
++static unsigned int gswip_first_bridge_slot(const struct gswip_priv *priv)
++{
++	return priv->hw_info->max_ports + 1;
++}
++
+ /* Add the LAN port into a bridge with the CPU port by
+  * default. This prevents automatic forwarding of
+  * packages between the LAN ports when no explicit
+@@ -674,7 +683,7 @@
+ 		 * VID-0 tagged ingress traffic.
+ 		 */
+ 		idx = 0;
+-		for (int i = priv->hw_info->max_ports;
++		for (int i = gswip_first_bridge_slot(priv);
+ 		     i < ARRAY_SIZE(priv->vlans); i++) {
+ 			if (priv->vlans[i].bridge == br &&
+ 			    priv->vlans[i].vid == pvid) {
+@@ -935,13 +944,13 @@
+ 				    int fid, u16 vid)
+ {
+ 	struct gswip_pce_table_entry vlan_active = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int first = gswip_first_bridge_slot(priv);
+ 	int idx = -1;
+ 	int err;
+ 	int i;
+ 
+ 	/* Look for a free slot */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (!priv->vlans[i].bridge) {
+ 			idx = i;
+ 			break;
+@@ -994,14 +1003,14 @@
+ 			  bool vlan_aware)
+ {
+ 	struct gswip_pce_table_entry vlan_mapping = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int first = gswip_first_bridge_slot(priv);
+ 	unsigned int cpu_ports = dsa_cpu_ports(priv->ds);
+ 	bool active_vlan_created = false;
+ 	int fid = -1, idx = -1;
+ 	int i, err;
+ 
+ 	/* Check if there is already a page for this bridge */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (priv->vlans[i].bridge == bridge) {
+ 			if (vlan_aware) {
+ 				if (fid != -1 && fid != priv->vlans[i].fid)
+@@ -1068,13 +1077,13 @@
+ 			     u16 vid)
+ {
+ 	struct gswip_pce_table_entry vlan_mapping = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int first = gswip_first_bridge_slot(priv);
+ 	int idx = -1;
+ 	int i;
+ 	int err;
+ 
+ 	/* Check if there is already a page for this bridge */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (priv->vlans[i].bridge == bridge &&
+ 		    priv->vlans[i].vid == vid) {
+ 			idx = i;
+@@ -1199,8 +1208,8 @@
+ {
+ 	struct net_device *bridge = dsa_port_bridge_dev_get(dsa_to_port(ds, port));
+ 	struct gswip_priv *priv = ds->priv;
+-	unsigned int max_ports = priv->hw_info->max_ports;
+-	int pos = max_ports;
++	unsigned int first = gswip_first_bridge_slot(priv);
++	int pos = first;
+ 	int i, idx = -1;
+ 
+ 	/* We only support VLAN filtering on bridges */
+@@ -1208,7 +1217,7 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	/* Check if there is already a page for this VLAN */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (priv->vlans[i].bridge == bridge &&
+ 		    priv->vlans[i].vid == vlan->vid) {
+ 			idx = i;
+@@ -1366,7 +1375,7 @@
+ {
+ 	struct gswip_priv *priv = ds->priv;
+ 	struct gswip_pce_table_entry mac_bridge = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int first = gswip_first_bridge_slot(priv);
+ 	int fid = -1;
+ 	int i;
+ 	int err;
+@@ -1380,7 +1389,7 @@
+ 	if (priv->hw_info->port_set_fid) {
+ 		fid = gswip_port_fid(priv, port);
+ 	} else {
+-		for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++		for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
+ 			if (priv->vlans[i].bridge == bridge) {
+ 				fid = priv->vlans[i].fid;
+ 				break;
