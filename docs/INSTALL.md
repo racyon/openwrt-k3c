@@ -46,13 +46,15 @@ screws are under them. Undo the screws, then slide the case apart from both
 sides. Work gently — how many screws there are and exactly where is not
 documented here.
 
-The serial header is **J3**, 4 pads, **3.3 V, 115200 8N1** (measured on our A1).
-Find GND with a meter; the 3.3 V pad stays open.
+The serial header is **J3**, 4 pads in a row. The board labels them in silk
+from one end: **TX, RX, GND, VCC**. **3.3 V, 115200 8N1** (measured on our A1;
+115200 8N1 also shown in Tenable's board photo, see References). Leave VCC open.
 
 1. With the router **unplugged**, wire it crossed: GND to GND, the adapter's
-   **TX to the board's RX**, and the adapter's **RX to the board's TX**. Leave
-   the 3.3 V pad open. If you are not sure which data pad is which, swapping TX
-   and RX does no harm — if nothing shows, connect them the other way.
+   **TX to the board's RX pad**, and the adapter's **RX to the board's TX pad**
+   (the silk labels are named from the board's side, so the data lines cross).
+   Leave VCC unconnected. If the silk is hard to read, swapping the two data
+   lines does no harm — try the other way if nothing shows.
 2. Connect the PC's Ethernet to a LAN jack of the K3C.
 3. Open the console, logging to a file:
    ```
@@ -163,3 +165,4 @@ If it does not come up, power-cycle: the router returns to the vendor firmware.
 
 - OpenWrt forum thread: <https://forum.openwrt.org/t/phicomm-k3c-router/9864>
 - Hardware data: <https://deviwiki.com/wiki/Phicomm_K3C>
+- UART header J3 (board photo, pad order and 115200 8N1): Tenable TRA-2022-01, <https://www.tenable.com/security/research/tra-2022-01>
