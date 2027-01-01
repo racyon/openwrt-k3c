@@ -141,9 +141,9 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "ci: bump the feeds to their latest (automated)
+          git commit -m "ci: bump the feeds to their latest (automated)
 
-          Automated weekly feed bump; the image built green. Core and kernel unchanged."
+          Automated weekly feed bump; the image built green. Core and kernel unchanged." k3c/feeds.conf
           auth="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
           git push "$auth" HEAD:main
           git tag "$tag"
