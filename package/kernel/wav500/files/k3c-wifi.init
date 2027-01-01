@@ -70,18 +70,41 @@ fw_from_stock() (
 	if ! mount -t squashfs -o ro "$dev" "$dir" 2>/dev/null; then
 		fw_no "bank B holds no vendor firmware that can be read"
 	else
+		# use=1 the version we tested (hashes match); use=2 another version the
+		# user chose to try anyway (touch /etc/wav500.fw_any): every named file
+		# is there but the hashes differ. A wrong version may not work with the
+		# driver, but the cards came with it, and the crash guard turns Wi-Fi
+		# off after two bad starts, so it cannot loop the boot.
+		use=0
 		if [ ! -d "$dir/$FWSTOCK" ]; then
 			fw_no "bank B holds no Wi-Fi firmware"
-		elif ! fw_good "$dir/$FWSTOCK" "$list"; then
-			fw_no "the vendor firmware in bank B is another version"
-		else
-			mkdir -p $FWDIR
+		elif fw_good "$dir/$FWSTOCK" "$list"; then
+			use=1
+		elif [ -e /etc/wav500.fw_any ]; then
+			miss=
 			while read -r sum name; do
-				cp "$dir/$FWSTOCK/$name" $FWDIR/ && chmod 644 "$FWDIR/$name" || break
+				[ -f "$dir/$FWSTOCK/$name" ] || miss="$miss $name"
+			done < "$list"
+			if [ -z "$miss" ]; then
+				use=2
+			else
+				fw_no "bank B is missing some Wi-Fi firmware files:$miss"
+			fi
+		else
+			fw_no "the vendor firmware in bank B is another version than 33.1.33.197. To try it anyway (same unit, at your own risk): touch /etc/wav500.fw_any, then /etc/init.d/k3c-wifi restart"
+		fi
+		if [ $use != 0 ]; then
+			mkdir -p $FWDIR
+			copied=1
+			while read -r sum name; do
+				cp "$dir/$FWSTOCK/$name" $FWDIR/ && chmod 644 "$FWDIR/$name" || copied=0
 			done < "$list"
 			sync
-			if fw_good $FWDIR "$list"; then
+			if [ $use = 1 ] && fw_good $FWDIR "$list"; then
 				rc=0
+			elif [ $use = 2 ] && [ $copied = 1 ]; then
+				rc=0
+				log "using an UNVERIFIED bank B firmware version (wav500.fw_any); if Wi-Fi misbehaves, this is why"
 			else
 				# half of it is of no use, give the room back
 				while read -r sum name; do

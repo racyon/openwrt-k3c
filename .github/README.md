@@ -56,7 +56,8 @@ Measured on the A1 in December 2026, in Mbit/s:
 The firmware of the Wi-Fi cards and of the wired ports may not be passed on, so **it is not in the images**. The router takes both from its own flash: the Wi-Fi files from the vendor firmware in bank B at the first start, the one for the wired ports from the `gphyfirmware` partition at every start.
 
 - **Keep the vendor firmware in bank B.** Without it there is no Wi-Fi (Status > K3C says why).
-- The files must be those of vendor firmware 33.1.33.197; others are refused, as nobody has tested them.
+- The files must match vendor firmware **33.1.33.197**, the version we tested; others are refused and Wi-Fi stays off (wired still works). There is no reliable public download for that exact version (Phicomm is defunct), so you usually cannot just "update to it" first.
+- **If your unit has a different stock version:** the files are still your own unit's, so they may well work. Run `touch /etc/wav500.fw_any` and `/etc/init.d/k3c-wifi restart` to use them anyway, at your own risk. A wrong version cannot loop the boot — the crash guard turns Wi-Fi off after two bad starts. Please also open an issue with your version so its checksums can be added to the tested list.
 
 ## First start
 
