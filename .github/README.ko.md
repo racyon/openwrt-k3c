@@ -45,6 +45,11 @@ Phicomm K3C(Intel/Lantiq GRX350, RAM 256 MiB, NAND 128 MiB, WAVE500B Wi-Fi)용 �
 | 유선, DS-Lite | 914 | 911 |
 | Wi-Fi 5 GHz, 80 MHz, 2x2 노트북 | 약 525 | 약 590 |
 
+### 기본으로 켜진 것
+
+- **하드웨어 NAT/플로우 오프로드**(방화벽 `flow_offloading`, `flow_offloading_hw`): 라우팅과 NAT를 스위치 하드웨어에서 처리합니다. 위 유선 속도를 CPU 몇 %로 유지하는 핵심입니다. 모든 패킷을 CPU가 봐야 하는 기능이 필요할 때만 네트워크 > 방화벽에서 끄세요.
+- **zram 스왑 64 MB**: RAM 안에 만드는 압축 스왑(LZO)입니다. 연결이 많거나 무거운 패키지를 써도 256 MB가 딱딱한 벽이 되지 않습니다. 크기는 `system.@system[0].zram_size_mb`로 바꿉니다(0이면 끔).
+
 ### 알려진 제한
 
 - 블루투스를 켠 아이폰의 2.4 GHz: 많이 나아졌지만 거리가 멀면 아직 약하고 "인터넷 연결 없음"이 뜨기도 합니다.

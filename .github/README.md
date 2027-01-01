@@ -45,6 +45,11 @@ Measured on the A1 in December 2026, in Mbit/s:
 | Cable, DS-Lite | 914 | 911 |
 | Wi-Fi 5 GHz, 80 MHz, 2x2 laptop | about 525 | about 590 |
 
+### Enabled by default
+
+- **Hardware NAT/flow offload** (firewall `flow_offloading` and `flow_offloading_hw`): routing and NAT run in the switch hardware, which is what holds the cable speeds above at a few percent of CPU. Turn it off in Network > Firewall only if a feature needs the CPU to see every packet.
+- **zram swap, 64 MB**: a compressed swap inside RAM (LZO), so the 256 MB do not become a hard wall under many connections or a heavy package. Change it with `system.@system[0].zram_size_mb` (0 turns it off).
+
 ### Known limits
 
 - 2.4 GHz with an iPhone that has Bluetooth on: much better than it was, but still weak at a distance, up to "no internet connection".
