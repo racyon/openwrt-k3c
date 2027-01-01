@@ -155,10 +155,17 @@ fw_setenv update_chk 0
 
 If it does not come up, power-cycle: the router returns to the vendor firmware.
 
+**Why this is safe.** This one-shot trial is how every install *and upgrade*
+works. Until you run `fw_setenv update_chk 0`, the new image is only on trial:
+a reboot, a power cut, or an image that never reaches the network each send the
+next boot back to the vendor firmware in bank B. Nothing sticks until you commit.
+
 ## Recovery
 
 - **Back to the vendor firmware:** at the U-Boot prompt `run switchbankB`, or from OpenWrt `fw_setenv update_chk 2; reboot`. Bank B is untouched.
 - **Nothing boots (e.g. the boot environment got reordered):** at the U-Boot prompt `run flash_flash` boots the vendor firmware once; then `saveenv` twice writes both environment copies back in order. This is why the serial adapter is the safety net.
+- **Settings lock you out (no LuCI or SSH):** boot OpenWrt **failsafe mode** and reset the config. Over the serial console, press `f` (or Enter) when preinit prints the failsafe prompt early in boot — this we tested. Entering failsafe by the reset button alone was not verified on the K3C, so keep the serial adapter for this.
+- **Start over (factory reset):** from a working OpenWrt, `firstboot && reboot` clears the overlay. Holding the reset button 5+ seconds is the standard OpenWrt way; the K3C button is wired correctly but this exact path was not separately tested.
 - **Both banks damaged:** restore the NAND backup. The `uboot` partition is never written, so U-Boot itself stays alive.
 
 ## References

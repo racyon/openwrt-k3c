@@ -85,7 +85,7 @@ Download the `sysupgrade.bin` from the [releases](../../../releases) and compare
 
 1. DirectConnect (the hardware path of the Wi-Fi) has to be off while the flash is written: `touch /etc/wav500.dcskip; reboot`
 2. `sysupgrade /tmp/<image>.bin`
-3. The new image starts **once on trial**. If it works, keep it: `fw_setenv update_chk 0`. Otherwise the next restart is the vendor firmware.
+3. The new image starts **once on trial** — the router does not keep it until you say so. If it works, commit it: `fw_setenv update_chk 0`. If it fails, or you simply do not commit, the next restart boots the vendor firmware in bank B, so a bad upgrade cannot brick the router. If settings later lock you out, OpenWrt **failsafe mode** and other recovery steps are in [docs/INSTALL.md](../docs/INSTALL.md#recovery).
 
 ## Packages
 
