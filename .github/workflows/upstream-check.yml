@@ -61,7 +61,7 @@ jobs:
             if [ "$ghead" = "$grische_base" ]; then
               echo "- current (base \`${grische_base:0:10}\`, $grische_base_date)"
             else
-              echo "- **moved** — our base \`${grische_base:0:10}\` ($grische_base_date) → head \`${ghead:0:10}\`. A rebase onto it is a manual step."
+              echo "- **moved** — our base \`${grische_base:0:10}\` ($grische_base_date) → head \`${ghead:0:10}\`. Taking it is a manual step: \`k3c/update-base.sh\`."
             fi
           } >> report.md
 

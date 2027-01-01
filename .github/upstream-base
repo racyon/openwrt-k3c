@@ -1,6 +1,6 @@
-# The grische/openwrt branch and commit our k3c tree is based on. The weekly
-# upstream check compares this against the branch's current head. Update both
-# lines after a real rebase onto a newer base.
+# The state of Grische's openwrt branch this tree is based on. The weekly upstream
+# check compares it with the head of the branch. k3c/update-base.sh writes these
+# lines when it merges a newer state.
 grische_branch=intel-mips-xrx500
 grische_base=a18ba63f9ad10a905cff348602426155e8609466
 grische_base_date=2026-12-21
