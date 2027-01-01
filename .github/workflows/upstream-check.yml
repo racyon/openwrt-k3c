@@ -1,0 +1,140 @@
+# Weekly check of how far the source has drifted from upstream, with no change
+# to the tree. It reports, into an issue, how far the pinned feeds and the
+# grische base have moved, and whether a build with the latest feeds still
+# succeeds. It never releases: taking an update is a manual, router-tested step.
+name: Upstream check
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'   # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-check
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune -af >/dev/null || true
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Compare feeds and base
+        run: |
+          {
+            echo "## Upstream check — $(date -u +%Y-%m-%d)"
+            echo
+            echo "### Feeds (feeds.conf pin vs upstream head)"
+            echo
+            echo "| feed | state |"
+            echo "|---|---|"
+          } > report.md
+          grep '^src-git' feeds.conf | while read -r _ name spec; do
+            url=${spec%%^*}; pin=${spec#*^}
+            head=$(git ls-remote "$url" HEAD | cut -f1)
+            if [ "$pin" = "$head" ]; then
+              echo "| $name | current |" >> report.md
+            else
+              echo "| \`$name\` | **stale** — pin \`${pin:0:10}\` → head \`${head:0:10}\` |" >> report.md
+            fi
+          done
+          . ./.github/upstream-base
+          ghead=$(git ls-remote https://github.com/grische/openwrt.git "$grische_branch" | cut -f1)
+          {
+            echo
+            echo "### Core (grische/openwrt \`$grische_branch\`)"
+            echo
+            if [ "$ghead" = "$grische_base" ]; then
+              echo "- current (base \`${grische_base:0:10}\`, $grische_base_date)"
+            else
+              echo "- **moved** — our base \`${grische_base:0:10}\` ($grische_base_date) → head \`${ghead:0:10}\`. A rebase onto it is a manual step."
+            fi
+          } >> report.md
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang \
+            flex bison g++ gawk gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget zstd
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            dl
+            .ccache
+            staging_dir
+            tmp
+            build_dir/toolchain-*
+            build_dir/host
+            build_dir/hostpkg
+          # never an exact hit, so it restores the newest k3c- cache and, being
+          # restore only, saves nothing: the release cache and quota are untouched
+          key: upstream-check-no-save
+          restore-keys: k3c-
+
+      - name: Bump the feeds to their latest
+        run: |
+          cp feeds.conf feeds.conf.orig
+          while read -r kw name spec; do
+            [ "$kw" = src-git ] || continue
+            url=${spec%%^*}
+            head=$(git ls-remote "$url" HEAD | cut -f1)
+            sed -i "s#^src-git $name .*#src-git $name $url^$head#" feeds.conf
+          done < feeds.conf.orig
+          echo "--- feeds.conf after the bump ---"
+          cat feeds.conf
+
+      - name: Test build with the latest feeds
+        id: build
+        continue-on-error: true
+        timeout-minutes: 320
+        env:
+          K3C_CI: 1
+          K3C_PACKAGES: 1
+          K3C_REPO: https://example.invalid/test
+        run: sh k3c/build.sh
+
+      - name: Record the build result
+        if: always()
+        run: |
+          {
+            echo
+            echo "### Test build with the latest feeds"
+            echo
+            if [ "${{ steps.build.outcome }}" = success ]; then
+              echo "- **OK** — the image built with every feed bumped to its latest commit."
+            else
+              echo "- **FAILED** — the latest feeds do not build as they are. See the run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            fi
+            echo
+            echo "_Reported by the weekly upstream check. Nothing in the repository was changed; updating is a manual, router-tested step._"
+          } >> report.md
+
+      - name: Post the report to the issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Weekly upstream & feeds check"
+          num=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --json number,title \
+                  --jq ".[] | select(.title==\"$title\") | .number" | head -n1)
+          if [ -n "$num" ]; then
+            gh issue comment "$num" -R "$GITHUB_REPOSITORY" --body-file report.md
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file report.md
+          fi
