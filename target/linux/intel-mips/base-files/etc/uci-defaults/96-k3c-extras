@@ -5,7 +5,7 @@
 
 . /lib/functions.sh
 
-[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+case "$(board_name)" in phicomm,k3c-*) ;; *) exit 0 ;; esac
 
 [ -n "$(uci -q get system.@system[0].zram_size_mb)" ] || {
 	uci -q set system.@system[0].zram_size_mb=64

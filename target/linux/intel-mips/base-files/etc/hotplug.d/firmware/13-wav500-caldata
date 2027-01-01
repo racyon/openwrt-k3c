@@ -21,7 +21,7 @@
 # hotplug hook is never triggered and the extraction must move to a boot
 # script that runs before the driver loads. See ISSUES W1.
 
-[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+case "$(board_name)" in phicomm,k3c-*) ;; *) exit 0 ;; esac
 
 case "$FIRMWARE" in
 cal_wlan0.bin|cal_wlan1.bin|cal_wlan2.bin) ;;

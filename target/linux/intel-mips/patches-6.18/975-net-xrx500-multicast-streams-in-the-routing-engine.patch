@@ -841,7 +841,7 @@ Signed-off-by: racy <racyon@gmail.com>
 +	int err;
 +
 +	if (!of_machine_is_compatible("intel,xrx500") &&
-+	    !of_machine_is_compatible("phicomm,k3c-a1"))
++	    !of_machine_is_compatible("phicomm,k3c"))
 +		return 0;
 +
 +	err = register_fib_notifier(&init_net, &mc_fib_nb, NULL, NULL);

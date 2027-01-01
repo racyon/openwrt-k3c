@@ -10,7 +10,7 @@
 . /lib/functions.sh
 . /lib/functions/system.sh
 
-[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+case "$(board_name)" in phicomm,k3c-*) ;; *) exit 0 ;; esac
 
 R=${K3C_ROOT:-}
 PCI=${K3C_PCI:-/sys/bus/pci/devices}

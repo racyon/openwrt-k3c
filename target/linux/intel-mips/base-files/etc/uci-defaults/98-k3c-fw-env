@@ -16,7 +16,7 @@
 # warning. Only then is `fw_setenv` safe. A wrong geometry corrupts the env.
 
 . /lib/functions.sh
-[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+case "$(board_name)" in phicomm,k3c-*) ;; *) exit 0 ;; esac
 
 cat > /etc/fw_env.config <<'CFG'
 # device        offset  env_size  flash_sector_size

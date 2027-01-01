@@ -7,7 +7,7 @@
 . /lib/functions.sh
 . /lib/functions/system.sh
 
-[ "$(board_name)" = "phicomm,k3c-a1" ] || exit 0
+case "$(board_name)" in phicomm,k3c-*) ;; *) exit 0 ;; esac
 
 # The RADIUS server that comes with the full wpad is off, but its sample clients
 # file lets any address in with the secret "radius": empty exactly that file.

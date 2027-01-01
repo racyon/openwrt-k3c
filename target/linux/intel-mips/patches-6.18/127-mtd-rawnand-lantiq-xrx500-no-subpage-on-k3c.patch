@@ -12,7 +12,7 @@ Subject: mtd: rawnand: lantiq-xrx500: disable sub-pages on the Phicomm K3C
 +	 * move the expected VID header to 512 and make the stock UBI (and
 +	 * the stock fallback bank in it) unattachable.
 +	 */
-+	if (of_machine_is_compatible("phicomm,k3c-a1"))
++	if (of_machine_is_compatible("phicomm,k3c"))
 +		chip->options |= NAND_NO_SUBPAGE_WRITE;
 +
  	return 0;

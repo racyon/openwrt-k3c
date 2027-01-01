@@ -44,7 +44,7 @@ to be verified on hardware.
 +
 +/ {
 +	model = "Phicomm K3C A1";
-+	compatible = "phicomm,k3c-a1", "intel,xrx500";
++	compatible = "phicomm,k3c-a1", "phicomm,k3c", "intel,xrx500";
 +
 +	aliases {
 +		serial0 = &asc0;

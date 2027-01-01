@@ -36,7 +36,7 @@ boot() {
 	local why
 
 	. /lib/functions/system.sh
-	[ "$(board_name)" = "phicomm,k3c-a1" ] || return 0
+	case "$(board_name)" in phicomm,k3c-*) ;; *) return 0 ;; esac
 	# not on a system running from RAM
 	grep -q ' /rom squashfs ' $PROC/mounts || return 0
 	[ -e $PREV ] || mount -t pstore pstore $SYS/fs/pstore 2>/dev/null

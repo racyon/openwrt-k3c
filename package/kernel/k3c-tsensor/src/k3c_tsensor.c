@@ -193,7 +193,7 @@ static int __init k3c_ts_init(void)
 	int ret;
 
 	/* the address and the sequence are known for this board only */
-	if (!of_machine_is_compatible("phicomm,k3c-a1"))
+	if (!of_machine_is_compatible("phicomm,k3c"))
 		return -ENODEV;
 
 	ret = platform_driver_register(&k3c_ts_driver);

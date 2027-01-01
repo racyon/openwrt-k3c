@@ -106,7 +106,8 @@ platform_k3c_dc_active() {
 }
 
 platform_check_image() {
-	if [ "$(board_name)" = "phicomm,k3c-a1" ]; then
+	case "$(board_name)" in
+	phicomm,k3c-*)
 		if platform_k3c_dc_active; then
 			echo "K3C: DirectConnect (the Wi-Fi hardware path) is running: no"
 			echo "     firmware is written now. Restart once without it and"
@@ -119,7 +120,8 @@ platform_check_image() {
 		echo "K3C: the new image boots once. If it works, keep it with"
 		echo "     fw_setenv update_chk 0"
 		echo "     otherwise the next boot is the vendor firmware in bank B."
-	fi
+		;;
+	esac
 	nand_do_platform_check "$(board_name)" "$1"
 }
 
@@ -245,7 +247,7 @@ platform_do_upgrade() {
 
 		nand_do_upgrade_success
 		;;
-	phicomm,k3c-a1)
+	phicomm,k3c-*)
 		# Bank A has no automatic fallback once committed. Arm a one-shot
 		# trial before the first write: the boot loader then records bank B
 		# for the following boot before it tries the new image, which also
