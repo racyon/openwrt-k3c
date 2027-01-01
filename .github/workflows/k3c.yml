@@ -44,7 +44,7 @@ jobs:
             flex bison g++ gawk gettext git libncurses-dev libssl-dev \
             python3-setuptools rsync swig unzip zlib1g-dev file wget zstd
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         with:
           path: |
             dl
@@ -106,7 +106,7 @@ jobs:
           cp .config out/build.config
           (cd out && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: k3c
           path: out
@@ -118,7 +118,7 @@ jobs:
 
       # Only the caches of main are seen by other branches and tags. One of a tag
       # serves nothing but a second run of it, so it is saved only after a failure.
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         if: always() && (github.ref_type == 'branch' || failure())
         with:
           path: |
@@ -138,7 +138,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: k3c
           path: out
@@ -203,8 +203,8 @@ jobs:
             echo '</ul>'
           } > site/index.html
           du -sh site/*
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

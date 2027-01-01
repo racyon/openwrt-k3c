@@ -73,7 +73,7 @@ jobs:
             flex bison g++ gawk gettext git libncurses-dev libssl-dev \
             python3-setuptools rsync swig unzip zlib1g-dev file wget zstd
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         with:
           path: |
             dl
@@ -117,7 +117,7 @@ jobs:
         if: steps.build.outcome == 'success'
         run: python3 k3c/ci-mtimes.py save
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         if: steps.build.outcome == 'success'
         continue-on-error: true
         with:
