@@ -39,9 +39,20 @@ sudo ip addr add 192.168.2.100/24 dev eth0
 
 Turn the PC firewall off for the test.
 
-## 2. Serial connection
+## 2. Open the case and connect the serial console
 
-1. With the router **unplugged**, connect GND first, then TX/RX crossed. Leave the 3.3 V pad open.
+Warm the rubber pads on the underside with a hair dryer and peel them off; the
+screws are under them. Undo the screws, then slide the case apart from both
+sides. Work gently — how many screws there are and exactly where is not
+documented here.
+
+The serial header is **J3**, 4 pads, **3.3 V, 115200 8N1** (measured on our A1).
+Find GND with a meter; the 3.3 V pad stays open.
+
+1. With the router **unplugged**, wire it crossed: GND to GND, the adapter's
+   **TX to the board's RX**, and the adapter's **RX to the board's TX**. Leave
+   the 3.3 V pad open. If you are not sure which data pad is which, swapping TX
+   and RX does no harm — if nothing shows, connect them the other way.
 2. Connect the PC's Ethernet to a LAN jack of the K3C.
 3. Open the console, logging to a file:
    ```
@@ -147,3 +158,8 @@ If it does not come up, power-cycle: the router returns to the vendor firmware.
 - **Back to the vendor firmware:** at the U-Boot prompt `run switchbankB`, or from OpenWrt `fw_setenv update_chk 2; reboot`. Bank B is untouched.
 - **Nothing boots (e.g. the boot environment got reordered):** at the U-Boot prompt `run flash_flash` boots the vendor firmware once; then `saveenv` twice writes both environment copies back in order. This is why the serial adapter is the safety net.
 - **Both banks damaged:** restore the NAND backup. The `uboot` partition is never written, so U-Boot itself stays alive.
+
+## References
+
+- OpenWrt forum thread: <https://forum.openwrt.org/t/phicomm-k3c-router/9864>
+- Hardware data: <https://deviwiki.com/wiki/Phicomm_K3C>
