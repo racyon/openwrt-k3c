@@ -57,6 +57,9 @@ jobs:
           key: k3c-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: k3c-
 
+      - name: Keep the cached tools in use
+        run: python3 k3c/ci-mtimes.py restore
+
       - name: Signing key
         env:
           KEY: ${{ secrets.APK_PRIVATE_KEY }}
@@ -109,8 +112,14 @@ jobs:
           path: out
           retention-days: 14
 
-      - uses: actions/cache/save@v4
+      - name: Note the dates of the sources
         if: always()
+        run: python3 k3c/ci-mtimes.py save
+
+      # Only the caches of main are seen by other branches and tags. One of a tag
+      # serves nothing but a second run of it, so it is saved only after a failure.
+      - uses: actions/cache/save@v4
+        if: always() && (github.ref_type == 'branch' || failure())
         with:
           path: |
             dl

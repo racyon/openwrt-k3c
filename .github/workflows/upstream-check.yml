@@ -83,10 +83,12 @@ jobs:
             build_dir/toolchain-*
             build_dir/host
             build_dir/hostpkg
-          # never an exact hit, so it restores the newest k3c- cache and, being
-          # restore only, saves nothing: the release cache and quota are untouched
-          key: upstream-check-no-save
+          # never an exact hit, so it restores the newest k3c- cache
+          key: k3c-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: k3c-
+
+      - name: Keep the cached tools in use
+        run: python3 k3c/ci-mtimes.py restore
 
       - name: Bump the feeds to their latest
         run: |
@@ -109,6 +111,25 @@ jobs:
           K3C_PACKAGES: 1
           K3C_REPO: https://example.invalid/test
         run: sh k3c/build.sh
+
+      # this runs on main, and the caches of main are what the releases start from
+      - name: Note the dates of the sources
+        if: steps.build.outcome == 'success'
+        run: python3 k3c/ci-mtimes.py save
+
+      - uses: actions/cache/save@v4
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: |
+            dl
+            .ccache
+            staging_dir
+            tmp
+            build_dir/toolchain-*
+            build_dir/host
+            build_dir/hostpkg
+          key: k3c-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Record the build result
         if: always()
