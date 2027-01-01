@@ -17,7 +17,7 @@ Phicomm K3C(Intel/Lantiq GRX350, RAM 256 MiB, NAND 128 MiB, WAVE500B Wi-Fi)용 �
 | B1, B1G, B2, C1 | **미시험, 설치하지 마세요.** 예전 공개 프로젝트([paldier/K3C](https://github.com/paldier/K3C))가 A1, B1, B2, C1에 같은 하드웨어 설정을 쓰므로 동작할 가능성은 있습니다 |
 | 그 외 (A2, C2, S1) | 모름 |
 
-다른 버전을 갖고 계시면 순정 펌웨어에서 `cat /proc/mtd`와 `sha256sum /opt/lantiq/wave/images/*`의 출력을 이슈로 알려주세요. calibration 파티션과 MAC 주소는 올리지 마세요.
+다른 버전을 갖고 계시면 순정 펌웨어에서 `cat /proc/mtd`(파티션 이름·크기)와 `sha256sum /opt/lantiq/wave/images/*`(펌웨어 해시)의 출력을 이슈로 알려주세요. **이 두 출력에는 기기 고유 정보가 없어** 공유해도 됩니다. 기기마다 다른 것은 올리지 **마세요**: 파티션을 통째로 뜬 덤프(특히 `calibration`, `dev_info` 파티션), `ip link`나 `fw_printenv ethaddr`에 나오는 MAC 주소, 전체 NAND 백업.
 
 ## 지원 현황
 

@@ -17,7 +17,7 @@ Unofficial OpenWrt port for the Phicomm K3C (Intel/Lantiq GRX350, 256 MiB RAM, 1
 | B1, B1G, B2, C1 | **not tested, do not install.** An older public project ([paldier/K3C](https://github.com/paldier/K3C)) uses the same board description for A1, B1, B2 and C1, so they may well work |
 | others (A2, C2, S1) | unknown |
 
-If you have another version, please open an issue with the output of `cat /proc/mtd` and `sha256sum /opt/lantiq/wave/images/*` from the vendor firmware. Do not post the calibration partition or MAC addresses.
+If you have another version, open an issue with the output of `cat /proc/mtd` (partition names and sizes) and `sha256sum /opt/lantiq/wave/images/*` (firmware checksums) from the vendor firmware. **Those two outputs carry no per-unit data** and are safe to share. Do **not** post anything unique to your unit: a dump of a partition (the `calibration` and `dev_info` partitions above all), the MAC addresses shown by `ip link` or `fw_printenv ethaddr`, or a full NAND backup.
 
 ## What works
 
