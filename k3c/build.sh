@@ -51,6 +51,8 @@ EOF
 CONFIG_DEVEL=y
 CONFIG_AUTOREMOVE=y
 CONFIG_CCACHE=y
+# DEVEL would otherwise build all of LLVM
+CONFIG_BPF_TOOLCHAIN_HOST=y
 EOF
 extra=
 [ -z "$K3C_PACKAGES" ] || extra=$(sed 's/#.*//' k3c/packages.txt)
