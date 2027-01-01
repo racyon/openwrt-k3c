@@ -49,7 +49,6 @@ CONFIG_VERSION_REPO="${K3C_REPO:-https://k3c.invalid}"
 EOF
 [ -z "$K3C_CI" ] || cat >> .config <<EOF
 CONFIG_DEVEL=y
-CONFIG_AUTOREMOVE=y
 CONFIG_CCACHE=y
 # DEVEL would otherwise build all of LLVM
 CONFIG_BPF_TOOLCHAIN_HOST=y

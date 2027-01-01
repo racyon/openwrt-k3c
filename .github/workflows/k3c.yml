@@ -49,6 +49,11 @@ jobs:
           path: |
             dl
             .ccache
+            staging_dir
+            tmp
+            build_dir/toolchain-*
+            build_dir/host
+            build_dir/hostpkg
           key: k3c-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: k3c-
 
@@ -110,6 +115,11 @@ jobs:
           path: |
             dl
             .ccache
+            staging_dir
+            tmp
+            build_dir/toolchain-*
+            build_dir/host
+            build_dir/hostpkg
           key: k3c-${{ github.run_id }}-${{ github.run_attempt }}
 
   release:
