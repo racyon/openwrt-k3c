@@ -69,6 +69,15 @@ Wi-Fi 카드와 유선 포트의 펌웨어는 재배포할 수 없어 **이미�
 
 순정 펌웨어에서 시리얼 콘솔로: [docs/INSTALL.ko.md](../docs/INSTALL.ko.md). A1에서만 시험했고, 공유기가 벽돌이 될 수 있습니다.
 
+### 릴리스 파일
+
+- `...-squashfs-sysupgrade.bin` — A뱅크에 설치(첫 설치)하거나 업그레이드할 때
+- `...-initramfs-kernel.bin` — UART로 RAM에서 띄우는 첫 설치 진입점(factory 이미지 대신)
+- `SHA256SUMS` — 체크섬
+- `k3c-packages.tar.gz` — 패키지 저장소. GitHub Pages로도 제공되며, 보통 이 파일 대신 `apk`를 씁니다
+
+**풀(factory) 이미지는 일부러 만들지 않습니다.** 두 뱅크가 하나의 UBI 컨테이너를 공유하고, 그 안에 순정 펌웨어(B뱅크), 부트코어, `data_vol`, 그리고 이 기기의 Wi-Fi 보정값(calibration)이 함께 들어 있습니다. 컨테이너를 통째로 덮는 이미지는 이것들을 모두 지워 되돌릴 길이 없어집니다. 설치는 A뱅크의 커널·rootfs 볼륨만 쓰고, 순정 펌웨어는 B뱅크에 그대로 남겨 둡니다.
+
 ## 업그레이드
 
 [Releases](../../../releases)에서 `sysupgrade.bin`을 받아 `SHA256SUMS`와 비교합니다. OpenWrt가 A 뱅크, 순정이 B 뱅크에 있어야 하며, 다른 배치에서는 거절합니다.

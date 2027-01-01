@@ -69,6 +69,15 @@ The firmware of the Wi-Fi cards and of the wired ports may not be passed on, so 
 
 From the vendor firmware, over a serial console: [docs/INSTALL.md](../docs/INSTALL.md). Tested on the A1 only; it can brick the router.
 
+### Release files
+
+- `...-squashfs-sysupgrade.bin` — written into bank A (first install) and used for upgrades
+- `...-initramfs-kernel.bin` — booted in RAM over UART for the first install (the entry point, in place of a factory image)
+- `SHA256SUMS` — checksums
+- `k3c-packages.tar.gz` — the package repository, also served on GitHub Pages; you normally use `apk`, not this file
+
+There is **no full "factory" image on purpose.** Both banks share one UBI container that also holds the vendor firmware (bank B), the boot core, `data_vol` and this unit's Wi-Fi calibration. A whole-container image would erase all of that and leave no way back. The install writes only bank A's kernel and rootfs volumes and keeps the vendor firmware in bank B as the fallback.
+
 ## Upgrade
 
 Download the `sysupgrade.bin` from the [releases](../../../releases) and compare it with `SHA256SUMS`. OpenWrt has to be in bank A and the vendor firmware in bank B; anything else is refused.
