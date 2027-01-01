@@ -167,7 +167,23 @@ jobs:
               -p k3c-packages.tar.gz -O packages.tar.gz --clobber
             mkdir -p "site/$tag"
             tar -C "site/$tag" -xzf packages.tar.gz
+            {
+              echo '<!doctype html><meta charset="utf-8"><title>K3C OpenWrt packages</title>'
+              echo "<h1>Phicomm K3C - OpenWrt package feed ($tag)</h1>"
+              echo '<p>These folders are <code>apk</code> package feeds, not a web page. The router for this release already uses them.'
+              echo "Firmware images: <a href=\"https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag\">release page</a>.</p>"
+              echo '<p>공유기용 apk 저장소입니다(웹 페이지가 아닙니다). 펌웨어 이미지는 릴리스 페이지에서 받으세요.</p>'
+            } > "site/$tag/index.html"
           done < tags
+          {
+            echo '<!doctype html><meta charset="utf-8"><title>OpenWrt for Phicomm K3C</title>'
+            echo '<h1>OpenWrt for Phicomm K3C</h1>'
+            echo "<p>apk package feeds for the K3C build, one folder per release. These are feeds the router reads, not web pages. Firmware images: <a href=\"https://github.com/$GITHUB_REPOSITORY/releases\">Releases</a>.</p>"
+            echo '<p>공유기용 apk 저장소입니다. 펌웨어 이미지는 Releases에서 받으세요. 릴리스마다 폴더가 다릅니다(각 이미지가 자기 릴리스 저장소를 봅니다).</p>'
+            echo '<h2>Releases</h2><ul>'
+            while read -r tag; do echo "<li><a href=\"$tag/\">$tag</a></li>"; done < tags
+            echo '</ul>'
+          } > site/index.html
           du -sh site/*
       - uses: actions/upload-pages-artifact@v3
         with:
