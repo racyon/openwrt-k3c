@@ -160,7 +160,9 @@ jobs:
               --notes "$notes"
           gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber out/*
 
-  # Pages takes the whole site at once: the packages of the last four releases
+  # Pages takes the whole site at once. A router reads the packages of the release
+  # it runs, so those of every release made by hand stay; of the automated ones
+  # the last four.
   pages:
     needs: release
     runs-on: ubuntu-24.04
@@ -177,8 +179,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir site
-          gh release list -R "$GITHUB_REPOSITORY" --limit 4 --json tagName \
-            --jq '.[].tagName' > tags
+          gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+            --json tagName --jq '[.[].tagName] | map(select(startswith("k3c-auto-") | not))
+              + map(select(startswith("k3c-auto-")))[:4] | .[]' > tags
           grep -qxF -- "$GITHUB_REF_NAME" tags
           while read -r tag; do
             gh release download "$tag" -R "$GITHUB_REPOSITORY" \
