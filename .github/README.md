@@ -1,0 +1,100 @@
+# OpenWrt for the Phicomm K3C
+
+**English** | [한국어](README.ko.md)
+
+Unofficial OpenWrt port for the Phicomm K3C (Intel/Lantiq GRX350, 256 MiB RAM, 128 MiB NAND, WAVE500B Wi-Fi), with routing, NAT and Wi-Fi forwarding done by the hardware.
+
+> [!WARNING]
+> - This is not an official OpenWrt image. It has been tested on **one router, a K3C A1** with vendor firmware 33.1.33.197.
+> - A mistake while flashing can leave a router that only starts again with a serial cable. You do this at your own risk.
+> - **There is no installation guide for a router with vendor firmware yet.** The images are for routers that already run this port.
+
+## Hardware versions
+
+| Version | State |
+|---|---|
+| A1 | works, tested |
+| B1, B1G, B2, C1 | **not tested, do not install.** An older public project ([paldier/K3C](https://github.com/paldier/K3C)) uses the same board description for A1, B1, B2 and C1, so they may well work |
+| others (A2, C2, S1) | unknown |
+
+If you have another version, please open an issue with the output of `cat /proc/mtd` and `sha256sum /opt/lantiq/wave/images/*` from the vendor firmware. Do not post the calibration partition or MAC addresses.
+
+## What works
+
+| Feature | State |
+|---|---|
+| 3 LAN ports, WAN, 1 Gbit/s | works |
+| Wi-Fi 5 GHz and 2.4 GHz, WPA2, WPA3, several networks per radio | works |
+| Hardware NAT for cable and Wi-Fi, CPU load a few percent | works |
+| Hardware forwarding for IPv6, PPPoE, VLAN on WAN, DS-Lite | works against test servers; not tried on a real provider's line |
+| Hardware QoS (LuCI: Status > K3C) | works, off by default |
+| IPTV (igmpproxy) | works with test streams; not tried with a real provider |
+| WireGuard, OpenVPN, IPsec (strongSwan) | included |
+| Wireless extension: internet over another router's Wi-Fi | works, off by default, no IPv6 |
+| Ad blocking (adblock-fast), UPnP, DDNS, SQM | included |
+| USB file sharing, phone tethering over USB | included, **not tested with real devices** |
+| 5 GHz channels 52-144 (DFS) | not offered |
+| MU-MIMO | off (slower in our tests) |
+
+Measured on the A1 in December 2026, in Mbit/s:
+
+| Path | Download | Upload |
+|---|---|---|
+| Cable, IPv4 NAT | 941 | 937 |
+| Cable, PPPoE | 935 | 932 |
+| Cable, DS-Lite | 914 | 911 |
+| Wi-Fi 5 GHz, 80 MHz, 2x2 laptop | about 525 | about 590 |
+
+### Known limits
+
+- 2.4 GHz with an iPhone that has Bluetooth on: much better than it was, but still weak at a distance, up to "no internet connection".
+- SQM does not work together with the hardware QoS, and hardware forwarding bypasses it.
+- The Wi-Fi channel bands and power are set for Korea (country KR). Choose your own country.
+
+## Firmware of the chip maker
+
+The firmware of the Wi-Fi cards and of the wired ports may not be passed on, so **it is not in the images**. The router takes both from its own flash: the Wi-Fi files from the vendor firmware in bank B at the first start, the one for the wired ports from the `gphyfirmware` partition at every start.
+
+- **Keep the vendor firmware in bank B.** Without it there is no Wi-Fi (Status > K3C says why).
+- The files must be those of vendor firmware 33.1.33.197; others are refused, as nobody has tested them.
+
+## First start
+
+- Address `192.168.1.1`, user `root`, password `root`
+- Wi-Fi `k3c-2.4g` and `k3c-5g`, password `1234567890`
+
+**Change both right away.** They are written here for everybody to read. An upgrade that keeps the settings keeps your passwords; a factory reset brings these back.
+
+## Upgrade
+
+Download the `sysupgrade.bin` from the [releases](../../../releases) and compare it with `SHA256SUMS`. OpenWrt has to be in bank A and the vendor firmware in bank B; anything else is refused.
+
+1. DirectConnect (the hardware path of the Wi-Fi) has to be off while the flash is written: `touch /etc/wav500.dcskip; reboot`
+2. `sysupgrade /tmp/<image>.bin`
+3. The new image starts **once on trial**. If it works, keep it: `fw_setenv update_chk 0`. Otherwise the next restart is the vendor firmware.
+
+## Packages
+
+Every release has a package repository of its own on GitHub Pages, and the image already points to it: `apk update`, `apk add <name>`, or LuCI, System > Software. What is built is listed in [`k3c/packages.txt`](../k3c/packages.txt); ask for more in an issue.
+
+- **Do not add the official `mips_24kc` addresses.** Those programs use MIPS16 code, which this processor does not have; they end with "Bus error", and replacing a system package with one can stop the router from starting.
+- Kernel modules fit only the image of the same release.
+- The repositories of the last four releases are kept. Packages you installed yourself have to be installed again after an upgrade.
+
+## Build
+
+```
+git clone <this repository> && cd <folder>
+K3C_PACKAGES=1 k3c/build.sh
+```
+
+About 25 GB of disk space is needed. The image is in `bin/k3c-public`. For the repository address and more see the head of [`k3c/build.sh`](../k3c/build.sh). On GitHub the same script runs from [`k3c.yml`](workflows/k3c.yml), by hand or for a tag `k3c-*`.
+
+## Thanks
+
+- **Grische**: the intel-mips target for OpenWrt this port is built on
+- **ajb3296**: [openwrt-bluecave](https://github.com/ajb3296/openwrt-bluecave), origin of the Wi-Fi driver
+- **paldier**: [K3C](https://github.com/paldier/K3C)
+- the OpenWrt project
+
+Written with the help of Claude (Anthropic) and tested on the real router. The licences are those of OpenWrt and its parts, mostly GPL-2.0.
