@@ -1,0 +1,47 @@
+# Packages built next to the image and offered in its package repository
+# (apk add, LuCI: System > Software). One name per line; their dependencies
+# come along. The official OpenWrt packages for mips_24kc do not run on a K3C:
+# they use MIPS16, which its processor does not have.
+# Not here on purpose: Go and Rust programs (build time).
+
+# shell and files
+bash
+coreutils
+diffutils
+jq
+less
+nano
+ncdu
+rsync
+screen
+tmux
+tree
+
+# network tools
+bind-dig
+curl
+iftop
+mtr-nojson
+nmap
+socat
+wget-ssl
+
+# services
+aria2
+luci-app-aria2
+banip
+luci-app-banip
+https-dns-proxy
+luci-app-https-dns-proxy
+luci-app-commands
+luci-app-ttyd
+python3-light
+
+# kernel modules: these fit only the image of the same release
+kmod-tun
+kmod-fs-f2fs
+kmod-usb-net-asix-ax88179
+kmod-usb-net-rtl8152
+kmod-usb-serial-ch341
+kmod-usb-serial-cp210x
+kmod-usb-serial-ftdi

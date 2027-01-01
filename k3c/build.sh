@@ -1,8 +1,16 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # Build the Phicomm K3C image, also from a fresh checkout: k3c/build.sh [make arguments]
 #   k3c.diffconfig  what goes into the image
 #   feeds.conf      the versions of the package feeds
+#   packages.txt    more packages for the package repository, with K3C_PACKAGES=1
 # PREPARE_ONLY=1 stops before the build.
+# K3C_REPO=<address> is where the router will look for packages: the folder that
+# holds targets/ and packages/ of bin/. The official packages do not run on a K3C
+# (see packages.txt), so without it the image gets an address that leads nowhere.
+# K3C_CI=1 saves disk space and uses ccache, for the builds on GitHub.
+# Files of your own (say files/etc/dropbear/authorized_keys) go into files/ at
+# the top of the tree; git ignores that folder.
 # The result is in bin/k3c-public or bin/k3c-own; the rest of bin/ may hold
 # packages of other builds.
 #
@@ -30,7 +38,30 @@ else
 	out=bin/k3c-public
 	kind="without the firmware of the chip maker: the router takes it from its flash"
 fi
+cat >> .config <<EOF
+CONFIG_IMAGEOPT=y
+CONFIG_VERSIONOPT=y
+CONFIG_VERSION_REPO="${K3C_REPO:-https://k3c.invalid}"
+# nothing is built from these, so the repository has no lists of them
+# CONFIG_FEED_routing is not set
+# CONFIG_FEED_telephony is not set
+# CONFIG_FEED_video is not set
+EOF
+[ -z "$K3C_CI" ] || cat >> .config <<EOF
+CONFIG_DEVEL=y
+CONFIG_AUTOREMOVE=y
+CONFIG_CCACHE=y
+EOF
+extra=
+[ -z "$K3C_PACKAGES" ] || extra=$(sed 's/#.*//' k3c/packages.txt)
+for p in $extra; do
+	grep -q "^CONFIG_PACKAGE_$p=y" .config || echo "CONFIG_PACKAGE_$p=m" >> .config
+done
 make defconfig
+# defconfig drops what it does not know without a word
+for p in $extra; do
+	grep -q "^CONFIG_PACKAGE_$p=[ym]" .config || { echo "packages.txt: $p cannot be built"; exit 1; }
+done
 echo "K3C image $kind"
 [ -z "$PREPARE_ONLY" ] || exit 0
 make -j"$(nproc)" download
