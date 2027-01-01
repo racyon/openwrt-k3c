@@ -12,6 +12,7 @@ on:
 permissions:
   contents: write
   issues: write
+  actions: write    # to start the release build
 
 concurrency:
   group: upstream-check
@@ -148,6 +149,9 @@ jobs:
           git push "$auth" HEAD:main
           git tag "$tag"
           git push "$auth" "$tag"
+          # a push with this token starts no workflow, so start the build by name;
+          # on the tag it makes the release as after a push by hand
+          gh workflow run k3c.yml -R "$GITHUB_REPOSITORY" --ref "$tag"
           echo "- **Automated prerelease queued:** \`$tag\` pushed (feeds bumped, build green). The K3C workflow is rebuilding it with the signing key and will publish it as a prerelease marked untested." >> report.md
 
       - name: Post the report to the issue
