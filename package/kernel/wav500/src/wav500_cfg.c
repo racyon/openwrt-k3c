@@ -635,6 +635,16 @@ int wav500_radio_up(struct wav500_priv *priv, u32 freq, u8 width,
 		} else if (priv->radar_enabled) {
 			wav500_umi_enable_radar(priv, false);
 		}
+	} else {
+		/*
+		 * A scan before the access point started has put the radio back
+		 * on its old channel, but not to a limit changed meanwhile.
+		 */
+		int dbm = wav500_txpower_limit(priv,
+				ieee80211_get_channel(priv->wiphy, freq));
+
+		if (clamp(dbm, 1, WAV500_TXPOWER_MAX) != priv->cur_txpower_dbm)
+			wav500_umi_set_tpc_config(priv, dbm);
 	}
 	return 0;
 }
@@ -1684,6 +1694,7 @@ static int wav500_cfg_get_station(struct wiphy *wiphy, struct wireless_dev *wdev
 	struct wav500_vif *vif = netdev_priv(dev);
 
 	wav500_sta_link_update(vif->priv);
+	wav500_sta_idle_ask(vif->priv, vif->vap_id, mac);
 
 	return wav500_sta_fill_sinfo(vif->priv, vif->vap_id, mac, sinfo);
 }
@@ -1695,8 +1706,10 @@ static int wav500_cfg_dump_station(struct wiphy *wiphy, struct wireless_dev *wde
 	struct net_device *dev = wdev->netdev;
 	struct wav500_vif *vif = netdev_priv(dev);
 
-	if (!idx)
+	if (!idx) {
 		wav500_sta_link_update(vif->priv);
+		wav500_sta_idle_ask(vif->priv, vif->vap_id, NULL);
+	}
 
 	return wav500_sta_dump_idx(vif->priv, vif->vap_id, idx, mac, sinfo);
 }

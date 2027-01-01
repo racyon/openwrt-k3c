@@ -1530,22 +1530,36 @@ int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 	return 0;
 }
 
+/*
+ * The last two bytes of SET_TPC_CFG. The second one is the vendor setting 0x0e,
+ * open or closed loop power control; which value means which is not proven.
+ *   0x0001  what this driver has always sent
+ *   0x0000  the Blue Cave driver since 2026-12 ("closed loop")
+ *   0x0100  the vendor driver of the K3C
+ * It is taken with the next limit: "iw phy <phy> set txpower ..." or wifi up.
+ */
+static uint tpc_cfg = 0x0001;
+module_param(tpc_cfg, uint, 0644);
+MODULE_PARM_DESC(tpc_cfg,
+		 "Power control mode, two bytes of SET_TPC_CFG (default 0x0001; vendor 0x0100; Blue Cave 0x0000)");
+
 int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm)
 {
+	u16 mode = READ_ONCE(tpc_cfg) & 0x0101;
 	struct device *dev = &priv->pdev->dev;
 	u8 req[0x18] = { };
 	u8 rsp[0x18] = { };
 	u16 lim;
 	int i, ret;
 
-	max_pwr_dbm = clamp(max_pwr_dbm, 1, 23);
+	max_pwr_dbm = clamp(max_pwr_dbm, 1, WAV500_TXPOWER_MAX);
 	lim = (u16)(max_pwr_dbm * 8);
 
 	/* 10 power limit entries in 1/8 dBm (e.g. 160 = 20 dBm, 184 = 23 dBm) */
 	for (i = 0; i < 10; i++)
 		put_unaligned_le16(lim, &req[i * 2]);
-	req[20] = 0;    /* gen5b (0x0810) */
-	req[21] = 1;    /* closed-loop TPC ON (PDB 0xe = 1) */
+	req[20] = mode >> 8;
+	req[21] = mode & 0xff;
 	req[22] = 0xff;
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_TPC_CFG_REQ, 0,
@@ -1555,7 +1569,8 @@ int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm)
 		return ret;
 	}
 	priv->cur_txpower_dbm = max_pwr_dbm;
-	dev_info(dev, "UMI SET_TPC_CFG (0x044f, %ddBm) cfm: ok\n", max_pwr_dbm);
+	dev_info(dev, "UMI SET_TPC_CFG (0x044f, %ddBm, mode %04x) cfm: ok\n",
+		 max_pwr_dbm, mode);
 	return 0;
 }
 

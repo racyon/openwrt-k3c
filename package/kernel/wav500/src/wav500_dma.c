@@ -388,6 +388,18 @@ module_param_named(sta_link_debug, sta_link_debug, bool, 0644);
 MODULE_PARM_DESC(sta_link_debug,
 		 "Dump per-station link state, TX-ring/netdev snapshot, last 10s of mgmt frames (incl. PwrMgmt bit) and a FW POLL_CLIENT(0x0451) liveness reply before each low-ack notify. Default 0/off.");
 
+/*
+ * With DirectConnect the processor does not see what the hardware forwards, so
+ * a station with one long transfer and nothing else looks idle, and hostapd
+ * sends it away after 300 s. Before its idle time is told to anybody, the
+ * firmware is asked whether it has heard the station.
+ */
+static uint sta_idle_ask_secs = 60;
+module_param(sta_idle_ask_secs, uint, 0644);
+MODULE_PARM_DESC(sta_idle_ask_secs,
+		 "DirectConnect: ask the firmware about a station that seems idle for this many seconds (default 60, 0: never)");
+#define WAV500_IDLE_ASK_AGAIN	30	/* seconds until the same one is asked for again */
+
 /* For a test: a station's goodbye is not passed on, as if it had been lost. */
 static bool sta_test_deaf;
 module_param(sta_test_deaf, bool, 0644);
@@ -1191,6 +1203,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
 			priv->stas[i].asked = 0;
+			priv->stas[i].idle_asked = 0;
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
 			memset(priv->stas[i].ant_rssi, 0, sizeof(priv->stas[i].ant_rssi));
 			memset(&priv->stas[i].tx_rate, 0, sizeof(priv->stas[i].tx_rate));
@@ -1218,6 +1231,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	WRITE_ONCE(priv->stas[free_idx].tx_pkts_since_rx, 0);
 	priv->stas[free_idx].last_notify = 0;
 	priv->stas[free_idx].asked = 0;
+	priv->stas[free_idx].idle_asked = 0;
 	u64_stats_update_begin(&priv->stas[free_idx].rx_syncp);
 	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);
 	WRITE_ONCE(priv->stas[free_idx].rx_packets, 0);
@@ -1352,6 +1366,76 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	if (s->rx_rate.flags || s->rx_rate.legacy) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
 		sinfo->rxrate = s->rx_rate;
+	}
+}
+
+/*
+ * See sta_idle_ask_secs. @mac: this station, NULL: all of the network. The
+ * firmware says whether it has heard the station since it was last asked, so
+ * one that has just left may pass for alive once. The link watchdog asks the
+ * same question; what it would have been told is then in last_rx.
+ */
+void wav500_sta_idle_ask(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
+{
+	unsigned long idle = (unsigned long)min(READ_ONCE(sta_idle_ask_secs),
+						86400U) * HZ;
+	unsigned long hold = READ_ONCE(priv->link_wd_hold);
+	int i;
+
+	lockdep_assert_wiphy(priv->wiphy);
+	if (!idle || !wav500_dc_of(priv) || !READ_ONCE(priv->fw_ready) ||
+	    !READ_ONCE(priv->radio_on) || wav500_vap_is_client(priv, vap_id) ||
+	    !wav500_cfg_radio_settled(priv) ||
+	    (hold && !time_after(jiffies, hold)))
+		return;
+
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		struct wav500_sta_entry *s = &priv->stas[i];
+		unsigned long last_rx = 0, now = jiffies;
+		u8 addr[ETH_ALEN] __aligned(2);
+		bool ask = false;
+		u8 alive = 0;
+		u16 sid = 0;
+
+		scoped_guard(spinlock_irqsave, &priv->sta_lock) {
+			if (!s->used || s->vap_id != vap_id ||
+			    !READ_ONCE(s->authorized) ||
+			    /* the watchdog waits for its answer: do not take it */
+			    s->asked ||
+			    (mac && !wav500_ether_addr_equal(s->mac, mac)))
+				break;
+			last_rx = READ_ONCE(s->last_rx);
+			if (!time_after(now, last_rx + idle) ||
+			    (s->idle_asked &&
+			     !time_after(now, s->idle_asked +
+					      WAV500_IDLE_ASK_AGAIN * HZ)))
+				break;
+			s->idle_asked = now ?: 1;
+			sid = s->sid;
+			memcpy(addr, s->mac, ETH_ALEN);
+			ask = true;
+		}
+		if (!ask)
+			continue;
+		/* no answer: leave the firmware alone, as the watchdog does */
+		if (wav500_umi_poll_client(priv, vap_id, sid, &alive)) {
+			WRITE_ONCE(priv->link_wd_hold,
+				   (jiffies + WAV500_WD_HOLD_SECS * HZ) ?: 1);
+			return;
+		}
+		if (sta_link_debug)
+			dev_info(&priv->pdev->dev,
+				 "%pM sid=%u seems idle for %u s: alive=%u\n",
+				 addr, sid,
+				 jiffies_to_msecs(now - last_rx) / 1000, alive);
+		if (!alive)
+			continue;
+		scoped_guard(spinlock_irqsave, &priv->sta_lock) {
+			if (s->used && s->vap_id == vap_id && s->sid == sid &&
+			    wav500_ether_addr_equal(s->mac, addr) &&
+			    READ_ONCE(s->last_rx) == last_rx)
+				WRITE_ONCE(s->last_rx, jiffies);
+		}
 	}
 }
 
