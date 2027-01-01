@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   issues: write
 
 concurrency:
@@ -43,7 +43,7 @@ jobs:
             echo "| feed | state |"
             echo "|---|---|"
           } > report.md
-          grep '^src-git' feeds.conf | while read -r _ name spec; do
+          grep '^src-git' k3c/feeds.conf | while read -r _ name spec; do
             url=${spec%%^*}; pin=${spec#*^}
             head=$(git ls-remote "$url" HEAD | cut -f1)
             if [ "$pin" = "$head" ]; then
@@ -89,15 +89,15 @@ jobs:
 
       - name: Bump the feeds to their latest
         run: |
-          cp feeds.conf feeds.conf.orig
+          cp k3c/feeds.conf k3c/feeds.conf.orig
           while read -r kw name spec; do
             [ "$kw" = src-git ] || continue
             url=${spec%%^*}
             head=$(git ls-remote "$url" HEAD | cut -f1)
-            sed -i "s#^src-git $name .*#src-git $name $url^$head#" feeds.conf
-          done < feeds.conf.orig
-          echo "--- feeds.conf after the bump ---"
-          cat feeds.conf
+            sed -i "s#^src-git $name .*#src-git $name $url^$head#" k3c/feeds.conf
+          done < k3c/feeds.conf.orig
+          echo "--- k3c/feeds.conf after the bump ---"
+          cat k3c/feeds.conf
 
       - name: Test build with the latest feeds
         id: build
@@ -124,6 +124,31 @@ jobs:
             echo
             echo "_Reported by the weekly upstream check. Nothing in the repository was changed; updating is a manual, router-tested step._"
           } >> report.md
+
+      - name: Publish an automated prerelease (green build, feeds moved)
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if cmp -s k3c/feeds.conf k3c/feeds.conf.orig; then
+            echo "- No new prerelease: the feeds had not moved." >> report.md
+            exit 0
+          fi
+          tag="k3c-auto-$(date -u +%Y%m%d)"
+          if git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$tag" | grep -q .; then
+            echo "- No new prerelease: the tag \`$tag\` already exists for today." >> report.md
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "ci: bump the feeds to their latest (automated)
+
+          Automated weekly feed bump; the image built green. Core and kernel unchanged."
+          auth="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git push "$auth" HEAD:main
+          git tag "$tag"
+          git push "$auth" "$tag"
+          echo "- **Automated prerelease queued:** \`$tag\` pushed (feeds bumped, build green). The K3C workflow is rebuilding it with the signing key and will publish it as a prerelease marked untested." >> report.md
 
       - name: Post the report to the issue
         if: always()
