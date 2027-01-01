@@ -6,7 +6,7 @@ name: Upstream check
 
 on:
   schedule:
-    - cron: '0 6 * * 1'   # Mondays 06:00 UTC
+    - cron: '0 16 * * 5'   # Saturdays 01:00 in Korea (Fridays 16:00 UTC)
   workflow_dispatch:
 
 permissions:
