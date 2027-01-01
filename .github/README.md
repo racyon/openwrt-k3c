@@ -7,7 +7,7 @@ Unofficial OpenWrt port for the Phicomm K3C (Intel/Lantiq GRX350, 256 MiB RAM, 1
 > [!WARNING]
 > - This is not an official OpenWrt image. It has been tested on **one router, a K3C A1** with vendor firmware 33.1.33.197.
 > - A mistake while flashing can leave a router that only starts again with a serial cable. You do this at your own risk.
-> - **There is no installation guide for a router with vendor firmware yet.** The images are for routers that already run this port.
+> - Installing from the vendor firmware needs a serial adapter and can brick the router: see [docs/INSTALL.md](../docs/INSTALL.md). The images are also for routers that already run this port.
 
 ## Hardware versions
 
@@ -64,6 +64,10 @@ The firmware of the Wi-Fi cards and of the wired ports may not be passed on, so 
 - Wi-Fi `k3c-2.4g` and `k3c-5g`, password `1234567890`
 
 **Change both right away.** They are written here for everybody to read. An upgrade that keeps the settings keeps your passwords; a factory reset brings these back.
+
+## Install
+
+From the vendor firmware, over a serial console: [docs/INSTALL.md](../docs/INSTALL.md). Tested on the A1 only; it can brick the router.
 
 ## Upgrade
 

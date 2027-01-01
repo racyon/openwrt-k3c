@@ -1,0 +1,118 @@
+# Installing over UART (serial console)
+
+[한국어](INSTALL.ko.md)
+
+This is how to put OpenWrt on a K3C that still runs the vendor firmware, with a
+USB-to-serial adapter. There is no way yet that needs no serial adapter: the one
+we tried (changing the boot command from a root shell opened through the
+vendor's UDP backdoor) reorders the boot environment and bricks the router, and
+only a serial console brings it back. So a serial adapter is also your safety
+net — have it before you start.
+
+> [!WARNING]
+> - You write the router's flash. A mistake can leave it dead until you recover
+>   it over serial. **Do this only on a K3C you can afford to lose.**
+> - Tested on a **K3C A1** only. Do not install on another hardware version.
+> - What we verified: the RAM boot over UART, and OpenWrt running from flash
+>   bank A. The last step (writing bank A) we did from a shell, not the serial
+>   console — the commands are the same, but the whole path end to end over
+>   serial was not walked in one go.
+
+## What you need
+
+- A USB-to-serial adapter, **3.3 V**, 115200 8N1. A 5 V adapter can damage the board.
+- The serial header on the board is **J3** (4 pads). **Do not connect the 3.3 V pad**, only GND, TX and RX (TX to RX, crossed). The pad order is not documented here; find GND and the two data pads with a meter before connecting.
+- A PC with a wired Ethernet port and a TFTP server.
+- The release files: `...-initramfs-kernel.bin` (runs in RAM) and `...-squashfs-sysupgrade.bin` (goes into flash). Check them against `SHA256SUMS`.
+
+Keep a full NAND backup if you can make one; without the vendor firmware in bank B there is no Wi-Fi, and recovery is harder.
+
+## 1. TFTP server on the PC
+
+Put the RAM image where the TFTP server serves it, as `k3c.bin`, and give the wired port a fixed address:
+
+```
+# the address and commands depend on your OS; on Linux roughly:
+sudo ip addr add 192.168.2.100/24 dev eth0
+# serve the folder that holds k3c.bin with any tftpd
+```
+
+Turn the PC firewall off for the test.
+
+## 2. Serial connection
+
+1. With the router **unplugged**, connect GND first, then TX/RX crossed. Leave the 3.3 V pad open.
+2. Connect the PC's Ethernet to a LAN jack of the K3C.
+3. Open the console, logging to a file:
+   ```
+   screen -L /dev/ttyUSB0 115200
+   ```
+4. Power on and press a key within the few seconds of `Hit any key to stop autoboot`. If you miss it the vendor firmware boots (and turns the Wi-Fi on — a community warning says serial while the 2.4 GHz radio is live may harm the chip, so catch the countdown).
+
+## 3. Boot the image in RAM
+
+At the U-Boot prompt:
+
+```
+setenv ipaddr 192.168.2.1
+setenv serverip 192.168.2.100
+ping 192.168.2.100
+tftpboot 0x84000000 k3c.bin
+bootm 0x84000000
+```
+
+**Do not run** `saveenv`, `run ubi_init`, `run net_flash`, `nand erase/write`, `ubi write/remove` here — they write or erase the flash. RAM boot writes nothing; a power cycle returns to the vendor firmware.
+
+OpenWrt comes up on `192.168.1.1`. Set the PC's wired port to DHCP (or a `192.168.1.x` address) and `ssh root@192.168.1.1` (password `root`). If SSH does not answer, move the cable to another LAN jack (not WAN).
+
+## 4. Install into the inactive bank
+
+The vendor firmware lives in bank B; OpenWrt goes into the empty bank A, and bank B stays as the fallback. In the RAM shell, first look:
+
+```
+cat /proc/cmdline                    # note active_bank (B) and update_chk (2)
+cat /sys/class/mtd/mtd8/subpagesize  # must be 2048
+ubinfo -a                            # volumes kernelA/B, rootfsA/B, bootcoreA/B, data_vol
+```
+
+Copy the sysupgrade image to `/tmp` (scp from the PC), unpack it and write bank A:
+
+```
+cd /tmp && tar xf *-squashfs-sysupgrade.bin
+D=/tmp/sysupgrade-phicomm_k3c-a1
+# recreate bank A volumes (never touch kernelB/rootfsB/bootcore*/data_vol)
+ubirmvol /dev/ubi0 --name=rootfsA 2>/dev/null
+ubirmvol /dev/ubi0 --name=kernelA 2>/dev/null
+ubimkvol /dev/ubi0 --name=kernelA --size=$(wc -c < "$D/kernel")
+ubimkvol /dev/ubi0 --name=rootfs  --size=$(wc -c < "$D/root")   # the root volume MUST be "rootfs"
+ubimkvol /dev/ubi0 --name=rootfs_data --type=dynamic --maxavail
+# write, by volume id from ubinfo -a
+ubiupdatevol /dev/ubi0_<kernelA id> "$D/kernel"
+ubiupdatevol /dev/ubi0_<rootfs id>  "$D/root"
+sync
+```
+
+## 5. One-shot trial boot, then commit
+
+Arm a trial of bank A. If it fails to come up, the next boot returns to the vendor firmware on its own:
+
+```
+fw_setenv loadaddr 0x84000000
+fw_setenv update_chk 3        # boot A once; the loader saves "next boot B" before trying it
+fw_printenv update_chk        # must read 3
+reboot
+```
+
+Bank A boots OpenWrt. When it works, make it permanent:
+
+```
+fw_setenv update_chk 0
+```
+
+If it does not come up, power-cycle: the router returns to the vendor firmware.
+
+## Recovery
+
+- **Back to the vendor firmware:** at the U-Boot prompt `run switchbankB`, or from OpenWrt `fw_setenv update_chk 2; reboot`. Bank B is untouched.
+- **Nothing boots (e.g. the boot environment got reordered):** at the U-Boot prompt `run flash_flash` boots the vendor firmware once; then `saveenv` twice writes both environment copies back in order. This is why the serial adapter is the safety net.
+- **Both banks damaged:** restore the NAND backup. The `uboot` partition is never written, so U-Boot itself stays alive.

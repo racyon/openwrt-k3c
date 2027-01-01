@@ -72,5 +72,8 @@ make -j"$(nproc)" "$@"
 mkdir -p "$out"
 cp bin/targets/intel-mips/xrx500/*-phicomm_k3c-a1-squashfs-sysupgrade.bin \
 	bin/targets/intel-mips/xrx500/*-phicomm_k3c-a1.manifest "$out/"
+# the RAM-boot image, for a first install over UART (docs/INSTALL.md)
+cp bin/targets/intel-mips/xrx500/*-phicomm_k3c-a1-initramfs-kernel.bin "$out/" 2>/dev/null || \
+	echo "note: no initramfs image built (CONFIG_TARGET_ROOTFS_INITRAMFS)"
 (cd "$out" && sha256sum -- * > SHA256SUMS)
 echo "K3C image $kind: $out"

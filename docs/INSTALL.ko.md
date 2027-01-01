@@ -1,0 +1,109 @@
+# UART(시리얼 콘솔)로 설치하기
+
+[English](INSTALL.md)
+
+순정 펌웨어가 들어 있는 K3C에 USB-시리얼 어댑터로 OpenWrt를 올리는 방법입니다. 시리얼 어댑터가 필요 없는 방법은 아직 없습니다. 우리가 시도한 방법(순정의 UDP 백도어로 연 셸에서 부팅 명령을 바꾸는 것)은 부팅 환경변수 순서를 망가뜨려 공유기를 벽돌로 만들었고, 시리얼 콘솔로만 되살릴 수 있었습니다. 그래서 시리얼 어댑터는 복구 수단이기도 합니다. 시작하기 전에 준비하세요.
+
+> [!WARNING]
+> - 공유기의 플래시에 씁니다. 잘못되면 시리얼로 복구하기 전까지 먹통이 됩니다. **잃어도 괜찮은 K3C에서만 하세요.**
+> - **K3C A1**에서만 시험했습니다. 다른 하드웨어 버전에는 설치하지 마세요.
+> - 우리가 확인한 것: UART로 RAM 부팅, 그리고 플래시 뱅크 A에서 OpenWrt가 도는 것까지입니다. 마지막 단계(뱅크 A에 쓰기)는 시리얼 콘솔이 아니라 셸에서 했습니다 — 명령은 같지만, 전 과정을 시리얼로만 한 번에 해본 것은 아닙니다.
+
+## 준비물
+
+- USB-시리얼 어댑터, **3.3 V**, 115200 8N1. 5 V 어댑터는 보드를 망가뜨릴 수 있습니다.
+- 보드의 시리얼 헤더는 **J3**(패드 4개)입니다. **3.3 V 패드는 연결하지 마세요.** GND, TX, RX만 연결합니다(TX↔RX 교차). 핀 순서는 여기 적지 않았으니, 연결 전에 테스터로 GND와 데이터 패드 두 개를 찾으세요.
+- 유선 이더넷 포트와 TFTP 서버가 있는 PC
+- 릴리스 파일: `...-initramfs-kernel.bin`(RAM에서 실행)과 `...-squashfs-sysupgrade.bin`(플래시에 설치). `SHA256SUMS`와 대조하세요.
+
+가능하면 전체 NAND 백업을 떠 두세요. B 뱅크의 순정 펌웨어가 없으면 Wi-Fi가 안 되고 복구도 어렵습니다.
+
+## 1. PC에 TFTP 서버
+
+RAM 이미지를 TFTP 서버가 내보내는 위치에 `k3c.bin`으로 두고, 유선 포트에 고정 주소를 줍니다.
+
+```
+# 주소와 명령은 OS마다 다릅니다. 리눅스 예:
+sudo ip addr add 192.168.2.100/24 dev eth0
+# k3c.bin이 있는 폴더를 아무 tftpd로 내보냅니다
+```
+
+시험하는 동안 PC 방화벽은 끕니다.
+
+## 2. 시리얼 연결
+
+1. 공유기 **전원을 뽑은 상태**에서 GND를 먼저, 그다음 TX/RX를 교차로 연결합니다. 3.3 V 패드는 비워 둡니다.
+2. PC 이더넷을 K3C의 LAN 잭에 연결합니다.
+3. 로그를 남기며 콘솔을 엽니다:
+   ```
+   screen -L /dev/ttyUSB0 115200
+   ```
+4. 전원을 넣고 `Hit any key to stop autoboot`가 나오는 몇 초 안에 아무 키나 누릅니다. 놓치면 순정이 부팅됩니다(Wi-Fi가 켜집니다 — 2.4 GHz가 켜진 채 시리얼을 물리면 칩이 상할 수 있다는 커뮤니티 경고가 있으니 카운트다운을 잡으세요).
+
+## 3. RAM에서 이미지 부팅
+
+U-Boot 프롬프트에서:
+
+```
+setenv ipaddr 192.168.2.1
+setenv serverip 192.168.2.100
+ping 192.168.2.100
+tftpboot 0x84000000 k3c.bin
+bootm 0x84000000
+```
+
+여기서 `saveenv`, `run ubi_init`, `run net_flash`, `nand erase/write`, `ubi write/remove`는 **실행하지 마세요** — 플래시를 쓰거나 지웁니다. RAM 부팅은 아무것도 쓰지 않으며, 전원을 껐다 켜면 순정으로 돌아갑니다.
+
+OpenWrt가 `192.168.1.1`에 뜹니다. PC 유선 포트를 DHCP(또는 `192.168.1.x`)로 바꾸고 `ssh root@192.168.1.1`(비밀번호 `root`). 접속이 안 되면 케이블을 다른 LAN 잭으로 옮깁니다(WAN 아님).
+
+## 4. 비활성 뱅크에 설치
+
+순정은 B 뱅크에 있습니다. OpenWrt는 비어 있는 A 뱅크에 넣고, B 뱅크는 되돌림용으로 남깁니다. RAM 셸에서 먼저 확인합니다:
+
+```
+cat /proc/cmdline                    # active_bank(B), update_chk(2) 확인
+cat /sys/class/mtd/mtd8/subpagesize  # 2048이어야 함
+ubinfo -a                            # 볼륨 kernelA/B, rootfsA/B, bootcoreA/B, data_vol
+```
+
+sysupgrade 이미지를 `/tmp`로 복사(PC에서 scp)하고, 풀어서 A 뱅크에 씁니다:
+
+```
+cd /tmp && tar xf *-squashfs-sysupgrade.bin
+D=/tmp/sysupgrade-phicomm_k3c-a1
+# A 뱅크 볼륨만 다시 만듭니다 (kernelB/rootfsB/bootcore*/data_vol는 절대 건드리지 않음)
+ubirmvol /dev/ubi0 --name=rootfsA 2>/dev/null
+ubirmvol /dev/ubi0 --name=kernelA 2>/dev/null
+ubimkvol /dev/ubi0 --name=kernelA --size=$(wc -c < "$D/kernel")
+ubimkvol /dev/ubi0 --name=rootfs  --size=$(wc -c < "$D/root")   # 루트 볼륨 이름은 반드시 "rootfs"
+ubimkvol /dev/ubi0 --name=rootfs_data --type=dynamic --maxavail
+# ubinfo -a 로 본 볼륨 번호로 씁니다
+ubiupdatevol /dev/ubi0_<kernelA 번호> "$D/kernel"
+ubiupdatevol /dev/ubi0_<rootfs 번호>  "$D/root"
+sync
+```
+
+## 5. 1회용 시험 부팅 후 확정
+
+A 뱅크를 시험 부팅으로 겁니다. 안 뜨면 다음 부팅은 저절로 순정으로 돌아갑니다:
+
+```
+fw_setenv loadaddr 0x84000000
+fw_setenv update_chk 3        # 이번만 A 부팅. 부트로더가 "다음 부팅은 B"를 먼저 저장함
+fw_printenv update_chk        # 3이 나와야 함
+reboot
+```
+
+A 뱅크에서 OpenWrt가 뜹니다. 정상이면 영구 확정합니다:
+
+```
+fw_setenv update_chk 0
+```
+
+안 뜨면 전원을 껐다 켜면 순정으로 돌아갑니다.
+
+## 복구
+
+- **순정으로 되돌리기:** U-Boot 프롬프트에서 `run switchbankB`, 또는 OpenWrt에서 `fw_setenv update_chk 2; reboot`. B 뱅크는 그대로입니다.
+- **아무것도 안 뜰 때(예: 부팅 환경변수 순서가 깨짐):** U-Boot 프롬프트에서 `run flash_flash`로 순정을 한 번 부팅한 뒤, `saveenv`를 두 번 실행해 두 벌의 환경변수를 순서대로 다시 씁니다. 시리얼 어댑터가 복구 수단인 이유입니다.
+- **두 뱅크 모두 손상:** NAND 백업을 복원합니다. `uboot` 파티션은 절대 쓰지 않으므로 U-Boot 자체는 살아 있습니다.
