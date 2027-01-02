@@ -111,7 +111,7 @@ About 25 GB of disk space is needed. The image is in `bin/k3c-public`. For the r
 
 ## Thanks
 
-- **Grische**: the intel-mips target for OpenWrt this port is built on
+- **Grische**: the intel-mips target this port is built on, [grische/openwrt](https://github.com/grische/openwrt), and the kernel work for these chips, [grische/linux](https://github.com/grische/linux)
 - **ajb3296**: [openwrt-bluecave](https://github.com/ajb3296/openwrt-bluecave), origin of the Wi-Fi driver
 - **paldier**: [K3C](https://github.com/paldier/K3C)
 - the OpenWrt project

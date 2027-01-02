@@ -111,7 +111,7 @@ K3C_PACKAGES=1 k3c/build.sh
 
 ## 감사
 
-- **Grische**: 이 포트의 바탕인 OpenWrt intel-mips 타깃
+- **Grische**: 이 포트의 바탕인 intel-mips 타깃 [grische/openwrt](https://github.com/grische/openwrt)와 이 칩용 커널 작업 [grische/linux](https://github.com/grische/linux)
 - **ajb3296**: Wi-Fi 드라이버의 출처인 [openwrt-bluecave](https://github.com/ajb3296/openwrt-bluecave)
 - **paldier**: [K3C](https://github.com/paldier/K3C)
 - OpenWrt 프로젝트
