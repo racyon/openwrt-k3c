@@ -122,7 +122,7 @@ fw_printenv update_chk        # 3이 나와야 함
 reboot
 ```
 
-A 뱅크에서 OpenWrt가 뜹니다. 정상이면 영구 확정합니다:
+A 뱅크에서 OpenWrt가 뜹니다. 공유기의 Wi-Fi나 LAN 포트에 연결된 기기에서는 `http://k3c.local`(또는 `http://192.168.1.1`)로 관리 화면을 엽니다. 이 이름은 호스트 이름을 따릅니다. 이전 이미지로 설정한 공유기는 시스템 > 시스템에서 호스트 이름을 `k3c`로 바꿔야 합니다. 정상이면 영구 확정합니다:
 
 ```
 fw_setenv update_chk 0

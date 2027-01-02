@@ -34,7 +34,7 @@ luci-app-banip
 https-dns-proxy
 luci-app-https-dns-proxy
 luci-app-commands
-luci-app-ttyd
+luci-app-statistics
 python3-light
 
 # kernel modules: these fit only the image of the same release

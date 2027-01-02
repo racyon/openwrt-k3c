@@ -3,6 +3,7 @@
 # Build the Phicomm K3C image, also from a fresh checkout: k3c/build.sh [make arguments]
 #   k3c.diffconfig  what goes into the image
 #   feeds.conf      the versions of the package feeds
+#   feeds-patches/  fixes to packages of the feeds, named <feed>-<what>.patch
 #   packages.txt    more packages for the package repository, with K3C_PACKAGES=1
 # PREPARE_ONLY=1 stops before the build.
 # K3C_REPO=<address> is where the router will look for packages: the folder that
@@ -22,13 +23,26 @@
 #                           own flash.
 set -e
 cd "$(dirname "$0")/.."
+feed_patches() { # apply or remove; what is done already is left alone
+	for p in k3c/feeds-patches/*.patch; do
+		f=feeds/$(basename "$p" | cut -d- -f1)
+		[ -d "$f" ] || continue
+		if git -C "$f" apply -R --check "$PWD/$p" 2>/dev/null; then
+			[ "$1" = apply ] || git -C "$f" apply -R "$PWD/$p"
+		elif [ "$1" = apply ]; then
+			git -C "$f" apply "$PWD/$p" || { echo "$p does not fit $f any more"; exit 1; }
+		fi
+	done
+}
 # the copy in feeds/ says that these feeds were installed to the end
 if ! cmp -s k3c/feeds.conf feeds.conf || ! cmp -s k3c/feeds.conf feeds/.k3c-installed; then
+	feed_patches remove # an update wants the feeds as they came
 	cp k3c/feeds.conf feeds.conf
 	./scripts/feeds update -a
 	./scripts/feeds install -a
 	cp k3c/feeds.conf feeds/.k3c-installed
 fi
+feed_patches apply
 cp k3c/k3c.diffconfig .config
 if ls package/kernel/wav500/firmware/*.bin >/dev/null 2>&1; then
 	echo "CONFIG_PACKAGE_xrx500-phy11g-firmware=y" >> .config

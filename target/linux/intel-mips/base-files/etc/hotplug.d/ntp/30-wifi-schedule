@@ -1,0 +1,5 @@
+# The K3C has no clock that runs without power. After a power cut the Wi-Fi
+# schedule is first judged by the time of the last file written, and could keep
+# the Wi-Fi off until its next start. Judge it again once the time is right.
+# It does nothing while no schedule is enabled.
+[ "$ACTION" = step ] && [ -x /usr/bin/wifi_schedule.sh ] && /usr/bin/wifi_schedule.sh startup

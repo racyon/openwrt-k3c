@@ -263,7 +263,7 @@ esac
 # only for a first start: a name that was chosen stays
 case "$(board_name)" in
 phicomm,k3c-*)
-	ucidef_set_hostname "OpenWrt-K3C"
+	ucidef_set_hostname "k3c"
 	;;
 esac
 

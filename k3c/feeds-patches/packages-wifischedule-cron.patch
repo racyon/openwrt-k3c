@@ -1,0 +1,34 @@
+wifischedule: survive the restart of cron
+
+Each scheduled job begins with a restart of cron. procd now ends the whole
+cgroup of a service it stops, and with it the job itself: the Wi-Fi was not
+switched, and cron stayed stopped. Leave the cgroup of cron first.
+
+--- a/net/wifischedule/Makefile
++++ b/net/wifischedule/Makefile
+@@ -16,7 +16,7 @@
+ 
+ PKG_NAME:=wifischedule
+ PKG_VERSION:=1.1.0
+-PKG_RELEASE:=0
++PKG_RELEASE:=1
+ PKG_LICENSE:=PRPL
+ 
+ PKG_MAINTAINER:=Nils Koenig <openwrt@newk.it> 
+--- a/net/wifischedule/net/usr/bin/wifi_schedule.sh
++++ b/net/wifischedule/net/usr/bin/wifi_schedule.sh
+@@ -130,7 +130,13 @@
+     return 1
+ }
+ 
+-_cron_restart() { service cron restart > /dev/null ;}
++# procd ends everything in the cgroup of a service it stops. A script started by
++# cron is in there as well, and would end here, with cron left stopped.
++_cron_restart()
++{
++    [ -w /sys/fs/cgroup/cgroup.procs ] && echo $$ > /sys/fs/cgroup/cgroup.procs
++    service cron restart > /dev/null
++}
+ 
+ # shellcheck disable=SC2312
+ _crontab_append_line() { (crontab -l ; printf "%s\n" "$(_join_by_char ' ' "$@")") | crontab - ;}
