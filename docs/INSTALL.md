@@ -147,7 +147,7 @@ fw_printenv update_chk        # must read 3
 reboot
 ```
 
-Bank A boots OpenWrt. When it works, make it permanent:
+Bank A boots OpenWrt. From a device on its Wi-Fi or LAN ports, LuCI is at `http://k3c.local` (or `http://192.168.1.1`). The name follows the host name: a router set up with an earlier image keeps its old one until you change it under System > System. When it works, make it permanent:
 
 ```
 fw_setenv update_chk 0

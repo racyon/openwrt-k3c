@@ -17,6 +17,8 @@
 # until a folder is chosen. ksmbd-hotplug is left out on purpose: it shares every
 # drive that is plugged in, without a password.
 
+# umdns answers to the host name on "lan", so http://k3c.local opens LuCI.
+
 define Device/phicomm_k3c-a1
   DEVICE_VENDOR := Phicomm
   DEVICE_MODEL := K3C A1
@@ -46,7 +48,7 @@ define Device/phicomm_k3c-a1
 	ddns-scripts ddns-scripts-services luci-app-ddns \
 	nlbwmon luci-app-nlbwmon etherwake luci-app-wol \
 	watchcat luci-app-watchcat zram-swap \
-	openssh-sftp-server vim htop iperf3
+	openssh-sftp-server vim htop iperf3 umdns
   SUPPORTED_DEVICES := phicomm,k3c-a1
 
   FILESYSTEMS := squashfs ubifs
