@@ -40,14 +40,14 @@ static void wav500_bcast_deauth_wait(struct wav500_vif *vif);
 	.band = NL80211_BAND_2GHZ, \
 	.center_freq = (_freq), \
 	.hw_value = (_ch), \
-	.max_power = 23, \
+	.max_power = WAV500_TXPOWER_MAX, \
 }
 
 #define CHAN5G(_ch, _freq) { \
 	.band = NL80211_BAND_5GHZ, \
 	.center_freq = (_freq), \
 	.hw_value = (_ch), \
-	.max_power = 23, \
+	.max_power = WAV500_TXPOWER_MAX, \
 }
 
 /* DFS/NO_IR flags and per-channel regulatory limits come from cfg80211 /
