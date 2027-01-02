@@ -16,6 +16,17 @@ rsync
 screen
 tmux
 tree
+file
+git
+git-http
+lsof
+openssh-client
+python3
+python3-pip
+sqlite3-cli
+strace
+unzip
+zstd
 
 # network tools
 bind-dig
@@ -25,6 +36,9 @@ mtr-nojson
 nmap
 socat
 wget-ssl
+arp-scan
+fping
+wavemon
 
 # services
 aria2
@@ -36,6 +50,50 @@ luci-app-https-dns-proxy
 luci-app-commands
 luci-app-statistics
 python3-light
+zerotier
+mwan3
+luci-app-mwan3
+vnstat2
+luci-app-vnstat2
+travelmate
+luci-app-travelmate
+openconnect
+luci-proto-openconnect
+unbound-daemon
+luci-app-unbound
+smartdns
+luci-app-smartdns
+stubby
+privoxy
+luci-app-privoxy
+tinyproxy
+luci-app-tinyproxy
+tor
+haproxy
+nginx-ssl
+acme-acmesh-dnsapi
+luci-app-acme
+luci-app-snmpd
+mosquitto-ssl
+mosquitto-client-ssl
+minidlna
+luci-app-minidlna
+transmission-daemon
+transmission-web
+luci-app-transmission
+vsftpd
+msmtp
+nut-server
+luci-app-nut
+ser2net
+smartmontools
+cifsmount
+nfs-utils
+uqmi
+luci-proto-qmi
+modemmanager
+luci-proto-modemmanager
+usb-modeswitch
 
 # kernel modules: these fit only the image of the same release
 kmod-tun
@@ -45,3 +103,9 @@ kmod-usb-net-rtl8152
 kmod-usb-serial-ch341
 kmod-usb-serial-cp210x
 kmod-usb-serial-ftdi
+kmod-fs-cifs
+kmod-fs-nfs
+kmod-usb-acm
+kmod-usb-net-cdc-mbim
+kmod-usb-net-qmi-wwan
+kmod-usb-serial-option
