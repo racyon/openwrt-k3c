@@ -160,12 +160,30 @@ works. Until you run `fw_setenv update_chk 0`, the new image is only on trial:
 a reboot, a power cut, or an image that never reaches the network each send the
 next boot back to the vendor firmware in bank B. Nothing sticks until you commit.
 
+## The lamp and the reset button
+
+| Front lamp | Meaning |
+|---|---|
+| steady red, right after power-on | the boot loader runs, OpenWrt has not started yet |
+| blinking blue | starting, or writing firmware: wait |
+| steady blue | running |
+| blinking red | failsafe mode, or the reset button has been held for 5 seconds |
+
+| Reset button, while the router runs | |
+|---|---|
+| shorter than 1 second | restart |
+| 1 to 4 seconds | nothing |
+| 5 seconds or longer | factory reset: hold it until the lamp blinks red, then let go |
+
+**Do not hold the button while the lamp is steady red.** After more than 4 seconds the vendor boot loader starts a firmware update page of its own instead of OpenWrt. We do not know where it writes: **do not upload anything there.** A power cycle leaves it.
+
 ## Recovery
 
 - **Back to the vendor firmware:** at the U-Boot prompt `run switchbankB`, or from OpenWrt `fw_setenv update_chk 2; reboot`. Bank B is untouched.
 - **Nothing boots (e.g. the boot environment got reordered):** at the U-Boot prompt `run flash_flash` boots the vendor firmware once; then `saveenv` twice writes both environment copies back in order. This is why the serial adapter is the safety net.
-- **Settings lock you out (no LuCI or SSH):** boot OpenWrt **failsafe mode** and reset the config. Over the serial console, press `f` (or Enter) when preinit prints the failsafe prompt early in boot — this we tested. Entering failsafe by the reset button alone was not verified on the K3C, so keep the serial adapter for this.
-- **Start over (factory reset):** from a working OpenWrt, `firstboot && reboot` clears the overlay. Holding the reset button 5+ seconds is the standard OpenWrt way; the K3C button is wired correctly but this exact path was not separately tested.
+- **Settings lock you out (no LuCI or SSH):** start OpenWrt's **failsafe mode**. Turn the power off and on and keep tapping the reset button, about once a second, short taps, until the lamp blinks red quickly. Connect a PC to the jack LAN1, give it the address 192.168.1.2 and log in with `ssh root@192.168.1.1`, no password (entering the mode by the button is tested on the K3C, this login is the standard OpenWrt way and not tried here). Then `mount_root` and repair the settings in `/etc/config`, or `firstboot -y && reboot` to erase them all. There is no Wi-Fi in this mode. Without the button: press `f` and Enter on the serial console when it asks early in the boot.
+- **Start over (factory reset):** hold the reset button for 5 seconds as above, or run `firstboot -y && reboot`. It erases the settings and the packages you added, and brings back the default passwords. The firmware in both banks stays.
+- **Wi-Fi stays off after several power cuts:** after two starts in a row that lasted less than 2 minutes the router leaves the Wi-Fi off, in case it was the cause. Over the cable: `rm /etc/wav500.tries; reboot`.
 - **Both banks damaged:** restore the NAND backup. The `uboot` partition is never written, so U-Boot itself stays alive.
 
 ## References
