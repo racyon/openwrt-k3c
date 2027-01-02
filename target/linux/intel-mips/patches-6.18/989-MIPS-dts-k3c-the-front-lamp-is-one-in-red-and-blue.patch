@@ -1,0 +1,63 @@
+From: racy <racyon@gmail.com>
+Date: Sat, 2 Jan 2027 17:50:00 +0900
+Subject: [PATCH] MIPS: dts: k3c: the front lamp is one in red and blue
+
+It was described as three green lamps, power, sys and internet. So red was
+on all the time. GPIO 34 is red and 35 blue, as in phi_led.sh of the vendor
+firmware. GPIO 36 is yellow there, but nothing lights up on an A1.
+
+Signed-off-by: racy <racyon@gmail.com>
+---
+--- a/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
++++ b/arch/mips/boot/dts/intel-mips/phicomm_k3c_a1.dts
+@@ -17,10 +17,10 @@
+ 
+ 	aliases {
+ 		serial0 = &asc0;
+-		led-boot = &led_power;
+-		led-running = &led_power;
+-		led-failsafe = &led_sys;
+-		led-upgrade = &led_sys;
++		led-boot = &led_blue;
++		led-running = &led_blue;
++		led-failsafe = &led_red;
++		led-upgrade = &led_blue;
+ 	};
+ 
+ 	chosen {
+@@ -98,22 +98,27 @@
+ 	leds {
+ 		compatible = "gpio-leds";
+ 
+-		led_power: led-0 {
+-			label = "green:power";
++		/*
++		 * One lamp. The vendor firmware calls its colours power,
++		 * internet and sys, and lights one at a time. The third is
++		 * yellow in its scripts but stays dark on the A1 tried.
++		 */
++		led_red: led-0 {
++			label = "red:status";
+ 			gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>;
+-			default-state = "on";
++			default-state = "off";
+ 		};
+ 
+-		led_sys: led-1 {
+-			label = "green:sys";
++		led_yellow: led-1 {
++			label = "yellow:status";
+ 			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+ 			default-state = "off";
+ 		};
+ 
+-		led_internet: led-2 {
+-			label = "green:internet";
++		led_blue: led-2 {
++			label = "blue:status";
+ 			gpios = <&gpio1 3 GPIO_ACTIVE_LOW>;
+-			default-state = "off";
++			default-state = "on";
+ 		};
+ 
+ 		led_wan: led-3 {

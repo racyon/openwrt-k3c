@@ -106,10 +106,9 @@ avm,fritz7580|avm,fritz7583-vdsl)
 	ucidef_set_led_netdev "wan" "WAN" "green:internet" "wan"
 	;;
 phicomm,k3c-*)
-	# The internet lamp follows the WAN interface, and so does the lamp of
-	# the WAN jack. A router set up by an older image gets the lamps of
-	# the jacks from uci-defaults/96-k3c-extras.
-	ucidef_set_led_netdev "wan" "WAN" "green:internet" "wan"
+	# The lamp on the front is for diag.sh alone: blue, blinking while
+	# starting, and red in failsafe. A router set up by an older image gets
+	# the lamps of the jacks from uci-defaults/96-k3c-extras.
 	ucidef_set_led_netdev "wanport" "WAN port" "green:wan" "wan"
 	ucidef_set_led_netdev "lan1" "LAN1" "green:lan1" "lan1"
 	ucidef_set_led_netdev "lan2" "LAN2" "green:lan2" "lan2"

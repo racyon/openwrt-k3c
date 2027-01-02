@@ -66,6 +66,12 @@ if [ -z "$(uci -q get system.led_lan1)" ] && [ ! -e /etc/k3c-leds ]; then
 fi
 touch /etc/k3c-leds
 
+# Older images took the blue of the front lamp for an internet lamp of its own.
+if [ "$(uci -q get system.led_wan.sysfs)" = green:internet ]; then
+	uci -q delete system.led_wan
+	uci -q commit system
+fi
+
 # The package comes with "reboot when 8.8.8.8 does not answer for 6 hours",
 # turned on: a failure at the provider would restart a healthy router.
 if [ "$(uci -q get watchcat.@watchcat[0].mode)" = ping_reboot ] &&
