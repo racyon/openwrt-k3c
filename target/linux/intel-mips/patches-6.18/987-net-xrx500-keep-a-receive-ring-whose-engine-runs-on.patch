@@ -1,0 +1,172 @@
+From: racy <racyon@gmail.com>
+Subject: net: xrx500: keep a receive ring whose engine runs on
+
+Turning a DMA channel off or resetting it can time out, which went to the log
+only. The ring and its buffers were then freed while the engine might still
+write into them. Return the timeout, try a reset when the channel does not turn
+off, and if that fails too keep the memory until it has stopped.
+
+Idea: Blue Cave OpenWrt, commits 6ce47f7f and d87f87ab (GPL-2.0).
+
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1381,11 +1381,11 @@
+ 
+ /*
+  * dma_chan_off / ltq_dma_chan_off — AVM hdma.c:758-788 verbatim. Spins up
+- * to ~10k iterations waiting for the DMA_CCTRL_ON bit to self-clear; logs
+- * (but does not fail) on timeout — silicon may take longer if a long
+- * descriptor is mid-burst.
++ * to ~10k iterations waiting for the DMA_CCTRL_ON bit to self-clear. On
++ * timeout it says so, in the log and to the caller: the engine may still walk
++ * the ring, so the memory must not be freed then.
+  */
+-static void dma_chan_off(struct dmax_chan *pch)
++static int dma_chan_off(struct dmax_chan *pch)
+ {
+ 	u32 reg = 0;
+ 	int i = 10000;
+@@ -1401,10 +1401,13 @@
+ 		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+-	if (i == 0 && (reg & DMA_CCTRL_ON))
++	pch->onoff = DMA_CH_OFF;
++	if (reg & DMA_CCTRL_ON) {
+ 		dev_err(pctrl->dev, "%s chan %d off failed\n",
+ 			pctrl->name, pch->nr);
+-	pch->onoff = DMA_CH_OFF;
++		return -ETIMEDOUT;
++	}
++	return 0;
+ }
+ 
+ int ltq_dma_chan_off(u32 chan)
+@@ -1413,8 +1416,7 @@
+ 
+ 	if (WARN_ON(!pch))
+ 		return -EINVAL;
+-	dma_chan_off(pch);
+-	return 0;
++	return dma_chan_off(pch);
+ }
+ 
+ /*
+@@ -1438,7 +1440,7 @@
+ 		return -EINVAL;
+ 	pctrl = dma_chan_get_controller(pch);
+ 
+-	dma_chan_off(pch);
++	dma_chan_off(pch);	/* the reset stops it too */
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, 0, DMA_CCTRL_RST, DMA_CCTRL);
+@@ -1446,9 +1448,11 @@
+ 	while (i > 0 && ((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_RST))
+ 		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+-	if (i == 0 && (reg & DMA_CCTRL_RST))
++	if (reg & DMA_CCTRL_RST) {
+ 		dev_err(pctrl->dev, "%s chan %d reset failed\n",
+ 			pctrl->name, pch->nr);
++		return -ETIMEDOUT;
++	}
+ 	pch->rst = 1;
+ 	/* Re-arm CDBA / CDLEN with the cached descriptor ring base. */
+ 	if (pch->desc_phys && pch->desc_len) {
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -660,6 +660,7 @@
+ 	unsigned int traced;
+ 	bool active;
+ 	bool aborted;
++	bool stuck;	/* an engine did not stop: it may still write here */
+ 	struct xrx500_cbm_rx_stats stats;
+ 	u64 sppid[PMAC_RX_SPPID_NUM];
+ };
+@@ -2556,11 +2557,41 @@
+ 	return 0;
+ }
+ 
++static int xrx500_cbm_chan_stop(u32 chan)
++{
++	int ret = ltq_dma_chan_off(chan);
++
++	return ret ? ltq_dma_chan_reset(chan) : 0;
++}
++
++/*
++ * Both engines that may walk the receive ring are stopped, by a reset if need
++ * be. One that runs on would write into whatever the memory is used for next,
++ * so then the ring is kept, see xrx500_cbm_rx_ring_free().
++ */
++static int xrx500_cbm_rx_engines_stop(struct xrx500_cbm *priv)
++{
++	int ret, err = 0;
++
++	ret = xrx500_cbm_chan_stop(priv->rx_chan);
++	if (priv->rx_relay != CBM_RX_RELAY_NONE)
++		err = xrx500_cbm_chan_stop(priv->rx_relay);
++	ret = ret ?: err;
++	if (ret && !priv->rx.stuck)
++		netdev_err(priv->ndev,
++			   "the receive engine does not stop: its ring stays allocated\n");
++	priv->rx.stuck = ret;
++	return ret;
++}
++
+ static void xrx500_cbm_rx_ring_free(struct xrx500_cbm *priv)
+ {
+ 	struct xrx500_cbm_rx *rx = &priv->rx;
+ 	unsigned int i;
+ 
++	if (rx->stuck)
++		return;
++
+ 	if (rx->buf) {
+ 		for (i = 0; i < rx->ring_len; i++)
+ 			if (rx->buf[i].va)
+@@ -2608,6 +2639,13 @@
+ 	};
+ 	unsigned int i;
+ 
++	/* kept from the last time: free it now, if the engine has stopped since */
++	if (rx->stuck) {
++		if (xrx500_cbm_rx_engines_stop(priv))
++			return -EIO;
++		xrx500_cbm_rx_ring_free(priv);
++	}
++
+ 	BUILD_BUG_ON(PAGE_SIZE < 2 * XRX500_CBM_RX_FRAG);
+ 	BUILD_BUG_ON(!IS_ALIGNED(XRX500_CBM_RX_PAD, L1_CACHE_BYTES));
+ 	BUILD_BUG_ON(XRX500_CBM_RX_PAD +
+@@ -2719,7 +2757,9 @@
+ 
+ 	if (priv->rx_relay != CBM_RX_RELAY_NONE) {
+ 		ltq_dma_chan_irq_disable(priv->rx_relay);
+-		ltq_dma_chan_off(priv->rx_relay);
++		ret = xrx500_cbm_chan_stop(priv->rx_relay);
++		if (ret)
++			goto err;
+ 	}
+ 
+ 	/*
+@@ -2756,7 +2796,7 @@
+ static void xrx500_cbm_rx_release(struct xrx500_cbm *priv)
+ {
+ 	ltq_dma_chan_irq_disable(priv->rx_chan);
+-	ltq_dma_chan_off(priv->rx_chan);
++	xrx500_cbm_rx_engines_stop(priv);
+ }
+ 
+ /* Relay of the first macro's receive ring into the second macro.
+@@ -2773,8 +2813,7 @@
+ 
+ static void xrx500_cbm_relay_hw_off(struct xrx500_cbm *priv)
+ {
+-	ltq_dma_chan_off(priv->rx_chan);
+-	ltq_dma_chan_off(priv->rx_relay);
++	xrx500_cbm_rx_engines_stop(priv);
+ 	ltq_dma_chan_p2p_off(priv->rx_relay);
+ 	WRITE_ONCE(xrx500_cbm_relaying, false);
+ }

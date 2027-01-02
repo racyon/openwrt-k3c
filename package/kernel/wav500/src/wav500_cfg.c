@@ -574,6 +574,29 @@ static int wav500_txpower_limit(struct wav500_priv *priv,
 }
 
 /*
+ * A new limit on the channel in use. The card works with a limit only from its
+ * next SET_CHAN on, so the channel is set again when the limit has changed. A
+ * scan, a channel switch or a radar check sets it by itself. Wiphy mutex held.
+ */
+static void wav500_txpower_apply(struct wav500_priv *priv,
+				 struct ieee80211_channel *chan)
+{
+	int dbm = wav500_txpower_limit(priv, chan);
+	bool changed = clamp(dbm, 1, WAV500_TXPOWER_MAX) !=
+		       priv->cur_txpower_dbm;
+
+	wav500_umi_set_tpc_config(priv, dbm);
+	if (!changed || priv->scanning || priv->csa_active || priv->cac_active)
+		return;
+	wav500_umi_set_tpc_gen5(priv,
+			(u8)ieee80211_frequency_to_channel(priv->op_freq));
+	if (wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
+				priv->op_cf1))
+		dev_warn(&priv->pdev->dev,
+			 "txpower: the channel was not set again\n");
+}
+
+/*
  * The radio on and on this channel, for an access point as for a client.
  * @turned_on is set if it was off, for the caller's rollback.
  */
@@ -635,6 +658,17 @@ int wav500_radio_up(struct wav500_priv *priv, u32 freq, u8 width,
 		} else if (priv->radar_enabled) {
 			wav500_umi_enable_radar(priv, false);
 		}
+	} else {
+		/*
+		 * A scan before the access point started has put the radio back
+		 * on its old channel, but not to a limit changed meanwhile.
+		 */
+		struct ieee80211_channel *ch_obj =
+			ieee80211_get_channel(priv->wiphy, freq);
+
+		if (clamp(wav500_txpower_limit(priv, ch_obj), 1,
+			  WAV500_TXPOWER_MAX) != priv->cur_txpower_dbm)
+			wav500_txpower_apply(priv, ch_obj);
 	}
 	return 0;
 }
@@ -684,7 +718,7 @@ static int wav500_cfg_set_tx_power(struct wiphy *wiphy,
 	chan = ieee80211_get_channel(wiphy, priv->op_freq);
 	if (!chan)
 		return 0;
-	wav500_umi_set_tpc_config(priv, wav500_txpower_limit(priv, chan));
+	wav500_txpower_apply(priv, chan);
 	/* in case the new limits dropped the reduction for heat */
 	if (READ_ONCE(priv->tx_power_offset))
 		wav500_umi_set_tx_power_offset(priv,
@@ -1684,6 +1718,7 @@ static int wav500_cfg_get_station(struct wiphy *wiphy, struct wireless_dev *wdev
 	struct wav500_vif *vif = netdev_priv(dev);
 
 	wav500_sta_link_update(vif->priv);
+	wav500_sta_idle_ask(vif->priv, vif->vap_id, mac);
 
 	return wav500_sta_fill_sinfo(vif->priv, vif->vap_id, mac, sinfo);
 }
@@ -1695,8 +1730,10 @@ static int wav500_cfg_dump_station(struct wiphy *wiphy, struct wireless_dev *wde
 	struct net_device *dev = wdev->netdev;
 	struct wav500_vif *vif = netdev_priv(dev);
 
-	if (!idx)
+	if (!idx) {
 		wav500_sta_link_update(vif->priv);
+		wav500_sta_idle_ask(vif->priv, vif->vap_id, NULL);
+	}
 
 	return wav500_sta_dump_idx(vif->priv, vif->vap_id, idx, mac, sinfo);
 }

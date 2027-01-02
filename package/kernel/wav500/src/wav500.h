@@ -31,6 +31,7 @@
  * (own_bm=0, get_hds=0, done frozen).  Deepening the data rings cuts the
  * wrap-boundary events 16x.  BSS (mgmt) rings stay shallow.
  */
+#define WAV500_TXPOWER_MAX	23	/* dBm, whatever the channel allows */
 #define WAV500_DP_RING_SIZE	1024
 #define WAV500_TX_STOP_HEADROOM	16
 #define WAV500_TX_WAKE_HEADROOM	64
@@ -122,6 +123,7 @@ struct wav500_sta_entry {
 	unsigned long tx_no_rx_since;
 	unsigned long last_notify;
 	unsigned long asked;	/* link watchdog: when it was asked for, or 0 */
+	unsigned long idle_asked;	/* wav500_sta_idle_ask(): the same, or 0 */
 	u32 tx_pkts_since_rx;
 	struct u64_stats_sync rx_syncp;
 	struct u64_stats_sync tx_syncp;
@@ -581,6 +583,7 @@ int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
 void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac);
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 			    u8 (*macs)[ETH_ALEN], u16 *sids, int max_count);
+void wav500_sta_idle_ask(struct wav500_priv *priv, u8 vap_id, const u8 *mac);
 int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			  struct station_info *sinfo);
 int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
