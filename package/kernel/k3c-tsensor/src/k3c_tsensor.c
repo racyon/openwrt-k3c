@@ -41,7 +41,7 @@ struct k3c_ts {
 
 static struct platform_device *k3c_ts_pdev;
 
-static int k3c_ts_convert(struct k3c_ts *ts, int channel, u32 *raw)
+static int k3c_ts_convert_once(struct k3c_ts *ts, int channel, u32 *raw)
 {
 	u32 cfg, stat = 0;
 	int i;
@@ -68,6 +68,20 @@ static int k3c_ts_convert(struct k3c_ts *ts, int channel, u32 *raw)
 		return -ETIMEDOUT;
 	*raw = stat & TS_RAW;
 	return 0;
+}
+
+/*
+ * Now and then a conversion gives no reading; once in some ten thousand was
+ * reported for the same sensor in a DrayTek Vigor166 (grische/linux pull 3).
+ * It is powered down after each one, so a second try starts afresh.
+ */
+static int k3c_ts_convert(struct k3c_ts *ts, int channel, u32 *raw)
+{
+	int ret = k3c_ts_convert_once(ts, channel, raw);
+
+	if (ret == -ETIMEDOUT)
+		ret = k3c_ts_convert_once(ts, channel, raw);
+	return ret;
 }
 
 static long k3c_ts_millicelsius(u32 raw)
