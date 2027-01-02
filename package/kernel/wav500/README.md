@@ -32,7 +32,8 @@ and k3c-5g with the key 1234567890 (board.d/02_network), country KR.
 
 Encryption: none, psk2, sae, sae-mixed, and WPA-Enterprise with a RADIUS server
 (wpa2, wpa3, wpa3-mixed; auth_server, auth_secret). No client or mesh mode.
-The power limit is that of the country for the channel, up to 30 dBm.
+Where the country does not allow the 5 GHz channel that is set (149 in Japan),
+36 is used. The power limit is that of the country for the channel, up to 30 dBm.
 "txpower" lowers it; what is taken off for heat comes on top.
 
 DirectConnect forwards in hardware only while br-lan is one plain bridge: a

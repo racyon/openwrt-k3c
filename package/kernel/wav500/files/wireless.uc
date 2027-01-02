@@ -157,13 +157,29 @@ function stop_radio(ifname, keep_want) {
 		fs.unlink(`${RUN}/${ifname}.want`);
 }
 
-function pick_channel(band, channel) {
+// the country lets an access point run there. Not listed at all: nothing is known
+function channel_allowed(info, ch) {
+	let line = match(info, regexp(`\\[${ch}\\][^\n]*`));
+	return !line || !match(line[0], /disabled|no IR/);
+}
+
+// follow: the channel is that of the main router, not ours to change
+function pick_channel(band, channel, follow) {
 	let ch = +channel;
 	if (band == '5g') {
-		if (ch in CH5)
-			return ch;
-		log(`wav500: channel ${channel} not usable (no automatic choice, no DFS channels 52-144), using 149`);
-		return 149;
+		if (!(ch in CH5)) {
+			log(`wav500: channel ${channel} not usable (no automatic choice, no DFS channels 52-144), using 149`);
+			ch = 149;
+		}
+		// Japan, for one, has no 149-165
+		let info = follow ? '' : output(`iw phy ${phy} info 2>/dev/null`);
+		if (!channel_allowed(info, ch))
+			for (let other in [ 149, 36 ])
+				if (channel_allowed(info, other)) {
+					log(`wav500: channel ${ch} is not allowed in this country, using ${other}`);
+					return other;
+				}
+		return ch;
 	}
 	if (ch >= 1 && ch <= 13)
 		return ch;
@@ -455,9 +471,20 @@ function country_of(dev) {
 	return match(country, /^[A-Z][A-Z]$/) ? country : 'KR';
 }
 
+// what a channel allows is known only once the kernel has the country's rules
+function set_country(country) {
+	sh([ 'iw', 'reg', 'set', country ]);
+	for (let i = 0; i < 20; i++) {
+		if (index(output('iw reg get 2>/dev/null'), `country ${country}:`) >= 0)
+			return;
+		sleep(50);
+	}
+	log(`wav500: the rules of country ${country} did not come`);
+}
+
 // the lines of the radio; they start the file
 function radio_conf(dev, ifname, band) {
-	let channel = pick_channel(band, dev.channel);
+	let channel = pick_channel(band, dev.channel, dev.k3c_follow);
 	let mode = pick_mode(band, channel, dev.htmode);
 	let country = country_of(dev);
 
@@ -500,7 +527,7 @@ function radio_conf(dev, ifname, band) {
 			     'vht_capab=[MAX-A-MPDU-LEN-EXP7]');
 	}
 
-	return { lines, country };
+	return { lines };
 }
 
 // { sec } or { error }: what one wifi-iface section asks for
@@ -562,6 +589,7 @@ function write_private(path, content) {
 // writes the configuration of the radio's access points and starts hostapd.
 // true: it runs and every netdev is there
 function launch(dev, ifname, band, entries, primary) {
+	set_country(country_of(dev));
 	let radio = radio_conf(dev, ifname, band);
 	let lines = [ ...radio.lines ];
 
@@ -573,7 +601,6 @@ function launch(dev, ifname, band, entries, primary) {
 		push(lines, ...bss_conf(entries[k], name));
 	}
 
-	sh([ 'iw', 'reg', 'set', radio.country ]);
 	// only ever lowers: the driver keeps the regulatory limit above it, and
 	// what it takes off for heat comes on top
 	let txpower = +(dev.txpower ?? 0);
