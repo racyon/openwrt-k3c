@@ -90,7 +90,9 @@ Download the `sysupgrade.bin` from the [releases](../../../releases) and compare
 
 1. DirectConnect (the hardware path of the Wi-Fi) has to be off while the flash is written: `touch /etc/wav500.dcskip; reboot`
 2. `sysupgrade /tmp/<image>.bin`
-3. The new image starts **once on trial** — the router does not keep it until you say so. If it works, commit it: `fw_setenv update_chk 0`. If it fails, or you simply do not commit, the next restart boots the vendor firmware in bank B, so a bad upgrade cannot brick the router. If settings later lock you out, OpenWrt **failsafe mode** and other recovery steps are in [docs/INSTALL.md](../docs/INSTALL.md#recovery).
+3. The new image starts **once on trial** — the router does not keep it until you say so. If it works, commit it: `fw_setenv update_chk 0`. If it fails, or you simply do not commit, the next restart boots the vendor firmware in bank B, so a bad upgrade cannot brick the router. If settings later lock you out, OpenWrt **failsafe mode** and other recovery steps are in [docs/INSTALL.md](../docs/INSTALL.md#recovery), and so is what the [lamp and the reset button](../docs/INSTALL.md#the-lamp-and-the-reset-button) do.
+
+**The same in LuCI:** (1) Status > K3C, *Prepare a firmware upgrade (reboot without DirectConnect)*; (2) System > Backup / Flash Firmware, *Flash image...*, keep the settings, and compare the SHA256 it shows; never use *Force upgrade*; (3) when the router is back and works, Status > K3C, *Confirm this firmware*; (4) restart once more, which turns DirectConnect on again.
 
 ## Packages
 
