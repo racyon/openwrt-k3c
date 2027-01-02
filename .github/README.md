@@ -54,7 +54,7 @@ Measured on the A1 in December 2026, in Mbit/s:
 
 - 2.4 GHz with an iPhone that has Bluetooth on: much better than it was, but still weak at a distance, up to "no internet connection".
 - SQM does not work together with the hardware QoS, and hardware forwarding bypasses it.
-- The Wi-Fi channel bands and power are set for Korea (country KR). Choose your own country.
+- The Wi-Fi channel bands and power are set for Korea (country KR). Choose the country you are in: it decides the channels and the highest power.
 
 ## Firmware of the chip maker
 

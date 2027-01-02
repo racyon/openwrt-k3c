@@ -31,7 +31,11 @@
  * (own_bm=0, get_hds=0, done frozen).  Deepening the data rings cuts the
  * wrap-boundary events 16x.  BSS (mgmt) rings stay shallow.
  */
-#define WAV500_TXPOWER_MAX	23	/* dBm, whatever the channel allows */
+/* dBm. Only the ceiling: the limit is that of the country for the channel.
+ * The card also gets its factory calibration, which has a highest power for each
+ * antenna (SET_TPC_GEN5).
+ */
+#define WAV500_TXPOWER_MAX	30
 #define WAV500_DP_RING_SIZE	1024
 #define WAV500_TX_STOP_HEADROOM	16
 #define WAV500_TX_WAKE_HEADROOM	64
