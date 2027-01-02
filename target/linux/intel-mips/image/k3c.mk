@@ -18,6 +18,8 @@
 # drive that is plugged in, without a password.
 
 # umdns answers to the host name on "lan", so http://k3c.local opens LuCI.
+# ttyd (terminal in LuCI) listens on "lan" only and asks for the password; the
+# Wi-Fi schedule is off until it is set up.
 
 define Device/phicomm_k3c-a1
   DEVICE_VENDOR := Phicomm
@@ -48,7 +50,8 @@ define Device/phicomm_k3c-a1
 	ddns-scripts ddns-scripts-services luci-app-ddns \
 	nlbwmon luci-app-nlbwmon etherwake luci-app-wol \
 	watchcat luci-app-watchcat zram-swap \
-	openssh-sftp-server vim htop iperf3 umdns
+	openssh-sftp-server vim htop iperf3 umdns \
+	luci-app-ttyd luci-app-wifischedule
   SUPPORTED_DEVICES := phicomm,k3c-a1
 
   FILESYSTEMS := squashfs ubifs
