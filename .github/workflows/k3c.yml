@@ -81,7 +81,10 @@ jobs:
           K3C_PACKAGES: 1
           K3C_REPO: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/${{ github.ref_name }}
         run: |
-          sh k3c/build.sh || {
+          # a test build goes on without the packages that fail and names them
+          # at the end; a release stops at the first one
+          [ "$GITHUB_REF_TYPE" = tag ] || set -- IGNORE_ERRORS=m BUILD_LOG=1
+          sh k3c/build.sh "$@" || {
             df -h /
             echo "::error::build failed, once more with one job to show why"
             make -j1 V=s 2>&1 | tail -n 300
@@ -115,6 +118,22 @@ jobs:
       - name: Note the dates of the sources
         if: always()
         run: python3 k3c/ci-mtimes.py save
+
+      - name: Packages that failed
+        if: github.ref_type == 'branch'
+        run: |
+          find logs -name error.txt -exec cat {} + 2>/dev/null | sort -u > failed || true
+          [ -s failed ] || exit 0
+          cat failed
+          sed -n 's/.*ERROR: \([^ ]*\) .*/\1/p' failed | sort -u | while read -r d; do
+            echo "::group::$d"
+            find "logs/$d" -name '*.txt' ! -name 'check-*' -size +0 | while read -r f; do
+              echo "== $f"; tail -n 60 "$f"
+            done
+            echo "::endgroup::"
+          done
+          echo "::error::$(wc -l < failed) packages failed"
+          exit 1
 
       # Only the caches of main are seen by other branches and tags. One of a tag
       # serves nothing but a second run of it, so it is saved only after a failure.
